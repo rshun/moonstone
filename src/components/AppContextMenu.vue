@@ -137,9 +137,9 @@ async function copyText(text: string, emptyHint: string): Promise<void> {
   }
   try {
     await navigator.clipboard.writeText(text);
-    store.showToast("已复制到剪贴板");
+    store.showToast(t("ctxMenu.copied"));
   } catch {
-    store.showToast("复制失败，请使用 Ctrl+C");
+    store.showToast(t("ctxMenu.copyFailed"));
   }
 }
 
@@ -153,7 +153,7 @@ async function handleInputCut(): Promise<void> {
     cur.el.setRangeText("", cur.selStart, cur.selEnd, "start");
     cur.el.dispatchEvent(new Event("input", { bubbles: true }));
   } catch {
-    store.showToast("剪切失败，请使用 Ctrl+X");
+    store.showToast(t("ctxMenu.cutFailed"));
   }
 }
 
@@ -161,7 +161,7 @@ async function handleInputCopy(): Promise<void> {
   const cur = menu.value;
   if (!cur || cur.kind !== "input" || !cur.allowCopyCut) return;
   closeMenu();
-  await copyText(cur.selectedText, "未选中文本");
+  await copyText(cur.selectedText, t("ctxMenu.noSelection"));
 }
 
 async function handleInputPaste(): Promise<void> {
@@ -174,7 +174,7 @@ async function handleInputPaste(): Promise<void> {
     cur.el.setRangeText(clip, cur.selStart, cur.selEnd, "end");
     cur.el.dispatchEvent(new Event("input", { bubbles: true }));
   } catch {
-    store.showToast("无法读取剪贴板，请使用 Ctrl+V 粘贴");
+    store.showToast(t("ctxMenu.pasteFailed"));
   }
 }
 
@@ -190,14 +190,14 @@ async function handleCopySelection(): Promise<void> {
   const cur = menu.value;
   if (!cur || cur.kind !== "general") return;
   closeMenu();
-  await copyText(cur.selectedText, "未选中文本");
+  await copyText(cur.selectedText, t("ctxMenu.noSelection"));
 }
 
 async function handleCopyMessage(): Promise<void> {
   const cur = menu.value;
   if (!cur || cur.kind !== "general" || !cur.msg) return;
   closeMenu();
-  await copyText(cur.msg.text, "该消息暂无可复制的文本");
+  await copyText(cur.msg.text, t("ctxMenu.noMessageText"));
 }
 
 function handleReplyMessage(): void {
@@ -208,7 +208,7 @@ function handleReplyMessage(): void {
   store.replyDraft = {
     messageId: msg.id,
     senderName: msg.senderName,
-    excerpt: msg.text.replace(/\s+/g, " ").slice(0, 140) || "[附件消息]",
+    excerpt: msg.text.replace(/\s+/g, " ").slice(0, 140) || t("msg.attachmentPlaceholder"),
   };
 }
 

@@ -143,8 +143,8 @@ async function handleProbeLocalServices(): Promise<void> {
     const hit = localProbeServices.value.filter((s) => s.reachable);
     testResult.value =
       hit.length > 0
-        ? `✅ 探测到 ${hit.length} 个本机模型服务，点击下方模型可一键填入`
-        : "未探测到运行中的本机 Ollama (11434) 或 LM Studio (1234)";
+        ? t("bot.msg.localProbeFound", { count: hit.length })
+        : t("bot.msg.localProbeNone");
   } catch (err) {
     testResult.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -288,7 +288,7 @@ function validateApi(api: ApiProfile, allowEmptyModel = false): string {
       b.id !== props.editingBot?.id &&
       (b.api?.handle || store.botRuntime[b.id]?.botHandle || b.name).toLowerCase() === api.handle,
   );
-  return duplicate ? "点名标识已被其他 Bot 使用" : "";
+  return duplicate ? t("bot.msg.duplicateHandle") : "";
 }
 
 watch(
@@ -392,7 +392,7 @@ async function handleClearSecret(): Promise<void> {
     secretInput.value = "";
     tempSecretWritten.value = false;
     urlChangeConfirmed.value = false;
-    testResult.value = "已清除本机保存的 API 密钥";
+    testResult.value = t("bot.msg.secretCleared");
   } catch (err) {
     testResult.value = err instanceof Error ? err.message : String(err);
   }
@@ -401,7 +401,7 @@ async function handleClearSecret(): Promise<void> {
 async function handleFetchModels(): Promise<void> {
   if (!profile.value) return;
   if (baseUrlChangedWithSavedSecret.value && !urlChangeConfirmed.value) {
-    testResult.value = "接口地址已变更，请先勾选下方安全确认框再拉取模型";
+    testResult.value = t("bot.msg.baseUrlConfirmFetch");
     return;
   }
   const error = validateApi(profile.value, true);
@@ -417,18 +417,17 @@ async function handleFetchModels(): Promise<void> {
     candidateModels.value = models;
     if (models.length === 0) {
       if (mode.value === "codex") {
-        testResult.value =
-          "未找到本机 Codex 模型缓存（~/.codex/models_cache.json），请先在终端运行一次 codex 或手动填写模型 ID";
+        testResult.value = t("bot.msg.codexCacheMissing");
       } else {
         testResult.value = direct.value
-          ? "当前 CLI 暂不支持自动枚举模型，请手动填写或留空使用 CLI 默认模型"
-          : "接口未返回可用模型，请手动输入模型 ID";
+          ? t("bot.msg.cliModelsUnsupported")
+          : t("bot.msg.apiModelsEmpty");
       }
     } else {
       if (!direct.value && !model.value.trim()) {
         model.value = models[0];
       }
-      testResult.value = `✅ 已拉取 ${models.length} 个可用模型`;
+      testResult.value = t("bot.msg.modelsFetched", { count: models.length });
     }
   } catch (err) {
     testResult.value = err instanceof Error ? err.message : String(err);
@@ -443,15 +442,15 @@ async function testConnection(): Promise<void> {
   try {
     if (profile.value) {
       if (baseUrlChangedWithSavedSecret.value && !urlChangeConfirmed.value) {
-        throw new Error("接口地址已变更，请先勾选下方安全确认框");
+        throw new Error(t("bot.msg.baseUrlConfirmTest"));
       }
       const error = validateApi(profile.value);
       if (error) throw new Error(error);
       await persistPendingSecretIfAny();
       await checkApiProfile(profile.value);
       testResult.value = direct.value
-        ? "已找到本机 CLI。首次发送时验证登录和模型权限。"
-        : "密钥、地址与模型配置格式有效。未发送对话，首次发送时验证远端权限。";
+        ? t("bot.msg.directCliFound")
+        : t("bot.msg.apiConfigValid");
       return;
     }
     const { meta, latencyMs } = await probeBotMeta({
@@ -459,7 +458,12 @@ async function testConnection(): Promise<void> {
       port: Number(port.value),
       token: token.value.trim(),
     });
-    testResult.value = `✅ 连接成功：${meta.display_name} (${meta.engine} ${meta.version})，延迟 ${latencyMs}ms`;
+    testResult.value = t("bot.msg.localBotConnected", {
+      name: meta.display_name,
+      engine: meta.engine,
+      version: meta.version,
+      latency: latencyMs,
+    });
   } catch (err) {
     testResult.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -469,7 +473,7 @@ async function testConnection(): Promise<void> {
 
 async function handleSubmit(): Promise<void> {
   if (!name.value.trim() || (!profile.value && !token.value.trim())) {
-    testResult.value = profile.value ? "请填写 Bot 名称" : "请填写 Bot 名称与认证 Token。";
+    testResult.value = profile.value ? t("bot.msg.nameRequired") : t("bot.msg.nameTokenRequired");
     return;
   }
   if (profile.value) {
@@ -479,11 +483,11 @@ async function handleSubmit(): Promise<void> {
       initialDirectMode.value !== "build" &&
       !buildModeConfirmed.value
     ) {
-      testResult.value = "首次启用直连 CLI 可写模式（build）前，请先勾选下方的安全确认框";
+      testResult.value = t("bot.msg.buildModeConfirmRequired");
       return;
     }
     if (baseUrlChangedWithSavedSecret.value && !urlChangeConfirmed.value) {
-      testResult.value = "接口地址已变更，请先勾选下方安全确认框以防止密钥误发";
+      testResult.value = t("bot.msg.baseUrlConfirmSave");
       return;
     }
     const err = validateApi(profile.value);

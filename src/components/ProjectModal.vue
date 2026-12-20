@@ -110,7 +110,7 @@ async function browseWorkDir(): Promise<void> {
   if (picked) {
     workDir.value = picked;
   } else {
-    store.showToast("当前环境不支持系统目录选择器，请手动填写本机绝对路径。");
+    store.showToast(t("projectModal.msg.dirPickerUnsupported"));
   }
 }
 
@@ -157,8 +157,8 @@ async function refreshProjectBotModels(bot: BotConfig): Promise<void> {
     if (models.length === 0) {
       store.showToast(
         bot.api.provider === "codex"
-          ? "未找到本机 Codex 模型缓存，请先运行一次 codex 或手动输入模型 ID"
-          : "未返回可用模型列表，可手动输入模型 ID",
+          ? t("projectModal.msg.codexCacheMissing")
+          : t("projectModal.msg.noModels"),
       );
     }
   } catch (err) {
@@ -170,11 +170,11 @@ async function refreshProjectBotModels(bot: BotConfig): Promise<void> {
 
 async function handleSave(): Promise<void> {
   if (icon.value.trim() && projectIcon(icon.value) !== icon.value.trim()) {
-    store.showToast("项目图标只能填写一个字符或 Emoji");
+    store.showToast(t("projectModal.msg.iconSingleChar"));
     return;
   }
   if (!name.value.trim()) {
-    store.showToast("请输入项目名称");
+    store.showToast(t("projectModal.msg.nameRequired"));
     return;
   }
   for (const bot of scopedApiBots.value) {
@@ -210,7 +210,7 @@ async function handleSave(): Promise<void> {
       await store.setProjectBotModel(saved.id, bot.id, draft);
     }
   }
-  store.showToast(props.editingProject ? "项目设置已更新" : "已新建工作项目");
+  store.showToast(props.editingProject ? t("projectModal.msg.updated") : t("projectModal.msg.created"));
   emit("close");
 }
 </script>

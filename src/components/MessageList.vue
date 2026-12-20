@@ -100,9 +100,9 @@ async function saveEditReport(msg: ChatMessage): Promise<void> {
 async function copyReportSummary(summary: string): Promise<void> {
   try {
     await navigator.clipboard.writeText(summary);
-    store.showToast("📋 已复制会议报告正文");
+    store.showToast(t("msg.copiedReport"));
   } catch {
-    store.showToast("复制失败，请手动选中复制");
+    store.showToast(t("msg.copyManualFallback"));
   }
 }
 
@@ -145,7 +145,7 @@ async function copyDocContent(key: string, content: string): Promise<void> {
       copiedDocTimer = null;
     }, 1500);
   } catch {
-    store.showToast("复制文档内容失败");
+    store.showToast(t("msg.copyDocFailed"));
   }
 }
 
@@ -400,7 +400,7 @@ function startReply(msg: ChatMessage): void {
   store.replyDraft = {
     messageId: msg.id,
     senderName: msg.senderName,
-    excerpt: msg.text.replace(/\s+/g, " ").slice(0, 140) || "[附件消息]",
+    excerpt: msg.text.replace(/\s+/g, " ").slice(0, 140) || t("msg.attachmentPlaceholder"),
   };
 }
 

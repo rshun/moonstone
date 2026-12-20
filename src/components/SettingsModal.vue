@@ -176,7 +176,7 @@ const configuredMcpSources = computed<McpSourceEntry[]>(() => {
     return [
       {
         id: "moonstone",
-        label: "Moonstone 默认",
+        label: t("settings.msg.moonstoneDefault"),
         path: store.extensionsConfig.mcpConfigPath,
         format: "auto",
         enabled: true,
@@ -216,7 +216,7 @@ async function refreshUsageSummary(days = usageRangeDays.value): Promise<void> {
   try {
     usageSummary.value = await getUsageLedgerSummaryNative(days);
   } catch (err) {
-    usageError.value = err instanceof Error ? err.message : typeof err === "string" ? err : "读取用量失败";
+    usageError.value = err instanceof Error ? err.message : typeof err === "string" ? err : t("settings.msg.usageReadFailed");
   } finally {
     loadingUsage.value = false;
   }
@@ -280,7 +280,7 @@ async function saveModelPrice(): Promise<void> {
     cachedInputPer1M: Number(priceDraftCached.value) || 0,
     outputPer1M: Number(priceDraftOutput.value) || 0,
   });
-  store.showToast(`已保存模型「${priceDraftModel.value}」单价配置`);
+  store.showToast(t("settings.msg.priceSaved", { model: priceDraftModel.value }));
   priceDraftModel.value = "";
 }
 
@@ -353,7 +353,7 @@ async function addSkillsDir(rawDir?: string): Promise<void> {
   if (!dir) return;
   const existing = store.extensionsConfig.skillsDirs;
   if (existing.some((d) => d.trim().toLowerCase() === dir.toLowerCase())) {
-    store.showToast("该 Skills 目录已在列表中");
+    store.showToast(t("settings.msg.skillsDirExists"));
     return;
   }
   await store.saveExtensionsConfig({
@@ -361,7 +361,7 @@ async function addSkillsDir(rawDir?: string): Promise<void> {
     skillsDirs: [...existing, dir],
   });
   if (!rawDir) newSkillsDirInput.value = "";
-  store.showToast(`已添加 Skills 目录：${dir}`);
+  store.showToast(t("settings.msg.skillsDirAdded", { dir }));
 }
 
 async function browseAndAddSkillsDir(): Promise<void> {
@@ -369,7 +369,7 @@ async function browseAndAddSkillsDir(): Promise<void> {
   if (picked) {
     await addSkillsDir(picked);
   } else {
-    store.showToast("当前环境不支持目录选择器，请手动填写路径");
+    store.showToast(t("settings.msg.dirPickerUnsupported"));
   }
 }
 
@@ -402,7 +402,7 @@ async function togglePresetMcpSource(item: DetectedExtensionPathItem): Promise<v
   if (existing) {
     await store.toggleMcpSourceEnabled(existing.id);
     store.showToast(
-      existing.enabled ? `已暂停来源「${existing.label}」` : `已启用来源「${existing.label}」`,
+      existing.enabled ? t("settings.msg.mcpSourcePaused", { label: existing.label }) : t("settings.msg.mcpSourceEnabled", { label: existing.label }),
     );
     return;
   }
@@ -414,7 +414,7 @@ async function togglePresetMcpSource(item: DetectedExtensionPathItem): Promise<v
     format: item.format || "auto",
     enabled: true,
   });
-  store.showToast(`已关联来源：${cleanLabel}`);
+  store.showToast(t("settings.msg.mcpSourceLinked", { label: cleanLabel }));
 }
 
 async function enableAllDetectedMcpSources(): Promise<void> {
@@ -447,24 +447,24 @@ async function enableAllDetectedMcpSources(): Promise<void> {
     }
   }
   if (addedCount === 0) {
-    store.showToast("所有已存在的常用 Agent MCP 来源均已启用");
+    store.showToast(t("settings.msg.mcpAllEnabled"));
     return;
   }
   await store.saveExtensionsConfig({
     ...store.extensionsConfig,
     mcpSources: next,
   });
-  store.showToast(`✅ 已关联并启用 ${addedCount} 个本机 MCP 来源`);
+  store.showToast(t("settings.msg.mcpBatchEnabled", { count: addedCount }));
 }
 
 async function addCustomMcpSource(): Promise<void> {
   const nextPath = customMcpPathInput.value.trim();
   if (!nextPath) {
-    store.showToast("MCP 配置文件路径不能为空");
+    store.showToast(t("settings.msg.mcpPathRequired"));
     return;
   }
   const baseName = nextPath.split(/[\\/]/).filter(Boolean).pop() || "custom";
-  const label = customMcpLabelInput.value.trim() || `自定义 (${baseName})`;
+  const label = customMcpLabelInput.value.trim() || t("settings.msg.mcpCustomLabel", { name: baseName });
   const inferredId = `custom-${baseName.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_-]/g, "-").toLowerCase() || "src"}`;
   await store.upsertMcpSource({
     id: inferredId,
@@ -475,7 +475,7 @@ async function addCustomMcpSource(): Promise<void> {
   });
   customMcpPathInput.value = "";
   customMcpLabelInput.value = "";
-  store.showToast(`已添加 MCP 来源：${label}`);
+  store.showToast(t("settings.msg.mcpSourceAdded", { label }));
 }
 
 async function browseMcpConfigFile(): Promise<void> {
@@ -488,7 +488,7 @@ async function browseMcpConfigFile(): Promise<void> {
       customMcpFormat.value = "json";
     }
   } else {
-    store.showToast("当前环境不支持文件选择器，请手动填写路径");
+    store.showToast(t("settings.msg.filePickerUnsupported"));
   }
 }
 
@@ -500,10 +500,10 @@ async function handleProbeMcp(srv: McpServerSummary): Promise<void> {
     if (res.ok) {
       expandedMcpTools[srv.key] = true;
       store.showToast(
-        `✅ ${srv.sourceLabel} / ${srv.name} 可用：发现 ${res.tools.length} 个工具 (${res.latencyMs}ms)`,
+        t("settings.msg.mcpProbeOk", { source: srv.sourceLabel, name: srv.name, count: res.tools.length, latency: res.latencyMs }),
       );
     } else {
-      store.showToast(`❌ ${srv.name} 探测失败：${res.error || "连接异常"}`, 4500);
+      store.showToast(t("settings.msg.mcpProbeFailed", { name: srv.name, error: res.error || t("settings.msg.connectionError") }), 4500);
     }
   } catch (err) {
     store.showToast(err instanceof Error ? err.message : String(err), 4500);
