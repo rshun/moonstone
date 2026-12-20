@@ -20,6 +20,7 @@ import {
   formatUsageSummary,
   isDirect,
   isDirectModelDefault,
+  isMeetingReportMessage,
   isSupportedImageFile,
   isSupportedTextFile,
   mentionsApi,
@@ -360,10 +361,12 @@ test("resolveOrderedTargetBots preserves explicit user click order and filterCha
     { id: "m1", senderType: "bot", botId: "b1", text: "ds" },
     { id: "m2", senderType: "bot", botId: "b2", text: "oc" },
     { id: "s1", senderType: "system", kind: "context_divider", text: "reset" },
+    { id: "r1", senderType: "system", kind: "context_divider", text: "会议报告", summary: "## 结论\n通过" },
+    { id: "r2", senderType: "system", kind: "context_divider", text: "空白报告", summary: "   " },
     { id: "m3", senderType: "bot", botId: "b3", text: "grok" },
   ];
 
-  assert.equal(filterChatMessagesByBots(msgs, []).length, 5);
+  assert.equal(filterChatMessagesByBots(msgs, []).length, 7);
   assert.deepEqual(
     filterChatMessagesByBots(msgs, ["b2", "b1"]).map((m) => m.id),
     ["m1", "m2"],
@@ -371,6 +374,17 @@ test("resolveOrderedTargetBots preserves explicit user click order and filterCha
   assert.deepEqual(
     filterChatMessagesByBots(msgs, ["b3"], { includeUser: true }).map((m) => m.id),
     ["u1", "m3"],
+  );
+  assert.equal(isMeetingReportMessage(msgs[3]), false);
+  assert.equal(isMeetingReportMessage(msgs[4]), true);
+  assert.equal(isMeetingReportMessage(msgs[5]), false);
+  assert.deepEqual(
+    filterChatMessagesByBots(msgs, [], { onlyReports: true }).map((m) => m.id),
+    ["r1"],
+  );
+  assert.deepEqual(
+    filterChatMessagesByBots(msgs, ["b1"], { includeUser: true, onlyReports: true }).map((m) => m.id),
+    ["r1"],
   );
 });
 

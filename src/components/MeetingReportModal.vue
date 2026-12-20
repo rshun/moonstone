@@ -79,6 +79,7 @@ async function handleConfirmBgAppend(): Promise<void> {
 
 function handleKeydown(ev: KeyboardEvent): void {
   if (ev.key !== "Escape") return;
+  if (store.pendingExternalSend) return;
   if (bgModal.value) {
     store.closeAppendToProjectBg();
   } else if (reportModal.value?.open && !isGeneratingCurrentChat.value) {

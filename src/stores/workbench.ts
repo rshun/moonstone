@@ -444,8 +444,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const selectedMessageIds = ref<string[]>([]);
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
+  const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.0.2");
+  const appVersion = ref<string>("1.0.3");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1334,7 +1335,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("1.0.2").then((ver) => {
+    void getAppVersionNative("1.0.3").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1576,9 +1577,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   function resetAiFilter(): void {
     aiFilterBotIds.value = [];
     aiFilterIncludeUser.value = false;
+    aiFilterOnlyReports.value = false;
   }
 
   function toggleAiFilterBot(botId: string): void {
+    aiFilterOnlyReports.value = false;
     const idx = aiFilterBotIds.value.indexOf(botId);
     if (idx >= 0) {
       aiFilterBotIds.value = aiFilterBotIds.value.filter((id) => id !== botId);
@@ -1589,6 +1592,15 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   function toggleAiFilterIncludeUser(): void {
     aiFilterIncludeUser.value = !aiFilterIncludeUser.value;
+  }
+
+  function toggleAiFilterOnlyReports(): void {
+    const next = !aiFilterOnlyReports.value;
+    aiFilterOnlyReports.value = next;
+    if (next) {
+      aiFilterBotIds.value = [];
+      aiFilterIncludeUser.value = false;
+    }
   }
 
   async function selectDM(botId: string): Promise<void> {
@@ -7031,8 +7043,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     selectedMessageIds,
     aiFilterBotIds,
     aiFilterIncludeUser,
+    aiFilterOnlyReports,
     toggleAiFilterBot,
     toggleAiFilterIncludeUser,
+    toggleAiFilterOnlyReports,
     resetAiFilter,
     appVersion,
     appUpdateInfo,

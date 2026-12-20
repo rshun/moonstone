@@ -9,6 +9,7 @@ import {
   displayBotModelLabel,
   isDirect,
   isDirectModelDefault,
+  isMeetingReportMessage,
   isValidReasoningEffort,
   validateDirectModel,
   type ModelOverrideSource,
@@ -166,16 +167,25 @@ const filterableBots = computed(() => {
   return ordered;
 });
 
+const meetingReportCount = computed(
+  () => store.activeMessages.filter((m) => isMeetingReportMessage(m)).length,
+);
+
 const showAiFilter = computed(
   () =>
     Boolean(store.activeTarget) &&
-    filterableBots.value.length > 0 &&
-    (!store.isPrivate || filterableBots.value.some((b) => b.count > 0)),
+    (meetingReportCount.value > 0 ||
+      store.aiFilterOnlyReports ||
+      (filterableBots.value.length > 0 &&
+        (!store.isPrivate || filterableBots.value.some((b) => b.count > 0)))),
 );
 
-const isAiFilterActive = computed(() => store.aiFilterBotIds.length > 0);
+const isAiFilterActive = computed(
+  () => store.aiFilterOnlyReports || store.aiFilterBotIds.length > 0,
+);
 
 const aiFilterButtonLabel = computed(() => {
+  if (store.aiFilterOnlyReports) return t("header.aiFilterReportsOnly");
   if (!isAiFilterActive.value) return t("header.aiFilterAll");
   const firstId = store.aiFilterBotIds[0];
   const firstName = filterableBots.value.find((b) => b.id === firstId)?.name || "AI";
@@ -845,11 +855,28 @@ onBeforeUnmount(() => {
               type="button"
               class="mf-model-option mf-ai-filter-option"
               :class="{ active: !isAiFilterActive }"
-              @click="store.resetAiFilter()"
+              @click="
+                store.resetAiFilter();
+                aiFilterOpen = false;
+              "
             >
               <span>{{ !isAiFilterActive ? "✓" : "" }}</span>
               <span class="mf-ai-filter-opt-name">{{ t("header.aiFilterAllMsgs") }}</span>
               <span class="mf-ai-filter-count">{{ store.activeMessages.length }}</span>
+            </button>
+            <button
+              type="button"
+              class="mf-model-option mf-ai-filter-option"
+              :class="{ active: store.aiFilterOnlyReports }"
+              @click="
+                store.toggleAiFilterOnlyReports();
+                aiFilterOpen = false;
+              "
+            >
+              <span class="mf-ai-filter-check">{{ store.aiFilterOnlyReports ? "✓" : "" }}</span>
+              <span>📋</span>
+              <span class="mf-ai-filter-opt-name">{{ t("header.aiFilterReportsOption") }}</span>
+              <span class="mf-ai-filter-count">{{ meetingReportCount }}</span>
             </button>
             <button
               v-for="fb in filterableBots"
@@ -869,6 +896,7 @@ onBeforeUnmount(() => {
           </div>
           <div v-if="isAiFilterActive" class="mf-ai-filter-popover-foot">
             <button
+              v-if="store.aiFilterBotIds.length > 0"
               type="button"
               class="mf-mini-btn"
               :class="{ active: store.aiFilterIncludeUser }"
