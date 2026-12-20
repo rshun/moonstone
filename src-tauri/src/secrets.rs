@@ -1,4 +1,133 @@
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+const DELETED_SECRETS_FILE: &str = ".deleted_secrets.json";
+
+fn deleted_secrets_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("secrets").join(DELETED_SECRETS_FILE)
+}
+
+fn read_deleted_secret_ids(data_dir: &Path) -> BTreeSet<String> {
+    let path = deleted_secrets_path(data_dir);
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return BTreeSet::new();
+    };
+    serde_json::from_str::<BTreeSet<String>>(&raw).unwrap_or_default()
+}
+
+fn write_deleted_secret_ids(data_dir: &Path, ids: &BTreeSet<String>) -> Result<(), String> {
+    let dir = data_dir.join("secrets");
+    std::fs::create_dir_all(&dir).map_err(|_| "无法创建本机密钥存储目录")?;
+    let serialized =
+        serde_json::to_string(ids).map_err(|_| "序列化密钥删除状态失败".to_string())?;
+    let target = deleted_secrets_path(data_dir);
+    let tmp = dir.join(format!(".deleted_secrets.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serialized.as_bytes()).map_err(|_| "写入密钥删除标记失败")?;
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("更新密钥删除标记失败: {err}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_secret_deleted(data_dir: &Path, secret_id: &str) -> bool {
+    read_deleted_secret_ids(data_dir).contains(secret_id)
+}
+
+pub(crate) fn mark_secret_deleted(data_dir: &Path, secret_id: &str) -> Result<(), String> {
+    let mut ids = read_deleted_secret_ids(data_dir);
+    if ids.insert(secret_id.to_owned()) {
+        write_deleted_secret_ids(data_dir, &ids)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn clear_secret_deleted(data_dir: &Path, secret_id: &str) -> Result<(), String> {
+    let mut ids = read_deleted_secret_ids(data_dir);
+    if ids.remove(secret_id) {
+        write_deleted_secret_ids(data_dir, &ids)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn legacy_secret_id_for(secret_id: &str) -> &str {
+    if secret_id == SYNC_PASSPHRASE_SECRET_ID {
+        LEGACY_SYNC_PASSPHRASE_SECRET_ID
+    } else {
+        secret_id
+    }
+}
+
+/// Shared lazy-migration + deletion-tombstone resolution logic used by macOS Keychain
+/// (and unit-tested across all platforms).
+#[allow(dead_code)]
+pub(crate) fn load_with_legacy_fallback<FPrimary, FLegacy, FSave>(
+    data_dir: &Path,
+    secret_id: &str,
+    mut read_primary: FPrimary,
+    mut read_legacy: FLegacy,
+    mut save_primary: FSave,
+    not_found_msg: &str,
+) -> Result<String, String>
+where
+    FPrimary: FnMut(&str) -> Result<Option<String>, String>,
+    FLegacy: FnMut(&str) -> Result<Option<String>, String>,
+    FSave: FnMut(&str, &str) -> Result<(), String>,
+{
+    if let Some(val) = read_primary(secret_id)? {
+        return Ok(val);
+    }
+    if is_secret_deleted(data_dir, secret_id) {
+        return Err(not_found_msg.to_owned());
+    }
+    let legacy_id = legacy_secret_id_for(secret_id);
+    if let Some(val) = read_legacy(legacy_id)? {
+        let _ = save_primary(secret_id, &val);
+        return Ok(val);
+    }
+    Err(not_found_msg.to_owned())
+}
+
+#[allow(dead_code)]
+pub(crate) fn has_with_legacy_fallback<FPrimary, FLegacy>(
+    data_dir: &Path,
+    secret_id: &str,
+    mut exists_primary: FPrimary,
+    mut exists_legacy: FLegacy,
+) -> Result<bool, String>
+where
+    FPrimary: FnMut(&str) -> Result<bool, String>,
+    FLegacy: FnMut(&str) -> Result<bool, String>,
+{
+    if exists_primary(secret_id)? {
+        return Ok(true);
+    }
+    if is_secret_deleted(data_dir, secret_id) {
+        return Ok(false);
+    }
+    exists_legacy(legacy_secret_id_for(secret_id))
+}
+
+#[allow(dead_code)]
+pub(crate) fn delete_with_verification<FExists, FDelete>(
+    data_dir: &Path,
+    secret_id: &str,
+    mut exists_primary: FExists,
+    mut delete_primary: FDelete,
+) -> Result<(), String>
+where
+    FExists: FnMut(&str) -> Result<bool, String>,
+    FDelete: FnMut(&str) -> Result<bool, String>,
+{
+    if exists_primary(secret_id)? {
+        let ok = delete_primary(secret_id)?;
+        if !ok || exists_primary(secret_id)? {
+            return Err("删除系统凭据库中的密钥失败，请检查钥匙串权限后重试".into());
+        }
+    }
+    mark_secret_deleted(data_dir, secret_id)?;
+    Ok(())
+}
 
 pub fn validate_secret_id(secret_id: &str) -> Result<(), String> {
     if secret_id.len() < 4 || secret_id.len() > 64 {
@@ -28,7 +157,9 @@ pub fn validate_secret_value(secret: &str) -> Result<(), String> {
 pub fn save_secret(data_dir: &Path, secret_id: &str, secret: &str) -> Result<(), String> {
     validate_secret_id(secret_id)?;
     validate_secret_value(secret)?;
-    platform::save_secret(data_dir, secret_id, secret)
+    platform::save_secret(data_dir, secret_id, secret)?;
+    clear_secret_deleted(data_dir, secret_id)?;
+    Ok(())
 }
 
 pub fn load_secret(data_dir: &Path, secret_id: &str) -> Result<String, String> {
@@ -45,7 +176,9 @@ pub fn has_secret(data_dir: &Path, secret_id: &str) -> Result<bool, String> {
 
 pub fn delete_secret(data_dir: &Path, secret_id: &str) -> Result<(), String> {
     validate_secret_id(secret_id)?;
-    platform::delete_secret(data_dir, secret_id)
+    platform::delete_secret(data_dir, secret_id)?;
+    mark_secret_deleted(data_dir, secret_id)?;
+    Ok(())
 }
 
 pub fn load_local_bot_token(data_dir: &Path, secret_id: &str) -> Result<String, String> {
@@ -71,7 +204,9 @@ pub fn validate_passphrase(passphrase: &str) -> Result<(), String> {
 
 pub fn save_sync_passphrase(data_dir: &Path, passphrase: &str) -> Result<(), String> {
     validate_passphrase(passphrase)?;
-    platform::save_secret(data_dir, SYNC_PASSPHRASE_SECRET_ID, passphrase)
+    platform::save_secret(data_dir, SYNC_PASSPHRASE_SECRET_ID, passphrase)?;
+    clear_secret_deleted(data_dir, SYNC_PASSPHRASE_SECRET_ID)?;
+    Ok(())
 }
 
 pub fn load_sync_passphrase(data_dir: &Path) -> Result<String, String> {
@@ -85,7 +220,9 @@ pub fn has_sync_passphrase(data_dir: &Path) -> Result<bool, String> {
 }
 
 pub fn delete_sync_passphrase(data_dir: &Path) -> Result<(), String> {
-    platform::delete_secret(data_dir, SYNC_PASSPHRASE_SECRET_ID)
+    platform::delete_secret(data_dir, SYNC_PASSPHRASE_SECRET_ID)?;
+    mark_secret_deleted(data_dir, SYNC_PASSPHRASE_SECRET_ID)?;
+    Ok(())
 }
 
 pub(crate) fn migrate_legacy_dpapi_secrets(
@@ -274,7 +411,7 @@ mod platform {
                 stem
             };
             let target_path = secret_path(new_data_dir, target_id);
-            if target_path.exists() {
+            if target_path.exists() || super::is_secret_deleted(new_data_dir, target_id) {
                 continue;
             }
             let cipher = std::fs::read(&path)
@@ -349,6 +486,15 @@ mod platform {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn keychain_query_found(code: Option<i32>) -> Result<bool, String> {
+    match code {
+        Some(0) => Ok(true),
+        Some(44) => Ok(false), // errSecItemNotFound (-25300) as an 8-bit exit status
+        _ => Err("无法确认 macOS Keychain 项目状态，请检查钥匙串权限".into()),
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use std::io::Write;
@@ -403,7 +549,7 @@ mod platform {
             .stderr(Stdio::null())
             .output()
             .map_err(|_| "无法读取 macOS Keychain")?;
-        if !output.status.success() {
+        if !super::keychain_query_found(output.status.code())? {
             return Ok(None);
         }
         let raw = String::from_utf8(output.stdout).map_err(|_| "Keychain 密钥编码无效")?;
@@ -418,7 +564,7 @@ mod platform {
             .stderr(Stdio::null())
             .status()
             .map_err(|_| "无法查询 macOS Keychain")?;
-        Ok(status.success())
+        super::keychain_query_found(status.code())
     }
 
     pub fn migrate_legacy_dpapi_secrets(
@@ -453,44 +599,41 @@ mod platform {
     }
 
     pub fn load_secret(data_dir: &Path, secret_id: &str) -> Result<String, String> {
-        if let Some(val) = find_password(SERVICE, secret_id)? {
-            return Ok(val);
-        }
-        // Lazy silent fallback to legacy Mayflower Keychain namespace (never deletes old item).
-        let legacy_id = if secret_id == super::SYNC_PASSPHRASE_SECRET_ID {
-            super::LEGACY_SYNC_PASSPHRASE_SECRET_ID
-        } else {
-            secret_id
-        };
-        if let Some(val) = find_password(LEGACY_SERVICE, legacy_id)? {
-            let _ = save_secret(data_dir, secret_id, &val);
-            return Ok(val);
-        }
-        Err("未在 macOS Keychain 找到已保存的 API 密钥，请在 Bot 设置中输入密钥".into())
+        super::load_with_legacy_fallback(
+            data_dir,
+            secret_id,
+            |id| find_password(SERVICE, id),
+            |legacy_id| find_password(LEGACY_SERVICE, legacy_id),
+            |id, val| save_secret(data_dir, id, val),
+            "未在 macOS Keychain 找到已保存的 API 密钥，请在 Bot 设置中输入密钥",
+        )
     }
 
-    pub fn has_secret(_data_dir: &Path, secret_id: &str) -> Result<bool, String> {
-        if exists_in_service(SERVICE, secret_id)? {
-            return Ok(true);
-        }
-        let legacy_id = if secret_id == super::SYNC_PASSPHRASE_SECRET_ID {
-            super::LEGACY_SYNC_PASSPHRASE_SECRET_ID
-        } else {
-            secret_id
-        };
-        exists_in_service(LEGACY_SERVICE, legacy_id)
+    pub fn has_secret(data_dir: &Path, secret_id: &str) -> Result<bool, String> {
+        super::has_with_legacy_fallback(
+            data_dir,
+            secret_id,
+            |id| exists_in_service(SERVICE, id),
+            |legacy_id| exists_in_service(LEGACY_SERVICE, legacy_id),
+        )
     }
 
-    pub fn delete_secret(_data_dir: &Path, secret_id: &str) -> Result<(), String> {
-        let status = Command::new("/usr/bin/security")
-            .args(["delete-generic-password", "-a", secret_id, "-s", SERVICE])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|_| "无法删除 macOS Keychain 密钥")?;
-        let _ = status;
-        Ok(())
+    pub fn delete_secret(data_dir: &Path, secret_id: &str) -> Result<(), String> {
+        super::delete_with_verification(
+            data_dir,
+            secret_id,
+            |id| exists_in_service(SERVICE, id),
+            |id| {
+                let status = Command::new("/usr/bin/security")
+                    .args(["delete-generic-password", "-a", id, "-s", SERVICE])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|_| "无法删除 macOS Keychain 密钥".to_string())?;
+                Ok(status.success())
+            },
+        )
     }
 }
 
@@ -527,6 +670,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keychain_lookup_only_accepts_explicit_not_found() {
+        assert_eq!(keychain_query_found(Some(0)), Ok(true));
+        assert_eq!(keychain_query_found(Some(44)), Ok(false));
+        assert!(keychain_query_found(Some(1)).is_err());
+        assert!(keychain_query_found(None).is_err());
+    }
+
+    #[test]
     fn validates_secret_ids_and_values() {
         assert!(validate_secret_id("sec_bot_1234").is_ok());
         for bad in ["", "abc", "../escape", "bad/id", "bad space", "bad.id"] {
@@ -538,14 +689,7 @@ mod tests {
         }
     }
 
-    pub(crate) fn migrate_legacy_dpapi_secrets(
-    legacy_data_dir: &Path,
-    new_data_dir: &Path,
-) -> Result<usize, String> {
-    platform::migrate_legacy_dpapi_secrets(legacy_data_dir, new_data_dir)
-}
-
-#[cfg(windows)]
+    #[cfg(windows)]
     #[test]
     fn dpapi_round_trip_overwrite_tamper_and_delete() {
         let dir =
@@ -653,6 +797,124 @@ mod tests {
         // Second run is idempotent and skips already-migrated files.
         assert_eq!(migrate_legacy_dpapi_secrets(&legacy_dir, &new_dir).unwrap(), 0);
 
+        // Deleting a migrated secret records a tombstone so re-running migration does NOT resurrect it.
+        delete_secret(&new_dir, "sec_legacy_api").unwrap();
+        assert!(!has_secret(&new_dir, "sec_legacy_api").unwrap());
+        assert_eq!(migrate_legacy_dpapi_secrets(&legacy_dir, &new_dir).unwrap(), 0);
+        assert!(!has_secret(&new_dir, "sec_legacy_api").unwrap());
+
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deleted_secret_tombstone_blocks_legacy_keychain_fallback_and_verifies_delete() {
+        use std::collections::HashMap;
+        use std::cell::RefCell;
+
+        let dir = std::env::temp_dir().join(format!(
+            "moonstone_keychain_fallback_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let primary = RefCell::new(HashMap::<String, String>::new());
+        let mut legacy = HashMap::<String, String>::new();
+        legacy.insert("sec_mac_1".to_owned(), "sk-legacy-mac-key".to_owned());
+        legacy.insert(
+            LEGACY_SYNC_PASSPHRASE_SECRET_ID.to_owned(),
+            "legacy-mac-passphrase".to_owned(),
+        );
+
+        // 1. Lazy migration populates primary from legacy when not deleted.
+        let loaded = load_with_legacy_fallback(
+            &dir,
+            "sec_mac_1",
+            |id| Ok(primary.borrow().get(id).cloned()),
+            |leg_id| Ok(legacy.get(leg_id).cloned()),
+            |id, val| {
+                primary.borrow_mut().insert(id.to_owned(), val.to_owned());
+                Ok(())
+            },
+            "not found",
+        )
+        .unwrap();
+        assert_eq!(loaded, "sk-legacy-mac-key");
+        assert!(primary.borrow().contains_key("sec_mac_1"));
+
+        // 2. Failed primary delete (command exit false / item still exists) returns error and does NOT silently pass.
+        let failed_del = delete_with_verification(
+            &dir,
+            "sec_mac_1",
+            |id| Ok(primary.borrow().contains_key(id)),
+            |_id| Ok(false),
+        );
+        assert!(failed_del.is_err());
+        assert!(!is_secret_deleted(&dir, "sec_mac_1"));
+
+        // 3. Successful delete removes primary and records tombstone; legacy item remains untouched for rollback,
+        //    yet neither has_with_legacy_fallback nor load_with_legacy_fallback resurrects it!
+        delete_with_verification(
+            &dir,
+            "sec_mac_1",
+            |id| Ok(primary.borrow().contains_key(id)),
+            |id| {
+                primary.borrow_mut().remove(id);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(is_secret_deleted(&dir, "sec_mac_1"));
+        assert!(
+            !has_with_legacy_fallback(
+                &dir,
+                "sec_mac_1",
+                |id| Ok(primary.borrow().contains_key(id)),
+                |leg_id| Ok(legacy.contains_key(leg_id)),
+            )
+            .unwrap()
+        );
+        assert!(
+            load_with_legacy_fallback(
+                &dir,
+                "sec_mac_1",
+                |id| Ok(primary.borrow().get(id).cloned()),
+                |leg_id| Ok(legacy.get(leg_id).cloned()),
+                |id, val| {
+                    primary.borrow_mut().insert(id.to_owned(), val.to_owned());
+                    Ok(())
+                },
+                "not found",
+            )
+            .is_err()
+        );
+        assert!(!primary.borrow().contains_key("sec_mac_1"));
+
+        // 4. Sync passphrase legacy mapping obeys deletion tombstones too.
+        delete_with_verification(
+            &dir,
+            SYNC_PASSPHRASE_SECRET_ID,
+            |_id| Ok(false),
+            |_id| Ok(true),
+        )
+        .unwrap();
+        assert!(
+            !has_with_legacy_fallback(
+                &dir,
+                SYNC_PASSPHRASE_SECRET_ID,
+                |_id| Ok(false),
+                |leg_id| Ok(legacy.contains_key(leg_id)),
+            )
+            .unwrap()
+        );
+
+        // 5. Saving a brand-new rotated secret clears the tombstone.
+        clear_secret_deleted(&dir, "sec_mac_1").unwrap();
+        assert!(!is_secret_deleted(&dir, "sec_mac_1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

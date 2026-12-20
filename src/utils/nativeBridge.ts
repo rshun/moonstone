@@ -7,6 +7,7 @@ import type {
   AppUpdateProgressPayload,
   BotUsageRecordInput,
   ChatMessage,
+  SyncOpRecord,
   CloudSyncCandidate,
   DetectedExtensionPaths,
   DiscoveredAiProject,
@@ -378,7 +379,31 @@ export async function saveWorkbenchState(state: PersistedWorkbenchState): Promis
   localStorage.setItem(LS_STATE_KEY, json);
 }
 
-export async function persistMessage(msg: ChatMessage): Promise<boolean> {
+type JournalEntry = { spaceKey: string; op: SyncOpRecord };
+const journalPrefix = LS_STATE_KEY + ":outbox:";
+
+export async function loadSyncJournal(): Promise<JournalEntry[]> {
+  if (isTauriRuntime()) {
+    const rows = await tauriInvoke<string[]>("pending_sync_ops");
+    return rows.map((row) => JSON.parse(row));
+  }
+  return Object.keys(localStorage)
+    .filter((key) => key.startsWith(journalPrefix))
+    .map((key) => JSON.parse(localStorage.getItem(key)!));
+}
+
+export async function ackSyncJournal(ids: string[]): Promise<void> {
+  if (isTauriRuntime()) return tauriInvoke<void>("ack_sync_ops", { ids });
+  for (const id of ids) localStorage.removeItem(journalPrefix + id);
+}
+
+function saveBrowserJournal(ops: JournalEntry[]): void {
+  for (const entry of ops) {
+    localStorage.setItem(journalPrefix + entry.op.opId, JSON.stringify(entry));
+  }
+}
+
+export async function persistMessage(msg: ChatMessage, ops: JournalEntry[] = []): Promise<boolean> {
   const dto: StoredMessageDTO = {
     id: msg.id,
     chat_id: msg.chatId,
@@ -391,11 +416,11 @@ export async function persistMessage(msg: ChatMessage): Promise<boolean> {
     created_at: msg.createdAt,
   };
   if (isTauriRuntime()) {
-    return tauriInvoke<boolean>("upsert_message", { message: dto });
+    return tauriInvoke<boolean>("upsert_message", { message: dto, ops });
   }
   const key = LS_MSGS_PREFIX + msg.chatId;
   const list: ChatMessage[] = JSON.parse(localStorage.getItem(key) || "[]");
-  if (msg.botId && msg.seqId && list.some((m) => m.botId === msg.botId && m.seqId === msg.seqId)) {
+  if (msg.botId && msg.seqId && list.some((m) => m.id !== msg.id && m.botId === msg.botId && m.seqId === msg.seqId)) {
     return false;
   }
   const idx = list.findIndex((m) => m.id === msg.id);
@@ -405,7 +430,30 @@ export async function persistMessage(msg: ChatMessage): Promise<boolean> {
     list.push(msg);
   }
   localStorage.setItem(key, JSON.stringify(list.slice(-1000)));
+  saveBrowserJournal(ops);
   return true;
+}
+
+export async function loadSyncMessages(ids: string[], chatIds: string[]): Promise<ChatMessage[]> {
+  if (!ids.length) return [];
+  if (isTauriRuntime()) {
+    const rows = await tauriInvoke<string[]>("sync_message_payloads", { ids });
+    const parsed: ChatMessage[] = [];
+    for (const raw of rows) {
+      try {
+        const item = JSON.parse(raw) as ChatMessage;
+        if (item && typeof item.id === "string" && typeof item.chatId === "string") {
+          parsed.push(item);
+        }
+      } catch {
+        // Ignore corrupt individual row payload so sync loop remains resilient
+      }
+    }
+    return parsed;
+  }
+  const wanted = new Set(ids);
+  const lists = await Promise.all(chatIds.map((id) => loadMessagesForChat(id)));
+  return lists.flat().filter((m) => wanted.has(m.id));
 }
 
 export async function loadMessagesForChat(chatId: string, limit = 500): Promise<ChatMessage[]> {
@@ -773,6 +821,7 @@ export async function deletePersistedMessagesForChat(chatId: string): Promise<vo
 export async function deletePersistedMessagesByIds(
   chatId: string,
   messageIds: string[],
+  ops: JournalEntry[] = [],
 ): Promise<number> {
   const cleanIds = Array.from(new Set(messageIds.map((id) => id.trim()).filter(Boolean)));
   if (!chatId || cleanIds.length === 0) return 0;
@@ -780,6 +829,7 @@ export async function deletePersistedMessagesByIds(
     return tauriInvoke<number>("delete_messages_by_ids", {
       chatId,
       messageIds: cleanIds,
+      ops,
     });
   }
   const key = LS_MSGS_PREFIX + chatId;
@@ -787,6 +837,7 @@ export async function deletePersistedMessagesByIds(
   const idSet = new Set(cleanIds);
   const remaining = list.filter((m) => !idSet.has(m.id));
   localStorage.setItem(key, JSON.stringify(remaining));
+  saveBrowserJournal(ops);
   return list.length - remaining.length;
 }
 
@@ -822,7 +873,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "0.9.8"): Promise<string> {
+export async function getAppVersionNative(fallback = "0.9.9"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -834,7 +885,7 @@ export async function getAppVersionNative(fallback = "0.9.8"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "0.9.8"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "0.9.9"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }
@@ -1050,6 +1101,7 @@ export async function syncPullRemoteChangesNative(
       warning: "仅 Tauri 桌面端支持本地网盘目录同步",
       peerStates: [],
       remoteOps: [],
+      remoteOpEntries: [],
       newWatermarks: { ...watermarks },
       skippedCorruptLines: 0,
     };

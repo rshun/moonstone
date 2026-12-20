@@ -1,14 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import {
+  acknowledgeSyncOutbox,
+  applySyncPatch,
+  syncOutboxForSpace,
   buildSyncStateSnapshot,
+  computeSyncSpaceKey,
+  decodeRemoteOpsWithWatermarks,
   decryptSyncEnvelope,
+  encodeSyncPayloadForWrite,
   encryptSyncEnvelope,
   isEncryptedSyncEnvelope,
   mergeSyncMessages,
   mergeSyncStates,
+  normalizeCloudSyncDir,
+  prepareSyncOutboxBatch,
+  resolveSyncConfigUpdate,
   sanitizeMessageForSync,
+  SyncEpochAbortedError,
 } from "../src/services/syncEngine.ts";
 
 test("E2EE Web Crypto envelope round-trips and fails cleanly with wrong passphrase", async () => {
@@ -333,4 +344,408 @@ test("BUG-26: sync sanitization and merge strip device-local regenerateRecipient
     ],
   });
   assert.equal(merged.messagesByChat.c1[0].regenerateRecipientId, undefined);
+});
+
+test("Dropbox and OneDrive sync directories always pin under moonstone while custom dirs stay intact", () => {
+  assert.equal(normalizeCloudSyncDir("C:\\Users\\alice\\Dropbox"), "C:\\Users\\alice\\Dropbox\\moonstone");
+  assert.equal(
+    normalizeCloudSyncDir("C:\\Users\\alice\\Dropbox\\MoonstoneSync\\"),
+    "C:\\Users\\alice\\Dropbox\\moonstone",
+  );
+  assert.equal(
+    normalizeCloudSyncDir("D:\\OneDrive - Acme Corp\\Team\\Subfolder"),
+    "D:\\OneDrive - Acme Corp\\moonstone",
+  );
+  assert.equal(
+    normalizeCloudSyncDir("/Users/alice/Library/CloudStorage/OneDrive-Personal"),
+    "/Users/alice/Library/CloudStorage/OneDrive-Personal/moonstone",
+  );
+  assert.equal(
+    normalizeCloudSyncDir("/Users/alice/Library/CloudStorage/Dropbox-Work/MayflowerSync"),
+    "/Users/alice/Library/CloudStorage/Dropbox-Work/moonstone",
+  );
+  assert.equal(normalizeCloudSyncDir("/Users/alice/Dropbox/moonstone"), "/Users/alice/Dropbox/moonstone");
+
+  // Non-Dropbox/OneDrive custom paths and Windows OneDriveTemp cache are not hijacked
+  assert.equal(normalizeCloudSyncDir("D:\\NAS\\CustomSync\\"), "D:\\NAS\\CustomSync");
+  assert.equal(normalizeCloudSyncDir("D:\\OneDriveTemp\\scratch"), "D:\\OneDriveTemp\\scratch");
+  assert.equal(normalizeCloudSyncDir("/tmp/moonstone-test-sync"), "/tmp/moonstone-test-sync");
+});
+
+test("BUG-01 & BUG-03: outbox survives encryption/write failures, blocks mid-sync plaintext leak, and deduplicates replay", async () => {
+  const outbox = [
+    {
+      schema: "moonstone.sync_op.v1",
+      opId: "op_1",
+      deviceId: "local",
+      createdAt: "2026-12-19T10:00:00Z",
+      op: "upsert_message",
+      targetId: "m_1",
+      chatId: "c1",
+      message: {
+        id: "m_1",
+        chatId: "c1",
+        senderType: "user",
+        senderName: "我",
+        text: "First queued message",
+        createdAt: "2026-12-19T10:00:00Z",
+      },
+    },
+    {
+      schema: "moonstone.sync_op.v1",
+      opId: "op_2",
+      deviceId: "local",
+      createdAt: "2026-12-19T10:00:05Z",
+      op: "upsert_message",
+      targetId: "m_2",
+      chatId: "c1",
+      message: {
+        id: "m_2",
+        chatId: "c1",
+        senderType: "user",
+        senderName: "我",
+        text: "Second queued message",
+        createdAt: "2026-12-19T10:00:05Z",
+      },
+    },
+  ];
+
+  // BUG-03: E2EE enabled without passphrase must reject instead of writing plaintext
+  await assert.rejects(
+    () =>
+      prepareSyncOutboxBatch(outbox, {
+        deviceId: "win-device001",
+        snapshotE2ee: true,
+        isStillValid: () => true,
+        passphrase: "",
+      }),
+    /禁止写入明文/,
+  );
+  assert.equal(outbox.length, 2);
+
+  // BUG-03: Mid-sync config epoch flip (e.g. user enables E2EE while plaintext run is in flight) aborts write
+  let epochValid = true;
+  await assert.rejects(
+    async () => {
+      epochValid = false;
+      await encodeSyncPayloadForWrite("{\"projects\":[]}", {
+        snapshotE2ee: false,
+        isStillValid: () => epochValid,
+        passphrase: "",
+      });
+    },
+    (err) => err instanceof SyncEpochAbortedError,
+  );
+
+  // BUG-01: Write failure leaves outbox untouched; newly added op_3 during flight is preserved after op_1/op_2 ack
+  const prepared = await prepareSyncOutboxBatch(outbox, {
+    deviceId: "win-device001",
+    snapshotE2ee: true,
+    isStillValid: () => true,
+    passphrase: "correct-horse-battery-staple",
+  });
+  assert.equal(outbox.length, 2); // Not spliced before disk write succeeds!
+
+  // Simulate new message op_3 arriving while disk write is in flight
+  outbox.push({
+    ...outbox[0],
+    opId: "op_3",
+    targetId: "m_3",
+    message: { ...outbox[0].message, id: "m_3", text: "Arrived during write" },
+  });
+
+  // Simulate successful disk write -> acknowledge only prepared.sentOpIds
+  acknowledgeSyncOutbox(outbox, prepared.sentOpIds);
+  assert.deepEqual(
+    outbox.map((o) => o.opId),
+    ["op_3"],
+  );
+
+  // Duplicate opId replay in mergeSyncMessages is idempotent
+  const merged = mergeSyncMessages({
+    messagesByChat: {},
+    deletedMessageTombstones: {},
+    bots: [],
+    remoteOps: [
+      {
+        schema: "moonstone.sync_op.v1",
+        opId: "dup_op",
+        deviceId: "mac-peer001",
+        createdAt: "2026-12-19T10:01:00Z",
+        op: "upsert_message",
+        targetId: "m_dup",
+        chatId: "c1",
+        message: {
+          id: "m_dup",
+          chatId: "c1",
+          senderType: "user",
+          senderName: "我",
+          text: "Original",
+          createdAt: "2026-12-19T10:01:00Z",
+        },
+      },
+      {
+        schema: "moonstone.sync_op.v1",
+        opId: "dup_op",
+        deviceId: "mac-peer001",
+        createdAt: "2026-12-19T10:02:00Z",
+        op: "delete_message",
+        targetId: "m_dup",
+        deletedAt: "2026-12-19T10:02:00Z",
+      },
+    ],
+  });
+  assert.equal(merged.messagesByChat.c1.length, 1);
+});
+
+test("BUG-02: undecryptable remote ops hold file watermark and recover 100% after passphrase fix", async () => {
+  const rightPass = "shared-vault-passphrase-123";
+  const op1Plain = JSON.stringify({
+    schema: "moonstone.sync_op.v1",
+    opId: "op_plain_1",
+    deviceId: "mac-peer001",
+    createdAt: "2026-12-19T11:00:00Z",
+    op: "upsert_message",
+    targetId: "m_p1",
+    chatId: "c1",
+    message: { id: "m_p1", chatId: "c1", senderType: "user", senderName: "我", text: "Plain 1", createdAt: "2026-12-19T11:00:00Z" },
+  });
+  const op2Enc = await encryptSyncEnvelope(
+    JSON.stringify({
+      schema: "moonstone.sync_op.v1",
+      opId: "op_enc_2",
+      deviceId: "mac-peer001",
+      createdAt: "2026-12-19T11:01:00Z",
+      op: "upsert_message",
+      targetId: "m_e2",
+      chatId: "c1",
+      message: { id: "m_e2", chatId: "c1", senderType: "user", senderName: "我", text: "Encrypted 2", createdAt: "2026-12-19T11:01:00Z" },
+    }),
+    rightPass,
+  );
+  const op3Enc = await encryptSyncEnvelope(
+    JSON.stringify({
+      schema: "moonstone.sync_op.v1",
+      opId: "op_enc_3",
+      deviceId: "mac-peer001",
+      createdAt: "2026-12-19T11:02:00Z",
+      op: "upsert_message",
+      targetId: "m_e3",
+      chatId: "c1",
+      message: { id: "m_e3", chatId: "c1", senderType: "user", senderName: "我", text: "Encrypted 3", createdAt: "2026-12-19T11:02:00Z" },
+    }),
+    rightPass,
+  );
+
+  const wmKey = "mac-peer001/ops-2026-12.jsonl";
+  const pull = {
+    remoteOps: [op1Plain, op2Enc, op3Enc],
+    remoteOpEntries: [
+      { watermarkKey: wmKey, nextOffset: 100, rawLine: op1Plain },
+      { watermarkKey: wmKey, nextOffset: 350, rawLine: op2Enc },
+      { watermarkKey: wmKey, nextOffset: 600, rawLine: op3Enc },
+    ],
+    newWatermarks: { [wmKey]: 600 },
+  };
+
+  // Attempt 1: wrong passphrase -> Plain 1 is applied (offset 100), but Encrypted 2 & 3 hold watermark at 100!
+  const wrongAttempt = await decodeRemoteOpsWithWatermarks({
+    initialWatermarks: {},
+    pull,
+    passphrase: "wrong-passphrase-000",
+  });
+  assert.deepEqual(
+    wrongAttempt.decodedOps.map((o) => o.opId),
+    ["op_plain_1"],
+  );
+  assert.equal(wrongAttempt.confirmedWatermarks[wmKey], 100);
+  assert.deepEqual(wrongAttempt.blockedFiles, [wmKey]);
+  assert.ok(wrongAttempt.warnings.length > 0);
+
+  // Attempt 2: user fixes passphrase -> pull resumes from offset 100 and recovers both Encrypted 2 & 3!
+  const resumePull = {
+    remoteOps: [op2Enc, op3Enc],
+    remoteOpEntries: [
+      { watermarkKey: wmKey, nextOffset: 350, rawLine: op2Enc },
+      { watermarkKey: wmKey, nextOffset: 600, rawLine: op3Enc },
+    ],
+    newWatermarks: { [wmKey]: 600 },
+  };
+  const recovered = await decodeRemoteOpsWithWatermarks({
+    initialWatermarks: wrongAttempt.confirmedWatermarks,
+    pull: resumePull,
+    passphrase: rightPass,
+  });
+  assert.deepEqual(
+    recovered.decodedOps.map((o) => o.opId),
+    ["op_enc_2", "op_enc_3"],
+  );
+  assert.equal(recovered.confirmedWatermarks[wmKey], 600);
+  assert.deepEqual(recovered.blockedFiles, []);
+});
+
+test("BUG-06: switching sync directories isolates watermarks per sync space", () => {
+  const initial = {
+    enabled: true,
+    syncDir: "C:\\Users\\alice\\Dropbox",
+    deviceId: "win-local001",
+    e2eeEnabled: false,
+    devRoots: [],
+    watermarks: { "mac-1/ops-2026-12.jsonl": 4096 },
+  };
+  // Updating devRoots in same Dropbox space keeps pinned dir and watermarks
+  const sameSpace = resolveSyncConfigUpdate(initial, { devRoots: ["C:\\Dev"] });
+  assert.equal(sameSpace.spaceChanged, false);
+  assert.equal(sameSpace.next.syncDir, "C:\\Users\\alice\\Dropbox\\moonstone");
+  assert.equal(sameSpace.next.watermarks["mac-1/ops-2026-12.jsonl"], 4096);
+
+  // Switching to OneDrive pins to OneDrive\moonstone and starts with clean {} watermarks
+  const switched = resolveSyncConfigUpdate(sameSpace.next, {
+    syncDir: "C:\\Users\\alice\\OneDrive\\OldSubdir",
+  });
+  assert.equal(switched.spaceChanged, true);
+  assert.equal(switched.next.syncDir, "C:\\Users\\alice\\OneDrive\\moonstone");
+  assert.deepEqual(switched.next.watermarks, {});
+
+  // Switching back to Dropbox restores Dropbox's previously saved watermarks
+  const switchedBack = resolveSyncConfigUpdate(switched.next, {
+    syncDir: "C:\\Users\\alice\\Dropbox\\moonstone",
+  });
+  assert.equal(switchedBack.spaceChanged, true);
+  assert.equal(
+    switchedBack.next.watermarks["mac-1/ops-2026-12.jsonl"],
+    4096,
+  );
+  assert.notEqual(
+    computeSyncSpaceKey("C:\\Users\\alice\\Dropbox"),
+    computeSyncSpaceKey("C:\\Users\\alice\\OneDrive"),
+  );
+  // Windows drive and UNC paths are case-insensitive, while POSIX paths remain case-sensitive
+  assert.equal(
+    computeSyncSpaceKey("c:\\Users\\Alice\\Dropbox"),
+    computeSyncSpaceKey("C:\\users\\alice\\dropbox\\moonstone"),
+  );
+  assert.equal(
+    computeSyncSpaceKey("\\\\NAS\\Share\\SyncDir"),
+    computeSyncSpaceKey("\\\\nas\\share\\syncdir\\"),
+  );
+  assert.notEqual(computeSyncSpaceKey("/data/A"), computeSyncSpaceKey("/data/a"));
+});
+
+test("scoped outboxes survive serialization, directory changes and 5001 pending operations", () => {
+  const queues = new Map();
+  const a = computeSyncSpaceKey("/data/A");
+  const b = computeSyncSpaceKey("/data/a");
+  for (let i = 0; i < 5001; i++) syncOutboxForSpace(queues, a).push({ opId: String(i) });
+  const restored = new Map(Object.entries(JSON.parse(JSON.stringify(Object.fromEntries(queues)))));
+  assert.deepEqual(syncOutboxForSpace(restored, b), []);
+  const pending = syncOutboxForSpace(restored, a);
+  assert.equal(pending.length, 5001);
+  acknowledgeSyncOutbox(pending, pending.slice(0, 500).map((op) => op.opId));
+  assert.equal(pending.length, 4501);
+  assert.equal(pending[0].opId, "500");
+});
+
+test("cold delete, newer message protection and patch replay across pulls", () => {
+  const createdAt = "2026-12-01T00:00:00Z";
+  const updatedAt = "2026-12-02T00:00:00Z";
+  const base = { chatId: "c", targetId: "m", createdAt };
+  const message = { id: "m", chatId: "c", createdAt, text: "sample" };
+  const del = { ...base, op: "delete_message", opId: "del", deletedAt: createdAt };
+  const patch = { ...base, op: "patch_message", opId: "patch", patch: { updatedAt, excludeFromContext: true } };
+  const add = { ...base, op: "upsert_message", opId: "add", message };
+  const merge = (remoteOps, messagesByChat = {}) => mergeSyncMessages({
+    remoteOps, messagesByChat, bots: [], deletedMessageTombstones: {},
+  });
+  assert.deepEqual(merge([del]).deletedIdsByChat, { c: ["m"] });
+  assert.deepEqual(merge([del], { c: [{ ...message, updatedAt }] }).deletedIdsByChat, {});
+  const waiting = merge([patch]).deferredPatches;
+  assert.deepEqual(waiting, [patch]);
+  const retry = merge([...JSON.parse(JSON.stringify(waiting)), add]);
+  assert.equal(retry.upsertedMessages[0].excludeFromContext, true);
+  assert.deepEqual(retry.deferredPatches, []);
+  assert.equal(merge([patch], { c: [message] }).upsertedMessages[0].excludeFromContext, true);
+});
+
+test("independent message fields converge after offline edits, reload and full replay", () => {
+  const createdAt = "2026-01-01T10:00:00Z";
+  const base = { id: "m", chatId: "c", createdAt, pinned: false, excludeFromContext: false };
+  const a = { updatedAt: "2026-01-01T10:01:00Z", excludeFromContext: true, summary: "edited" };
+  const b = { updatedAt: "2026-01-01T10:02:00Z", pinned: true, useAsContextAnchor: true };
+  const receive = (msg, patch, opId) => mergeSyncMessages({
+    bots: [], messagesByChat: { c: [structuredClone(msg)] }, deletedMessageTombstones: {},
+    remoteOps: [{ op: "patch_message", targetId: "m", chatId: "c", opId, patch }],
+  }).messagesByChat.c[0];
+  const first = receive(applySyncPatch(base, a, "a"), b, "b");
+  const second = receive(applySyncPatch(base, b, "b"), a, "a");
+  assert.deepEqual(first, second);
+  assert.equal(first.updatedAt, b.updatedAt);
+  assert.equal(first.summary, "edited");
+  assert.ok(first.pinned && first.excludeFromContext && first.useAsContextAnchor);
+  assert.deepEqual(receive(first, { updatedAt: a.updatedAt, pinned: false }, "z"), first);
+  const replay = mergeSyncMessages({
+    bots: [], messagesByChat: { c: [second] }, deletedMessageTombstones: {},
+    remoteOps: [{ op: "upsert_message", opId: "r", message: { ...base, updatedAt: b.updatedAt } }],
+  }).messagesByChat.c[0];
+  assert.ok(replay.pinned && replay.excludeFromContext);
+  assert.equal(replay.summary, "edited");
+});
+
+test("same-field ties use operation ID independently of arrival order", () => {
+  const msg = { createdAt: "2026-01-01T00:00:00Z" };
+  const updatedAt = "2026-01-01T00:01:00Z";
+  const pin = (m) => applySyncPatch(m, { updatedAt, pinned: true }, "b");
+  const unpin = (m) => applySyncPatch(m, { updatedAt, pinned: false }, "a");
+  assert.deepEqual(pin(unpin(msg)), unpin(pin(msg)));
+  assert.equal(unpin(pin(msg)).pinned, true);
+});
+
+test("pending SQLite writes retain the original space and enabled flag", async () => {
+  const src = fs.readFileSync(new URL("../src/stores/workbench.ts", import.meta.url), "utf8");
+  const section = (start, end) => src.slice(src.indexOf(start), src.indexOf(end, src.indexOf(start)));
+  const body = section("async function appendAndPersistMessage", "async function resetActiveDmSession")
+    + section("function captureSyncSpace", "function scheduleSyncPush");
+  const syncConfig = { value: { enabled: true, syncDir: "/A" } };
+  const syncOutboxes = new Map();
+  const writes = [];
+  const env = {
+    syncConfig, syncOutboxes, computeSyncSpaceKey, syncOutboxForSpace, sanitizeMessageForSync,
+    messagesByChat: { c: [] }, bots: { value: [] }, botRuntime: {}, createId: () => "id",
+    buildBotHandleLookup: () => ({ handleByBotId: {} }), scheduleSyncPush: () => {},
+    persistMessage: async (_, ops) => { writes.push(ops); return true; },
+  };
+  const append = new Function(...Object.keys(env), stripTypeScriptTypes(body) + ";return appendAndPersistMessage")(...Object.values(env));
+  const pending = append({ id: "m", chatId: "c" });
+  syncConfig.value.syncDir = "/B";
+  await pending;
+  assert.equal(writes[0][0].spaceKey, "/A");
+  assert.equal(syncOutboxes.get("/A")[0].targetId, "m");
+  syncConfig.value.enabled = false;
+  const disabled = append({ id: "n", chatId: "c" });
+  syncConfig.value.enabled = true;
+  await disabled;
+  assert.deepEqual(writes[1], []);
+  assert.equal(syncOutboxes.has("/B"), false);
+});
+
+test("journal owns new operations and stale snapshots cannot redirect them", async () => {
+  const src = fs.readFileSync(new URL("../src/stores/workbench.ts", import.meta.url), "utf8");
+  const body = src.slice(src.indexOf("async function restoreSyncOutboxes"), src.indexOf("function captureSyncSpace"));
+  const op = { opId: "new", op: "delete_message", targetId: "m", deletedAt: "2026-01-01T00:00:00Z" };
+  const old = { opId: "old" };
+  const journal = [{ spaceKey: "/A", op }];
+  const env = {
+    computeSyncSpaceKey, syncOutboxForSpace, syncOutboxes: new Map(), legacyOutboxes: new Map(),
+    deletedMessageTombstones: {}, loadSyncJournal: async () => journal,
+  };
+  const restore = new Function(...Object.keys(env), stripTypeScriptTypes(body) + ";return restoreSyncOutboxes")(...Object.values(env));
+  await restore({ "/B": [op], "/A": [old] });
+  assert.deepEqual(env.syncOutboxes.get("/A"), [old, op]);
+  assert.equal(env.syncOutboxes.has("/B"), false);
+  assert.equal(env.deletedMessageTombstones.m, op.deletedAt);
+  const snapshot = Object.fromEntries(env.legacyOutboxes);
+  assert.deepEqual(snapshot, { "/A": [old] });
+  journal.length = 0;
+  await restore(snapshot);
+  assert.deepEqual(env.syncOutboxes.get("/A"), [old]);
 });

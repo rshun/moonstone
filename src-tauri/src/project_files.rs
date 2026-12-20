@@ -581,6 +581,7 @@ fn run_readonly_git(root: &Path, args: &[&str]) -> Result<String, String> {
         .arg(root)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .map_err(|e| format!("无法执行 git 命令（请确认已安装 Git）: {e}"))?;
 
@@ -626,6 +627,50 @@ pub fn get_git_branch(work_dir: String) -> Result<Option<String>, String> {
         }
     }
     Ok(None)
+}
+
+pub(crate) fn summarize_readonly_git_head(work_dir: &Path) -> Option<String> {
+    if !work_dir.is_dir() {
+        return None;
+    }
+    let inside = run_readonly_git(work_dir, &["rev-parse", "--is-inside-work-tree"]).ok()?;
+    if !inside.trim().eq_ignore_ascii_case("true") {
+        return None;
+    }
+    let branch = run_readonly_git(work_dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            run_readonly_git(work_dir, &["rev-parse", "--short", "HEAD"])
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(|sha| format!("HEAD@{sha}"))
+        })?;
+    let status_summary = match run_readonly_git(work_dir, &["status", "--porcelain=v1", "-uall"]) {
+        Ok(raw) => {
+            let (items, _) = parse_git_status_lines(&raw);
+            if items.is_empty() {
+                "工作区干净（无未提交改动）".to_owned()
+            } else {
+                let preview: Vec<&str> = items.iter().take(40).map(|i| i.content.as_str()).collect();
+                if items.len() > 40 {
+                    format!(
+                        "共 {} 项变更（前 40 项：{} …）",
+                        items.len(),
+                        preview.join("; ")
+                    )
+                } else {
+                    format!("共 {} 项变更（{}）", items.len(), preview.join("; "))
+                }
+            }
+        }
+        Err(_) => "状态未采集".to_owned(),
+    };
+    Some(format!(
+        "宿主已预采集只读 Git 摘要（请勿再调用终端 git 命令或读取 .git 目录）：当前分支 = {branch}；{status_summary}。\n"
+    ))
 }
 
 #[tauri::command]

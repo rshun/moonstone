@@ -31,6 +31,7 @@ export interface SyncConfig {
   e2eeEnabled: boolean;
   devRoots: string[];
   watermarks: Record<string, number>;
+  watermarksByDir?: Record<string, Record<string, number>>;
   lastSyncedAt?: string;
 }
 
@@ -77,11 +78,18 @@ export interface SyncDeviceState {
   promptPresets?: SystemPromptPreset[];
 }
 
+export interface SyncRemoteOpEntry {
+  watermarkKey: string;
+  nextOffset: number;
+  rawLine: string;
+}
+
 export interface SyncPullResult {
   ready: boolean;
   warning?: string | null;
   peerStates: Array<{ deviceId: string; payload: string }>;
   remoteOps: string[];
+  remoteOpEntries?: SyncRemoteOpEntry[];
   newWatermarks: Record<string, number>;
   skippedCorruptLines: number;
 }
@@ -442,7 +450,10 @@ export interface ReplyQuote {
   quoteOnly?: boolean;
 }
 
+export type SyncField = Exclude<keyof NonNullable<SyncOpRecord["patch"]>, "updatedAt">;
+
 export interface ChatMessage {
+  syncFieldVersions?: Partial<Record<SyncField, { at: string; opId: string }>>;
   apiRecipients?: string[];
   apiRecipientHandles?: string[];
   kind?: "message" | "context_divider";
@@ -554,6 +565,9 @@ export interface PersistedWorkbenchState {
   contextBudgetPreset?: ContextBudgetPreset;
   usageUnitPrices?: Record<string, UsageUnitPrice>;
   syncConfig?: SyncConfig;
+  pendingSyncOps?: SyncOpRecord[]; // Legacy, ownership unknown
+  syncOutboxes?: Record<string, SyncOpRecord[]>;
+  deferredSyncPatches?: Record<string, SyncOpRecord[]>;
   localProjectPaths?: Record<string, LocalProjectPathBinding>;
   deletedProjectTombstones?: Record<string, string>;
   deletedRequirementTombstones?: Record<string, string>;

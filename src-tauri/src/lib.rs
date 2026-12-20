@@ -235,8 +235,27 @@ fn save_workbench_state(state: State<AppState>, payload_json: String) -> Result<
 }
 
 #[tauri::command]
-fn upsert_message(state: State<AppState>, message: StoredMessage) -> Result<bool, String> {
-    state.store.upsert_message(&message)
+fn pending_sync_ops(state: State<AppState>) -> Result<Vec<String>, String> {
+    state.store.pending_sync_ops()
+}
+
+#[tauri::command]
+fn ack_sync_ops(state: State<AppState>, ids: Vec<String>) -> Result<(), String> {
+    state.store.ack_sync_ops(&ids)
+}
+
+#[tauri::command]
+fn upsert_message(
+    state: State<AppState>,
+    message: StoredMessage,
+    ops: Option<Vec<serde_json::Value>>,
+) -> Result<bool, String> {
+    state.store.upsert_with_ops(&message, ops.as_deref().unwrap_or_default())
+}
+
+#[tauri::command]
+fn sync_message_payloads(state: State<AppState>, ids: Vec<String>) -> Result<Vec<String>, String> {
+    state.store.sync_message_payloads(&ids)
 }
 
 #[tauri::command]
@@ -561,8 +580,9 @@ fn delete_messages_by_ids(
     state: State<AppState>,
     chat_id: String,
     message_ids: Vec<String>,
+    ops: Option<Vec<serde_json::Value>>,
 ) -> Result<usize, String> {
-    state.store.delete_messages_by_ids(&chat_id, &message_ids)
+    state.store.delete_messages_by_ids(&chat_id, &message_ids, ops.as_deref().unwrap_or_default())
 }
 
 #[tauri::command]
@@ -680,8 +700,47 @@ pub fn run() {
             let home_dir = std::env::var_os("USERPROFILE")
                 .or_else(|| std::env::var_os("HOME"))
                 .map(PathBuf::from);
-            let _migration_report =
+            let migration_report =
                 migration::migrate_from_legacy_mayflower_if_needed(&data_dir, home_dir.as_deref());
+            if let Some(fatal_err) = migration_report.fatal_db_error {
+                let msg = format!(
+                    "旧版 Mayflower 数据库迁移失败，为保护您的历史聊天与项目数据，本次已中止创建新数据库。\n\n原因：{fatal_err}\n\n请先关闭正在运行的旧版 Mayflower 并确认磁盘可写后，重新启动 Moonstone 自动重试迁移。"
+                );
+                eprintln!("moonstone fatal migration block: {msg}");
+                #[cfg(desktop)]
+                {
+                    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                    let _ = app
+                        .dialog()
+                        .message(msg.clone())
+                        .title("Moonstone 数据迁移失败")
+                        .kind(MessageDialogKind::Error)
+                        .blocking_show();
+                }
+                return Err(msg.into());
+            }
+            #[cfg(desktop)]
+            if migration_report.review_ledger || migration_report.review_extensions {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                let mut notes = Vec::new();
+                if migration_report.review_extensions {
+                    notes.push("已保留 Moonstone 中已有的扩展文件。请对照 Mayflower 核对配置和 Skills。");
+                }
+                if migration_report.review_ledger {
+                    notes.push("使用量账本迁移未完成，历史统计可能不完整。请核对两份账本和磁盘空间，重启时将重试。");
+                }
+                app.dialog().message(notes.join("\n")).title("Moonstone 迁移提示")
+                    .kind(MessageDialogKind::Warning).show(|_| {});
+            }
+            #[cfg(desktop)]
+            if migration_report.review_legacy_history {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                let _ = app.dialog()
+                    .message("Moonstone 已有设置或数据，但没有聊天记录。已保留两个数据库。若需恢复，请先备份两个应用的数据目录，再从 Mayflower 导出所需历史并导入 Moonstone。")
+                    .title("发现 Mayflower 历史消息")
+                    .kind(MessageDialogKind::Warning)
+                    .blocking_show();
+            }
             let db_path = data_dir.join("moonstone.db");
             let store = LocalStore::open(&db_path)?;
             app.manage(AppState {
@@ -710,7 +769,10 @@ pub fn run() {
             load_local_bot_token,
             load_workbench_state,
             save_workbench_state,
+            pending_sync_ops,
+            ack_sync_ops,
             upsert_message,
+            sync_message_payloads,
             list_messages,
             search_messages,
             get_bot_cursor,

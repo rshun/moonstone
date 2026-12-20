@@ -723,7 +723,7 @@ export const zhCN = {
   "sync.title": "Windows ↔ macOS 跨平台网盘同步",
   "sync.subtitle": "基于本机 Dropbox / OneDrive / iCloud Drive 文件夹增量同步；每台设备只写自己目录，零 SQLite 锁死与冲突副本，严格零凭据出机。",
   "sync.enableLabel": "启用跨端网盘同步",
-  "sync.dirLabel": "网盘同步根目录（建议指向 Dropbox / OneDrive 下的 MoonstoneSync，亦兼容原 MayflowerSync）",
+  "sync.dirLabel": "网盘同步根目录（Dropbox / OneDrive 自动固定至其下的 moonstone 目录）",
   "sync.detectBtn": "🔍 自动探测网盘目录",
   "sync.pickDirBtn": "📂 选择文件夹",
   "sync.deviceIdLabel": "本机设备同步标识（独占写入目录）",
@@ -736,6 +736,7 @@ export const zhCN = {
   "sync.e2eeSaveBtn": "保存口令并启用 E2EE",
   "sync.e2eeClearBtn": "清除口令",
   "sync.syncNowBtn": "🔄 立即同步",
+  "sync.resyncBtn": "🔁 重新拉取历史",
   "sync.statusLabel": "当前同步状态：",
   "sync.lastSynced": "最近同步：",
   "sync.noticeNoDir": "未自动发现 Dropbox / OneDrive 目录，请点击右侧手动选择文件夹",
@@ -743,6 +744,7 @@ export const zhCN = {
   "sync.noticePassShort": "⚠ 同步口令长度至少为 8 个字符",
   "sync.noticePassSaved": "✅ 已加密保存同步口令并启用端到端加密",
   "sync.noticePassCleared": "已清除本机保存的同步加密口令",
+  "sync.noticeResyncStarted": "🔁 已重置当前目录同步水位并重新拉取远端历史",
 
   // Other Modals / Drawers
   "botOps.title": "{name} — 实例运维控制台",
