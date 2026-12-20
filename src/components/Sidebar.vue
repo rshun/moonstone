@@ -245,7 +245,7 @@ function toggleTopicIconPicker(reqId: string): void {
 
 async function selectProjectIcon(projectId: string, icon: string): Promise<void> {
   if (projectIcon(icon) !== icon) {
-    store.showToast("项目图标只能填写一个字符或 Emoji");
+    store.showToast(t("projectModal.msg.iconSingleChar"));
     return;
   }
   await store.updateProjectIcon(projectId, icon);

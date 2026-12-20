@@ -365,10 +365,10 @@ function refreshContextMeterNow(): void {
   }
   const draftFilesNote = stagedFiles.value
     .filter((f) => !f.type.startsWith("image/"))
-    .map((f) => `附件文件 \`${f.name}\` (${f.size} B)`)
+    .map((f) => t("composer.msg.attachedFile", { name: f.name, size: f.size }))
     .join("\n");
   const draftProjNote = stagedProjectFiles.value
-    .map((pf) => `项目文件 \`${pf.relPath}\` (${pf.size} B)`)
+    .map((pf) => t("composer.msg.projectFile", { path: pf.relPath, size: pf.size }))
     .join("\n");
   const combinedDraftText = [inputText.value, draftFilesNote, draftProjNote]
     .filter(Boolean)
@@ -501,7 +501,7 @@ const turnPeerOverrideNote = computed(() => {
 async function loadGitSnapshot(kind: "status" | "diff" | "diff_staged" | "log"): Promise<void> {
   gitKind.value = kind;
   if (!activeWorkDir.value) {
-    gitError.value = "当前项目尚未绑定本机工作目录";
+    gitError.value = t("composer.msg.noWorkDir");
     gitSnapshot.value = null;
     selectedGitPaths.value = [];
     return;
@@ -516,7 +516,7 @@ async function loadGitSnapshot(kind: "status" | "diff" | "diff_staged" | "log"):
     }
     selectedGitPaths.value = snap.files.map((f) => f.relPath);
   } catch (err) {
-    gitError.value = err instanceof Error ? err.message : typeof err === "string" ? err : "读取 Git 失败";
+    gitError.value = err instanceof Error ? err.message : typeof err === "string" ? err : t("composer.msg.gitReadFailed");
     gitSnapshot.value = null;
     selectedGitPaths.value = [];
   } finally {
@@ -558,13 +558,13 @@ function mountSelectedGitContext(): void {
 
   const titleMap: Record<typeof snap.kind, string> = {
     status: "Git Status",
-    diff: "Git Diff (工作区)",
-    diff_staged: "Git Diff (暂存区)",
+    diff: t("composer.msg.gitDiffWorktree"),
+    diff_staged: t("composer.msg.gitDiffStaged"),
     log: "Git Log",
   };
   const body = chosen.map((f) => f.content).join("\n\n");
   const fenceLang = snap.kind === "diff" || snap.kind === "diff_staged" ? "diff" : "text";
-  const block = `### ${titleMap[snap.kind]}（分支 \`${snap.branch}\`）\n\`\`\`${fenceLang}\n${body}\n\`\`\``;
+  const block = `${t("composer.msg.gitBlockHeader", { title: titleMap[snap.kind], branch: snap.branch })}\n\`\`\`${fenceLang}\n${body}\n\`\`\``;
   inputText.value = inputText.value.trim() ? `${inputText.value.trim()}\n\n${block}\n` : `${block}\n`;
   gitPopoverOpen.value = false;
   void nextTick(() => textareaRef.value?.focus());
@@ -829,7 +829,7 @@ function insertProjectFileMention(file: ProjectFileEntry): void {
     (f) => f.relPath.toLowerCase() === file.relPath.toLowerCase(),
   );
   if (exists) {
-    store.showToast(`已引用项目文件：${file.relPath}`, 1600);
+    store.showToast(t("composer.msg.fileReferenced", { path: file.relPath }), 1600);
     return;
   }
   stagedProjectFiles.value.push(file);
@@ -979,7 +979,7 @@ function appendFiles(incoming: File[]): void {
     stagedFiles.value.push(f);
   }
   if (skipped.length > 0) {
-    store.showToast(`已跳过重复文件：${skipped.join("、")}`, 2000);
+    store.showToast(t("composer.msg.skippedDuplicates", { files: skipped.join(locale.value === "en" ? ", " : "、") }), 2000);
   }
 }
 

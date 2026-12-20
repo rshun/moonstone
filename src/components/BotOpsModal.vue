@@ -141,7 +141,7 @@ async function handleCheckUpgrade(): Promise<void> {
   } catch (err) {
     if (generation !== panelGeneration) return;
     upgradeInfo.value = null;
-    upgradeError.value = err instanceof Error ? err.message : "检查更新失败";
+    upgradeError.value = err instanceof Error ? err.message : t("botOps.msg.checkUpdateFailed");
   } finally {
     if (generation === panelGeneration) checkingUpgrade.value = false;
   }
@@ -161,7 +161,7 @@ async function handleRunUpgrade(target: BotUpgradeTarget): Promise<void> {
     const res = await store.triggerManagedBotUpgrade(id, target, expectedTag);
     if (generation !== panelGeneration) return;
     if (res.restarting) {
-      upgradeSummary.value = res.summary || "Bot 正在重启";
+      upgradeSummary.value = res.summary || t("botOps.msg.restarting");
       return;
     }
     const after = await store.checkManagedBotUpgrade(id);
@@ -169,26 +169,26 @@ async function handleRunUpgrade(target: BotUpgradeTarget): Promise<void> {
     upgradeInfo.value = after;
     if (target !== "bot") {
       if (after.cli_error || !after.cli_current) {
-        upgradeError.value = after.cli_error || "更新后无法读取 CLI 版本，请重新检查";
+        upgradeError.value = after.cli_error || t("botOps.msg.cliVersionUnreadable");
         return;
       }
       if (after.cli_update_available ||
           (before.cli_update_available && after.cli_current === before.cli_current)) {
         const hint = /codex/i.test(before.cli_display)
-          ? "请检查 CODEX_BIN 是否指向 npm 安装的 Codex。"
-          : "请检查服务端 CLI 安装路径和写入权限。";
-        upgradeError.value = `当前 CLI 仍为 ${after.cli_current}，未完成更新。${hint}`;
+          ? t("botOps.msg.codexBinHint")
+          : t("botOps.msg.cliPathHint");
+        upgradeError.value = t("botOps.msg.cliUnchanged", { version: after.cli_current || "", hint });
         return;
       }
       if (target === "cli" && directCLI.value && before.cli_current === after.cli_current) {
-        upgradeSummary.value = `已执行 agy update，版本未变化（${after.cli_current}）`;
+        upgradeSummary.value = t("botOps.msg.agyUnchanged", { version: after.cli_current || "" });
         return;
       }
     }
-    upgradeSummary.value = res.summary || "更新指令已执行";
+    upgradeSummary.value = res.summary || t("botOps.msg.updateExecuted");
   } catch (err) {
     if (generation !== panelGeneration) return;
-    upgradeError.value = err instanceof Error ? err.message : "执行更新失败";
+    upgradeError.value = err instanceof Error ? err.message : t("botOps.msg.updateFailed");
   } finally {
     if (generation === panelGeneration) runningUpgrade.value = null;
   }
@@ -205,7 +205,7 @@ async function loadLog(silent = false): Promise<void> {
       logBoxRef.value.scrollTop = logBoxRef.value.scrollHeight;
     }
   } catch (err) {
-    logError.value = err instanceof Error ? err.message : "读取日志失败";
+    logError.value = err instanceof Error ? err.message : t("botOps.msg.logReadFailed");
   } finally {
     if (!silent) loadingLog.value = false;
   }
@@ -220,7 +220,7 @@ async function copyLog(): Promise<void> {
       logCopied.value = false;
     }, 1800);
   } catch {
-    store.showToast("复制日志失败");
+    store.showToast(t("botOps.msg.logCopyFailed"));
   }
 }
 

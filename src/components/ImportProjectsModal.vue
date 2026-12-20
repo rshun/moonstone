@@ -111,7 +111,7 @@ async function runScan(customDir?: string): Promise<void> {
     }
     selectedPaths.value = nextSel;
   } catch (err) {
-    store.showToast(`❌ 扫描本机 AI 项目失败：${err instanceof Error ? err.message : "读取异常"}`);
+    store.showToast(t("importModal.msg.scanFailed", { error: err instanceof Error ? err.message : t("importModal.msg.readError") }));
   } finally {
     loading.value = false;
   }
@@ -151,14 +151,14 @@ function clearSelection(): void {
 async function pickBundleFile(): Promise<void> {
   bundleError.value = "";
   try {
-    const picked = await pickAndReadJsonDocument("选择 Moonstone 项目导出包 (.json)");
+    const picked = await pickAndReadJsonDocument(t("importModal.msg.pickBundleTitle"));
     if (!picked) return;
     bundleFilePath.value = picked.path;
     const parsed = parseTransferBundle(picked.content);
     if (parsed.kind !== "project") {
       parsedBundle.value = null;
       bundleError.value =
-        "所选文件是单个「话题导出包 (topic_export.v1)」，请在侧边栏目标项目菜单（⋯ → 📥 导入话题）中导入。";
+        t("importModal.msg.topicBundleHint");
       return;
     }
     parsedBundle.value = parsed;
@@ -173,7 +173,7 @@ async function pickBundleFile(): Promise<void> {
     bundleAllowWrite.value = true;
   } catch (err) {
     parsedBundle.value = null;
-    bundleError.value = err instanceof Error ? err.message : "读取或解析项目导出包失败";
+    bundleError.value = err instanceof Error ? err.message : t("importModal.msg.parseFailed");
   }
 }
 
@@ -199,9 +199,9 @@ async function autoMatchRepoDir(): Promise<void> {
     const matched = list.find((item) => extractRepoHint(item.work_dir).toLowerCase() === hint);
     if (matched) {
       bundleWorkDir.value = matched.work_dir;
-      store.showToast(`✅ 已匹配本机目录：${matched.work_dir}`);
+      store.showToast(t("importModal.msg.autoMatchedDir", { dir: matched.work_dir }));
     } else {
-      store.showToast(`未自动找到名为「${parsedBundle.value?.project.repoHint}」的本机目录，请手动选择或先留空导入`);
+      store.showToast(t("importModal.msg.autoMatchMiss", { repo: parsedBundle.value?.project.repoHint || "" }));
     }
   } finally {
     matchingRepoDir.value = false;

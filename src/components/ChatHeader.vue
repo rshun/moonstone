@@ -269,18 +269,24 @@ async function applyModelChoice(nextModel: string, asBotGlobal = false): Promise
       return;
     }
   } else if (!nextModel.trim()) {
-    modelPickerError.value = "请输入模型 ID";
+    modelPickerError.value = t("header.msg.modelIdRequired");
     return;
   }
   if (isTopicView.value && store.activeChatId && !asBotGlobal) {
     await store.setTopicBotModel(store.activeChatId, bot.id, nextModel);
     store.showToast(
-      `已设置当前话题 ${bot.name} 模型：${isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? "CLI 默认模型" : nextModel.trim()}`,
+      t("header.msg.topicModelSet", {
+        name: bot.name,
+        model: isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? t("header.cliDefaultModel") : nextModel.trim(),
+      }),
     );
   } else {
     await store.updateBotModel(bot.id, nextModel);
     store.showToast(
-      `已切换 ${bot.name} 全局默认模型为：${isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? "CLI 默认模型" : nextModel.trim()}`,
+      t("header.msg.globalModelSet", {
+        name: bot.name,
+        model: isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? t("header.cliDefaultModel") : nextModel.trim(),
+      }),
     );
   }
   modelPickerOpen.value = false;
@@ -293,7 +299,7 @@ async function clearActiveTopicModelOverride(): Promise<void> {
   await store.setTopicBotModel(store.activeChatId, bot.id, null);
   modelPickerOpen.value = false;
   modelPickerError.value = null;
-  store.showToast(`已恢复 ${bot.name} 跟随项目/Bot 默认模型`);
+  store.showToast(t("header.msg.followDefault", { name: bot.name }));
 }
 
 async function refreshActiveBotModels(): Promise<void> {
@@ -326,7 +332,7 @@ async function applyGroupTopicBotModel(bot: BotConfig, nextModel: string | null)
     const resolved = store.resolveBotModelForChat(bot, store.activeChatId, store.activeProject?.id);
     groupCustomInputs[bot.id] = resolved?.model ?? "";
     delete groupPickerErrors[bot.id];
-    store.showToast(`已恢复 ${bot.name} 跟随项目/Bot 默认`);
+    store.showToast(t("header.msg.followDefault", { name: bot.name }));
     return;
   }
   if (isDirect(bot.api.provider)) {
@@ -336,7 +342,7 @@ async function applyGroupTopicBotModel(bot: BotConfig, nextModel: string | null)
       return;
     }
   } else if (!nextModel.trim()) {
-    groupPickerErrors[bot.id] = "请输入模型 ID";
+    groupPickerErrors[bot.id] = t("header.msg.modelIdRequired");
     return;
   }
   await store.setTopicBotModel(store.activeChatId, bot.id, nextModel);
@@ -344,7 +350,10 @@ async function applyGroupTopicBotModel(bot: BotConfig, nextModel: string | null)
     isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? "" : nextModel.trim();
   delete groupPickerErrors[bot.id];
   store.showToast(
-    `已设置本话题 ${bot.name} 模型：${isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? "CLI 默认模型" : nextModel.trim()}`,
+    t("header.msg.topicModelSet", {
+      name: bot.name,
+      model: isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? t("header.cliDefaultModel") : nextModel.trim(),
+    }),
   );
 }
 

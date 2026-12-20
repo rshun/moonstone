@@ -54,13 +54,13 @@ async function applyPrompt(prompt: string): Promise<void> {
     await store.setGroupSystemPrompt(prompt, props.target.groupId);
     store.showToast(
       prompt.trim()
-        ? `🎭 已为「${props.target.title}」及下属话题应用预设`
-        : `已清除「${props.target.title}」的群组预设`,
+        ? t("presetModal.msg.groupApplied", { title: props.target.title })
+        : t("presetModal.msg.groupCleared", { title: props.target.title }),
     );
   } else {
     await store.setChatSystemPrompt(props.target.chatId, prompt);
     store.showToast(
-      prompt.trim() ? "🎭 已更新该话题的 System Prompt 预设" : "已清除该话题的 System Prompt",
+      prompt.trim() ? t("presetModal.msg.topicUpdated") : t("presetModal.msg.topicCleared"),
     );
   }
   emit("close");
