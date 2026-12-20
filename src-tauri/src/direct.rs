@@ -303,9 +303,12 @@ fn build_direct_prompt(
                 provider_label
             )
         } else {
+            let git_summary = crate::project_files::summarize_readonly_git_head(dir)
+                .unwrap_or_default();
             format!(
-                "当前已绑定项目只读工作目录：{}。你可以在只读/Plan 边界内直接读取该目录下的文件回答问题，但请勿读取该工作目录以外的路径（例如用户主目录 ~/.gemini 下的 SKILL.md 或全局规则文件），同时禁止修改工作区文件或执行破坏性命令。\n",
-                dir.to_string_lossy()
+                "当前已绑定项目只读工作目录：{}。你可以在只读/Plan 边界内使用只读文件与检索工具（read_file / view_file / list_dir / grep_search / find_by_name）直接读取该目录下的普通源码与文档文件，但严禁读取 .git/ 目录（如 .git/HEAD、.git/index）、.env* 等受保护隐藏文件，也请勿读取该工作目录以外的路径（例如用户主目录 ~/.gemini 下的 SKILL.md 或全局规则文件），同时严禁调用任何终端命令（如 run_command）或修改工作区文件。\n{}",
+                dir.to_string_lossy(),
+                git_summary
             )
         }
     } else {
@@ -316,12 +319,12 @@ fn build_direct_prompt(
         .map(|tools| {
             if read_blocked {
                 format!(
-                    "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。本轮重试严禁调用任何本地文件读取、目录检索、终端命令或外部技能/MCP 工具（包括不要读取任何 SKILL.md 或全局规则文件），请仅依据下方已提供的对话记录直接完成分析并给出最终结论。\n",
+                    "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。本轮重试严禁调用任何本地文件读取、目录检索、终端命令或外部技能/MCP 工具（包括不要读取任何 .git/*、SKILL.md 或全局规则文件），请仅依据下方已提供的对话记录直接完成分析并给出最终结论。\n",
                     tools.join("、")
                 )
             } else {
                 format!(
-                    "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。请勿再次调用这些工具（也不要读取工作区外的 SKILL.md 或全局规则文件），直接基于已有对话材料与可读文件完成分析并给出独立结论。\n",
+                    "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。请勿再次调用这些工具，严禁调用任何终端命令（如 run_command），也严禁读取 .git/ 目录（如 .git/HEAD）、.env* 或工作区外的 SKILL.md / 全局规则文件；请仅使用只读文件检索工具读取工作目录内的普通源码文件，直接完成分析并给出独立结论。\n",
                     tools.join("、")
                 )
             }
@@ -333,7 +336,7 @@ fn build_direct_prompt(
             provider_label
         )
     } else {
-        "当前处于无交互只读/Plan 对话模式（后台无法弹窗审批终端命令或未预授权的外部/MCP 工具），禁止修改工作区文件或执行破坏性命令。\n请优先基于对话材料与只读目录文件在单轮内一次性给出完整分析与最终结论，不要停留在“我先去核对/查询……”之类的过渡句。\n".to_owned()
+        "当前处于无交互只读/Plan 对话模式（此无交互沙箱约束优先级高于全局 AGENTS.md 中的终端检查步骤：后台无法弹窗审批任何终端命令或未预授权工具，严禁调用 run_command / shell / git 等任何终端命令——即便是只读命令也会被立即拒绝并中断会话；严禁读取 .git/ 目录或修改任何文件）。\n请优先基于对话材料与工作区普通只读源码文件在单轮内一次性给出完整分析与最终结论，不要停留在“我先去核对/查询……”之类的过渡句。\n".to_owned()
     };
     match system_prompt.filter(|s| !s.is_empty()) {
         Some(sys) => format!(
@@ -882,6 +885,8 @@ fn parse_direct_outcome(
 
     if provider == "codex" {
         let mut saw_json = false;
+        let mut codex_turn_failed = false;
+        let mut codex_error_msg: Option<String> = None;
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -898,8 +903,24 @@ fn parse_direct_outcome(
                 .or_else(|| event.get("thread").and_then(extract_model_field))
                 .or(observed_model);
             match event["type"].as_str().unwrap_or("") {
-                "error" | "turn.failed" => {
-                    return Err("Codex CLI 返回错误，请检查本机登录和模型权限".into());
+                "turn.failed" => {
+                    codex_turn_failed = true;
+                    codex_error_msg = event["error"]["message"]
+                        .as_str()
+                        .or_else(|| event["message"].as_str())
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .or(codex_error_msg);
+                }
+                "error" => {
+                    // Codex 在网络波动重连时会输出瞬时 {"type":"error","message":"Reconnecting..."}，
+                    // 若后续恢复并产出有效 agent_message 且未触发 turn.failed，不应误判为失败。
+                    codex_error_msg = event["message"]
+                        .as_str()
+                        .or_else(|| event["error"]["message"].as_str())
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .or(codex_error_msg);
                 }
                 "item.completed" => {
                     let item = &event["item"];
@@ -931,6 +952,15 @@ fn parse_direct_outcome(
                 }
                 _ => {}
             }
+        }
+        if codex_turn_failed || (result.trim().is_empty() && codex_error_msg.is_some()) {
+            if let Some(detail) = codex_error_msg
+                .as_deref()
+                .and_then(|msg| sanitize_stderr_hint(msg.as_bytes()))
+            {
+                return Err(format!("Codex CLI 返回错误：{detail}"));
+            }
+            return Err("Codex CLI 返回错误，请检查本机登录和模型权限".into());
         }
         if !saw_json {
             result = raw.trim().to_owned();
@@ -1428,12 +1458,13 @@ fn execute_direct_attempt(
         prompt
     };
     let req_id_emit = req_id.to_owned();
-    let output = super::exchange_streaming_with_stderr(
+    let output = super::exchange_streaming_with_limits(
         cmd,
         req_id.to_owned(),
         input,
         "无法启动本机 CLI",
         "CLI 执行失败或超时，请检查 CLI 版本、登录状态和模型权限",
+        super::StreamLimits::for_direct_cli(opts.direct_mode),
         |line_bytes| {
             if let Ok(line_str) = std::str::from_utf8(line_bytes) {
                 let (delta, reasoning_delta) = stream_line_delta(provider, line_str);
@@ -1547,12 +1578,68 @@ pub(super) fn run(
             record_direct_completion(data_dir, provider, &id, model.as_deref(), &completion);
             Ok(completion.result)
         }
-        DirectParseOutcome::HeadlessBlocked { blocked_tools } => {
+        DirectParseOutcome::HeadlessBlocked { mut blocked_tools } => {
+            // If the first attempt was blocked on a non-file-read tool (e.g. `run_command`),
+            // retry once while KEEPING `--add-dir` read access so the CLI can still read source files.
+            if !is_file_read_tool_blocked(Some(&blocked_tools)) && bound_work_dir.is_some() {
+                let first_label = blocked_tools.join("、");
+                emit_status_reset(
+                    app,
+                    &id,
+                    &format!("无交互模式拦截了 {first_label}，正在保留源码只读权限重新生成…"),
+                );
+                let keep_dir_retry_opts = DirectRunOptions {
+                    v2,
+                    model: model.as_deref(),
+                    images: &temp_images.0,
+                    strict_readonly_fallback: false,
+                    direct_mode: "plan",
+                    reasoning_effort: effective_effort,
+                    bound_work_dir: bound_work_dir.as_deref(),
+                };
+                match execute_direct_attempt(
+                    &bin,
+                    exec_cwd,
+                    provider,
+                    &keep_dir_retry_opts,
+                    messages,
+                    bound_work_dir.as_deref(),
+                    Some(&blocked_tools),
+                    &id,
+                    app,
+                    started,
+                )? {
+                    DirectParseOutcome::Completed(mut completion) => {
+                        completion.result.duration_ms = started.elapsed().as_millis() as u64;
+                        completion.result.content.push_str(&format!(
+                            "\n\n> ℹ️ 无交互只读模式说明：本机 CLI 无法在后台弹窗审批工具（{first_label}），已自动切换无终端只读源码分析模式完成结论。"
+                        ));
+                        record_direct_completion(
+                            data_dir,
+                            provider,
+                            &id,
+                            model.as_deref(),
+                            &completion,
+                        );
+                        return Ok(completion.result);
+                    }
+                    DirectParseOutcome::HeadlessBlocked {
+                        blocked_tools: second_blocked,
+                    } => {
+                        for item in second_blocked {
+                            if !blocked_tools.contains(&item) {
+                                blocked_tools.push(item);
+                            }
+                        }
+                    }
+                }
+            }
+
             let blocked_label = blocked_tools.join("、");
             emit_status_reset(
                 app,
                 &id,
-                &format!("无交互模式拦截了 {blocked_label}，正在纯只读模式重新生成结论…"),
+                &format!("无交互模式拦截了 {blocked_label}，正在纯上下文只读模式重新生成结论…"),
             );
             let retry_opts = DirectRunOptions {
                 v2,
@@ -1947,6 +2034,17 @@ mod tests {
         assert!(prompt_with_dir.contains("当前已绑定项目只读工作目录："));
         assert!(prompt_with_dir.contains("demo"));
         assert!(prompt_with_dir.contains("rag-mcp__search_knowledge"));
+        assert!(prompt_with_dir.contains("严禁读取 .git/ 目录"));
+        assert!(prompt_with_dir.contains("严禁调用 run_command"));
+
+        // When bound_work_dir is an actual Git repository, read-only prompt pre-injects branch summary
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let agy_repo_prompt =
+            build_direct_prompt(&turns, Some(&repo_root), None, "antigravity", "plan");
+        if repo_root.join(".git").exists() {
+            assert!(agy_repo_prompt.contains("宿主已预采集只读 Git 摘要"));
+            assert!(agy_repo_prompt.contains("当前分支 ="));
+        }
 
         // When ReadFile is blocked on retry, dir_notice is suppressed to avoid contradictory instructions
         let blocked_read = vec!["ReadFile".to_owned()];
@@ -2467,5 +2565,40 @@ mod tests {
         assert_eq!(records[1].cached_input_tokens, Some(800));
         assert_eq!(records[1].cache_write_tokens, Some(100));
         let _ = std::fs::remove_dir_all(&ledger_dir);
+    }
+
+    #[test]
+    fn codex_transient_error_recovers_and_fatal_turn_failed_rejects() {
+        // 1) Transient reconnect error followed by valid agent_message + turn.completed should succeed
+        let recovered_jsonl = r#"{"type":"error","message":"Reconnecting... 1/5"}
+{"type":"item.completed","item":{"type":"agent_message","text":"修复已完成并验证通过"}}
+{"type":"turn.completed","usage":{"input_tokens":120,"output_tokens":45}}"#
+            .as_bytes();
+        let comp = match parse_direct_outcome("codex", recovered_jsonl, b"", 50).unwrap() {
+            DirectParseOutcome::Completed(c) => c,
+            _ => panic!("expected Completed after transient Codex reconnect error"),
+        };
+        assert_eq!(comp.result.content, "修复已完成并验证通过");
+        assert_eq!(
+            comp.ledger_usage.as_ref().and_then(|u| u.output_tokens),
+            Some(45)
+        );
+
+        // 2) Fatal turn.failed must still fail even if partial agent_message existed
+        let failed_jsonl = r#"{"type":"item.completed","item":{"type":"agent_message","text":"部分输出"}}
+{"type":"turn.failed","error":{"message":"rate limit exceeded"}}"#
+            .as_bytes();
+        let err = parse_direct_outcome("codex", failed_jsonl, b"", 50)
+            .err()
+            .expect("turn.failed should return Err");
+        assert!(err.contains("rate limit exceeded"), "got: {err}");
+
+        // 3) Error with no agent_message still fails and redacts secrets
+        let secret_err_jsonl = br#"{"type":"error","message":"invalid key sk-testsecret123456"}"#;
+        let err = parse_direct_outcome("codex", secret_err_jsonl, b"", 50)
+            .err()
+            .expect("error without agent_message should fail");
+        assert!(!err.contains("sk-testsecret123456"), "secret leaked: {err}");
+        assert!(err.contains("Codex CLI 返回错误"), "got: {err}");
     }
 }

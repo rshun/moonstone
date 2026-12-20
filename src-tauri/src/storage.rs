@@ -104,22 +104,58 @@ impl LocalStore {
         Ok(())
     }
 
-    pub fn upsert_message(&self, msg: &StoredMessage) -> Result<bool, String> {
+    // Use the existing KV table so upgrading requires no schema change.
+    fn journal(tx: &rusqlite::Transaction<'_>, entries: &[serde_json::Value]) -> Result<(), String> {
+        for entry in entries {
+            let id = entry["op"]["opId"].as_str().filter(|s| !s.is_empty()).ok_or("missing opId")?;
+            tx.execute(
+                "INSERT INTO kv_state(key, value_json, updated_at) VALUES (?1, ?2, ?3)",
+                params![format!("outbox:{id}"), entry.to_string(), Utc::now().to_rfc3339()],
+            ).map_err(|e| format!("journal sync operation: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn pending_sync_ops(&self) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().map_err(|_| "store mutex poisoned")?;
+        let mut stmt = conn.prepare("SELECT value_json FROM kv_state WHERE key GLOB 'outbox:*' ORDER BY rowid")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |row| row.get(0)).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn ack_sync_ops(&self, ids: &[String]) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|_| "store mutex poisoned")?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for id in ids {
+            tx.execute("DELETE FROM kv_state WHERE key = ?1", [format!("outbox:{id}")])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    fn upsert_message(&self, msg: &StoredMessage) -> Result<bool, String> {
+        self.upsert_with_ops(msg, &[])
+    }
+
+    pub fn upsert_with_ops(&self, msg: &StoredMessage, ops: &[serde_json::Value]) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
         if !msg.bot_id.is_empty() && msg.seq_id > 0 {
-            let exists: Option<String> = conn
+            let exists: Option<(String, String)> = conn
                 .query_row(
-                    "SELECT id FROM messages WHERE bot_id = ?1 AND seq_id = ?2",
+                    "SELECT id, payload_json FROM messages WHERE bot_id = ?1 AND seq_id = ?2",
                     params![msg.bot_id, msg.seq_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(|e| format!("check dedup: {e}"))?;
-            if exists.is_some() {
+            if exists.is_some_and(|(id, payload)| id != msg.id || payload == msg.payload_json) {
                 return Ok(false);
             }
         }
-        let changed = conn
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let changed = tx
             .execute(
                 "INSERT INTO messages (id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -139,7 +175,23 @@ impl LocalStore {
                 ],
             )
             .map_err(|e| format!("upsert_message: {e}"))?;
+        Self::journal(&tx, ops)?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(changed > 0)
+    }
+
+    pub fn sync_message_payloads(&self, ids: &[String]) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
+        let mut stmt = conn.prepare("SELECT payload_json FROM messages WHERE id = ?1")
+            .map_err(|e| format!("prepare sync lookup: {e}"))?;
+        let mut rows = Vec::new();
+        for id in ids {
+            if let Some(payload) = stmt.query_row([id], |row| row.get::<_, String>(0))
+                .optional().map_err(|e| format!("sync lookup: {e}"))? {
+                rows.push(payload);
+            }
+        }
+        Ok(rows)
     }
 
     pub fn list_messages(&self, chat_id: &str, limit: i64) -> Result<Vec<StoredMessage>, String> {
@@ -287,6 +339,7 @@ impl LocalStore {
         &self,
         chat_id: &str,
         message_ids: &[String],
+        ops: &[serde_json::Value],
     ) -> Result<usize, String> {
         let cid = chat_id.trim();
         if cid.is_empty() || message_ids.is_empty() {
@@ -312,6 +365,7 @@ impl LocalStore {
                 total += changed;
             }
         }
+        Self::journal(&tx, ops)?;
         tx.commit()
             .map_err(|e| format!("commit delete_messages_by_ids tx: {e}"))?;
         Ok(total)
@@ -321,6 +375,30 @@ impl LocalStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_journal_survives_reopen_until_acknowledged() {
+        let db = std::env::temp_dir().join(format!(
+            "moonstone-outbox-{}-{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let entry = serde_json::json!({
+            "spaceKey": "/A",
+            "op": {"opId": "del-1", "op": "delete_message", "targetId": "m"}
+        });
+        {
+            let store = LocalStore::open(&db).unwrap();
+            store.delete_messages_by_ids("c", &["m".into()], std::slice::from_ref(&entry)).unwrap();
+        }
+        {
+            let store = LocalStore::open(&db).unwrap();
+            store.ack_sync_ops(&["unrelated".into()]).unwrap();
+            assert_eq!(store.pending_sync_ops().unwrap(), vec![entry.to_string()]);
+            store.ack_sync_ops(&["del-1".into()]).unwrap();
+        }
+        assert!(LocalStore::open(&db).unwrap().pending_sync_ops().unwrap().is_empty());
+    }
 
     #[test]
     fn open_and_roundtrip_operations_succeed() {
@@ -356,8 +434,20 @@ mod tests {
             created_at: "2026-12-12T00:00:00Z".to_string(),
         };
 
-        assert!(store.upsert_message(&msg1).unwrap());
+        let entry = serde_json::json!({"spaceKey":"A", "op":{"opId":"test-1"}});
+        assert!(store.upsert_with_ops(&msg1, &[serde_json::Value::Null]).is_err());
+        assert!(store.sync_message_payloads(&[msg1.id.clone()]).unwrap().is_empty());
+        assert!(store.upsert_with_ops(&msg1, &[entry.clone()]).unwrap());
+        assert_eq!(store.pending_sync_ops().unwrap(), vec![entry.to_string()]);
+        assert!(store.delete_messages_by_ids(&msg1.chat_id, &[msg1.id.clone()], &[entry]).is_err());
+        assert_eq!(store.sync_message_payloads(&[msg1.id.clone()]).unwrap().len(), 1);
+        store.ack_sync_ops(&["test-1".into()]).unwrap();
+        assert!(store.pending_sync_ops().unwrap().is_empty());
         assert!(!store.upsert_message(&msg1).unwrap(), "duplicate (bot_id, seq_id) should be skipped");
+        let mut patch = msg1.clone();
+        patch.payload_json = r#"{"id":"m1","pinned":true}"#.to_string();
+        assert!(store.upsert_message(&patch).unwrap());
+        assert_eq!(store.sync_message_payloads(&[patch.id]).unwrap(), vec![patch.payload_json]);
         assert!(store.upsert_message(&msg2).unwrap());
 
         let listed = store.list_messages("dm:bot_codex", 50).unwrap();
@@ -412,6 +502,7 @@ mod tests {
                     "other1".to_string(),
                     "nonexistent".to_string(),
                 ],
+                &[],
             )
             .unwrap();
         assert_eq!(deleted, 2);

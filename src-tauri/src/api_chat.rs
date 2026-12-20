@@ -1375,6 +1375,45 @@ pub(super) struct ExchangeOutput {
     pub stderr: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StreamLimits {
+    pub max_output: usize,
+    pub idle_timeout: std::time::Duration,
+    pub total_timeout: std::time::Duration,
+}
+
+impl StreamLimits {
+    pub(super) const DEFAULT: Self = Self {
+        max_output: 8 * 1024 * 1024,
+        idle_timeout: std::time::Duration::from_secs(180),
+        total_timeout: std::time::Duration::from_secs(435),
+    };
+
+    pub(super) fn for_direct_cli(direct_mode: &str) -> Self {
+        let total_secs = if direct_mode == "build" { 1200 } else { 600 };
+        Self {
+            max_output: 32 * 1024 * 1024,
+            idle_timeout: std::time::Duration::from_secs(300),
+            total_timeout: std::time::Duration::from_secs(total_secs),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamReadFailure {
+    TooLarge,
+    Io,
+}
+
+fn format_output_limit_error(max_output: usize) -> String {
+    let mb = max_output / (1024 * 1024);
+    if mb >= 1 {
+        format!("响应或事件流输出超过上限（{mb}MB），请减少单轮终端输出后重试")
+    } else {
+        format!("响应或事件流输出超过上限（{max_output} 字节），请减少单轮终端输出后重试")
+    }
+}
+
 pub(super) fn exchange(
     cmd: Command,
     id: String,
@@ -1401,16 +1440,42 @@ where
 }
 
 pub(super) fn exchange_streaming_with_stderr<F>(
+    cmd: Command,
+    id: String,
+    config: String,
+    start_error: &str,
+    run_error: &str,
+    on_line: F,
+) -> Result<ExchangeOutput, String>
+where
+    F: FnMut(&[u8]),
+{
+    exchange_streaming_with_limits(
+        cmd,
+        id,
+        config,
+        start_error,
+        run_error,
+        StreamLimits::DEFAULT,
+        on_line,
+    )
+}
+
+pub(super) fn exchange_streaming_with_limits<F>(
     mut cmd: Command,
     id: String,
     config: String,
     start_error: &str,
     run_error: &str,
+    limits: StreamLimits,
     mut on_line: F,
 ) -> Result<ExchangeOutput, String>
 where
     F: FnMut(&[u8]),
 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1432,8 +1497,10 @@ where
         pipes
     };
 
-    const MAX_OUTPUT: usize = 4 * 1024 * 1024;
     const MAX_STDERR: usize = 16 * 1024;
+    let started = std::time::Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let stderr_activity = Arc::clone(&last_activity_ms);
     let stderr_handle = std::thread::spawn(move || {
         use std::io::Read;
         let mut reader = BufReader::new(err_output);
@@ -1443,6 +1510,8 @@ where
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    let now_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    stderr_activity.store(now_ms, Ordering::Relaxed);
                     if captured.len() < MAX_STDERR {
                         let room = MAX_STDERR - captured.len();
                         let take = n.min(room);
@@ -1454,7 +1523,9 @@ where
         captured
     });
 
-    let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, ()>>();
+    let max_output = limits.max_output;
+    let stdout_activity = Arc::clone(&last_activity_ms);
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, StreamReadFailure>>();
     std::thread::spawn(move || {
         let mut reader = BufReader::new(output);
         let mut total = 0usize;
@@ -1464,9 +1535,11 @@ where
             match reader.read_until(b'\n', &mut line) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let now_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    stdout_activity.store(now_ms, Ordering::Relaxed);
                     total = total.saturating_add(n);
-                    if total > MAX_OUTPUT {
-                        let _ = tx.send(Err(()));
+                    if total > max_output {
+                        let _ = tx.send(Err(StreamReadFailure::TooLarge));
                         break;
                     }
                     if tx.send(Ok(line.clone())).is_err() {
@@ -1474,7 +1547,7 @@ where
                     }
                 }
                 Err(_) => {
-                    let _ = tx.send(Err(()));
+                    let _ = tx.send(Err(StreamReadFailure::Io));
                     break;
                 }
             }
@@ -1482,25 +1555,24 @@ where
     });
 
     let writer = std::thread::spawn(move || input.write_all(config.as_bytes()));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(435);
     let mut raw = Vec::new();
-    let mut read_failed = false;
+    let mut read_failure: Option<StreamReadFailure> = None;
     let mut reader_done = false;
 
     loop {
-        if !reader_done && !read_failed {
+        if !reader_done && read_failure.is_none() {
             match rx.recv_timeout(std::time::Duration::from_millis(25)) {
                 Ok(Ok(chunk)) => {
                     on_line(&chunk);
                     raw.extend_from_slice(&chunk);
-                    while !reader_done && !read_failed {
+                    while !reader_done && read_failure.is_none() {
                         match rx.try_recv() {
                             Ok(Ok(next_chunk)) => {
                                 on_line(&next_chunk);
                                 raw.extend_from_slice(&next_chunk);
                             }
-                            Ok(Err(())) => {
-                                read_failed = true;
+                            Ok(Err(err)) => {
+                                read_failure = Some(err);
                             }
                             Err(std::sync::mpsc::TryRecvError::Empty) => break,
                             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -1510,8 +1582,8 @@ where
                         }
                     }
                 }
-                Ok(Err(())) => {
-                    read_failed = true;
+                Ok(Err(err)) => {
+                    read_failure = Some(err);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1522,19 +1594,44 @@ where
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
 
+        let elapsed = started.elapsed();
+        let now_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+        let idle_ms = now_ms.saturating_sub(last_activity_ms.load(Ordering::Relaxed));
+        let total_timed_out = elapsed >= limits.total_timeout;
+        let idle_timed_out =
+            !reader_done && std::time::Duration::from_millis(idle_ms) >= limits.idle_timeout;
+
         let mut requests = REQUESTS.lock().map_err(|_| "请求状态异常")?;
         let child = requests.active.get_mut(&id).ok_or("已取消")?;
         let status = child.try_wait();
-        if read_failed || status.is_err() || std::time::Instant::now() >= deadline {
+        if read_failure.is_some() || status.is_err() || total_timed_out || idle_timed_out {
             let _ = child.kill();
             let _ = child.wait();
             requests.active.remove(&id);
-            return Err(if read_failed {
-                "请求传输失败或响应过大"
-            } else {
-                run_error
-            }
-            .into());
+            return Err(match read_failure {
+                Some(StreamReadFailure::TooLarge) => format_output_limit_error(limits.max_output),
+                Some(StreamReadFailure::Io) => "请求传输失败或响应过大".into(),
+                None if idle_timed_out => {
+                    let idle_secs = limits.idle_timeout.as_secs();
+                    if idle_secs >= 1 {
+                        format!("{run_error}（长时间无新输出已超时，超过 {idle_secs} 秒无响应）")
+                    } else {
+                        format!("{run_error}（长时间无新输出已超时）")
+                    }
+                }
+                None if total_timed_out => {
+                    let total_secs = limits.total_timeout.as_secs();
+                    if total_secs >= 60 {
+                        format!(
+                            "{run_error}（总执行时长超出 {} 分钟上限，建议拆分任务后重试）",
+                            total_secs / 60
+                        )
+                    } else {
+                        format!("{run_error}（总执行时长超出上限，建议拆分任务后重试）")
+                    }
+                }
+                None => run_error.into(),
+            });
         }
         if let Ok(Some(exit)) = status {
             requests.active.remove(&id);
@@ -1558,7 +1655,10 @@ where
                         on_line(&chunk);
                         raw.extend_from_slice(&chunk);
                     }
-                    Ok(Err(())) => return Err("请求传输失败或响应过大".into()),
+                    Ok(Err(StreamReadFailure::TooLarge)) => {
+                        return Err(format_output_limit_error(limits.max_output));
+                    }
+                    Ok(Err(StreamReadFailure::Io)) => return Err("请求传输失败或响应过大".into()),
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                         reader_done = true;
                     }
@@ -2576,5 +2676,98 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, "已取消");
+    }
+
+    #[test]
+    fn exchange_streaming_with_limits_activity_idle_and_size_guards() {
+        use std::io::Write;
+
+        const MARK: &str = "MOONSTONE_STREAM_LIMITS_TEST";
+        if let Ok(mode) = std::env::var(MARK) {
+            match mode.as_str() {
+                "active" => {
+                    for i in 0..4 {
+                        println!("tick-{i}");
+                        let _ = std::io::stdout().flush();
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                    }
+                }
+                "hang" => {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                }
+                "oversize" => {
+                    println!("{}", "x".repeat(256));
+                    let _ = std::io::stdout().flush();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let spawn_mode = |mode: &str| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.env(MARK, mode).args([
+                "exchange_streaming_with_limits_activity_idle_and_size_guards",
+                "--nocapture",
+            ]);
+            cmd
+        };
+
+        // 1) Active streaming exceeds idle_timeout overall (~480ms > 260ms) but stays alive via chunks
+        let active_res = exchange_streaming_with_limits(
+            spawn_mode("active"),
+            format!("stream_active_{}", std::process::id()),
+            String::new(),
+            "spawn",
+            "run",
+            StreamLimits {
+                max_output: 4096,
+                idle_timeout: std::time::Duration::from_millis(260),
+                total_timeout: std::time::Duration::from_secs(5),
+            },
+            |_| {},
+        )
+        .unwrap();
+        let active_out = String::from_utf8_lossy(&active_res.stdout);
+        assert!(active_out.contains("tick-0") && active_out.contains("tick-3"));
+
+        // 2) Silent hang is terminated once idle_timeout elapses
+        let hang_err = exchange_streaming_with_limits(
+            spawn_mode("hang"),
+            format!("stream_hang_{}", std::process::id()),
+            String::new(),
+            "spawn",
+            "run",
+            StreamLimits {
+                max_output: 4096,
+                idle_timeout: std::time::Duration::from_millis(180),
+                total_timeout: std::time::Duration::from_secs(5),
+            },
+            |_| {},
+        )
+        .err()
+        .expect("silent hang should time out");
+        assert!(hang_err.contains("长时间无新输出已超时"), "got: {hang_err}");
+
+        // 3) Output cap returns explicit oversize error
+        let size_err = exchange_streaming_with_limits(
+            spawn_mode("oversize"),
+            format!("stream_oversize_{}", std::process::id()),
+            String::new(),
+            "spawn",
+            "run",
+            StreamLimits {
+                max_output: 64,
+                idle_timeout: std::time::Duration::from_secs(2),
+                total_timeout: std::time::Duration::from_secs(5),
+            },
+            |_| {},
+        )
+        .err()
+        .expect("oversize stream should fail");
+        assert!(
+            size_err.contains("响应或事件流输出超过上限"),
+            "got: {size_err}"
+        );
     }
 }

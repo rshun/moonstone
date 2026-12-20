@@ -99,22 +99,27 @@ async function handleDetectCloudDirs(): Promise<void> {
 }
 
 async function handlePickSyncDir(): Promise<void> {
+  if (store.syncStatus === "syncing") return;
   const dir = await pickLocalDirectory();
   if (!dir) return;
-  syncDirDraft.value = dir;
   await store.configureSync({ syncDir: dir });
+  syncDirDraft.value = store.syncConfig.syncDir;
+  syncActionNotice.value = t("sync.noticeSavedConfig");
 }
 
 async function saveSyncFolderAndRoots(): Promise<void> {
+  if (store.syncStatus === "syncing") return;
   const roots = syncDevRootsDraft.value
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean);
   await store.configureSync({ syncDir: syncDirDraft.value.trim(), devRoots: roots });
+  syncDirDraft.value = store.syncConfig.syncDir;
   syncActionNotice.value = t("sync.noticeSavedConfig");
 }
 
 async function handleSavePassphrase(): Promise<void> {
+  if (store.syncStatus === "syncing") return;
   const raw = syncPassphraseDraft.value;
   if (raw.length < 8) {
     syncActionNotice.value = t("sync.noticePassShort");
@@ -130,12 +135,19 @@ async function handleSavePassphrase(): Promise<void> {
 }
 
 async function handleClearPassphrase(): Promise<void> {
+  if (store.syncStatus === "syncing") return;
   try {
     await store.clearSyncPassphrase();
     syncActionNotice.value = t("sync.noticePassCleared");
   } catch (err) {
     syncActionNotice.value = err instanceof Error ? err.message : String(err);
   }
+}
+
+async function handleResyncAll(): Promise<void> {
+  if (store.syncStatus === "syncing") return;
+  await store.resetSyncWatermarks();
+  syncActionNotice.value = t("sync.noticeResyncStarted");
 }
 
 const filteredSkills = computed(() => {
@@ -1474,17 +1486,23 @@ onBeforeUnmount(() => {
               v-model="syncDirDraft"
               type="text"
               class="mf-input"
-              placeholder="C:\\Users\\...\\Dropbox\\MoonstoneSync | /Users/.../OneDrive/MoonstoneSync"
+              :disabled="store.syncStatus === 'syncing'"
+              placeholder="C:\\Users\\...\\Dropbox\\moonstone | /Users/.../OneDrive/moonstone"
             />
             <button
               type="button"
               class="mf-mini-btn"
-              :disabled="detectingCloudDirs"
+              :disabled="detectingCloudDirs || store.syncStatus === 'syncing'"
               @click="handleDetectCloudDirs"
             >
               {{ detectingCloudDirs ? t("common.loading") : t("sync.detectBtn") }}
             </button>
-            <button type="button" class="mf-mini-btn" @click="handlePickSyncDir">
+            <button
+              type="button"
+              class="mf-mini-btn"
+              :disabled="store.syncStatus === 'syncing'"
+              @click="handlePickSyncDir"
+            >
               {{ t("sync.pickDirBtn") }}
             </button>
           </div>
@@ -1495,6 +1513,7 @@ onBeforeUnmount(() => {
               :key="cand.path"
               type="button"
               class="mf-mini-btn"
+              :disabled="store.syncStatus === 'syncing'"
               @click="syncDirDraft = cand.path; void saveSyncFolderAndRoots()"
             >
               {{ cand.provider }}: {{ cand.path }}
@@ -1516,7 +1535,12 @@ onBeforeUnmount(() => {
             placeholder="C:\\Dev&#10;/Users/yourname/workspace"
           />
           <div class="mf-inline-row" style="margin-top: 8px; justify-content: flex-end">
-            <button type="button" class="mf-mini-btn primary" @click="saveSyncFolderAndRoots">
+            <button
+              type="button"
+              class="mf-mini-btn primary"
+              :disabled="store.syncStatus === 'syncing'"
+              @click="saveSyncFolderAndRoots"
+            >
               {{ t("common.save") }}
             </button>
           </div>
@@ -1534,15 +1558,22 @@ onBeforeUnmount(() => {
               type="password"
               class="mf-input"
               autocomplete="new-password"
+              :disabled="store.syncStatus === 'syncing'"
               :placeholder="t('sync.e2eePlaceholder')"
             />
-            <button type="button" class="mf-mini-btn primary" @click="handleSavePassphrase">
+            <button
+              type="button"
+              class="mf-mini-btn primary"
+              :disabled="store.syncStatus === 'syncing'"
+              @click="handleSavePassphrase"
+            >
               {{ t("sync.e2eeSaveBtn") }}
             </button>
             <button
               v-if="store.syncHasPassphrase"
               type="button"
               class="mf-mini-btn danger"
+              :disabled="store.syncStatus === 'syncing'"
               @click="handleClearPassphrase"
             >
               {{ t("sync.e2eeClearBtn") }}
@@ -1566,14 +1597,24 @@ onBeforeUnmount(() => {
                 {{ syncActionNotice }}
               </div>
             </div>
-            <button
-              type="button"
-              class="mf-btn primary"
-              :disabled="!store.syncConfig.enabled || store.syncStatus === 'syncing'"
-              @click="store.syncNow('manual')"
-            >
-              {{ t("sync.syncNowBtn") }}
-            </button>
+            <div class="mf-settings-actions-inline">
+              <button
+                type="button"
+                class="mf-btn"
+                :disabled="!store.syncConfig.enabled || !store.syncConfig.syncDir.trim() || store.syncStatus === 'syncing'"
+                @click="handleResyncAll"
+              >
+                {{ t("sync.resyncBtn") }}
+              </button>
+              <button
+                type="button"
+                class="mf-btn primary"
+                :disabled="!store.syncConfig.enabled || store.syncStatus === 'syncing'"
+                @click="store.syncNow('manual')"
+              >
+                {{ t("sync.syncNowBtn") }}
+              </button>
+            </div>
           </div>
         </section>
       </div>

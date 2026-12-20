@@ -45,13 +45,22 @@ import {
 } from "@/services/contextPipeline";
 import { buildJudgeVerdictPrompt } from "@/services/compare";
 import {
+  acknowledgeSyncOutbox,
+  applySyncPatch,
   buildSyncStateSnapshot,
+  computeSyncSpaceKey,
+  syncOutboxForSpace,
+  decodeRemoteOpsWithWatermarks,
   decryptSyncEnvelope,
-  encryptSyncEnvelope,
+  encodeSyncPayloadForWrite,
   isEncryptedSyncEnvelope,
   mergeSyncMessages,
   mergeSyncStates,
+  normalizeCloudSyncDir,
+  prepareSyncOutboxBatch,
+  resolveSyncConfigUpdate,
   sanitizeMessageForSync,
+  SyncEpochAbortedError,
 } from "@/services/syncEngine";
 import {
   buildForkedTopicMessages,
@@ -175,8 +184,11 @@ import {
   listSkillsNative,
   listenWindowMetricsChanged,
   loadMessagesForChat,
+  loadSyncMessages,
   loadSyncPassphraseNative,
   loadWorkbenchState,
+  loadSyncJournal,
+  ackSyncJournal,
   openAttachmentNative,
   openExtensionPathNative,
   openExternalUrlNative,
@@ -426,7 +438,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.9.8");
+  const appVersion = ref<string>("0.9.9");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -464,10 +476,15 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const syncStatus = ref<"idle" | "syncing" | "synced" | "warning" | "error">("idle");
   const syncStatusMessage = ref<string>("");
   const syncHasPassphrase = ref<boolean>(false);
-  const pendingSyncOps: SyncOpRecord[] = [];
+  const syncOutboxes = new Map<string, SyncOpRecord[]>();
+  // Only pre-journal operations depend on the workbench snapshot for recovery.
+  const legacyOutboxes = new Map<string, SyncOpRecord[]>();
+  const deferredSyncPatches = new Map<string, SyncOpRecord[]>();
+  let unassignedOps: SyncOpRecord[] = [];
   let syncPushTimer: number | null = null;
   let syncInFlight = false;
   let syncQueuedAfterFlight = false;
+  let syncConfigEpoch = 0;
   let lastSyncPullAt = 0;
   const multiBotDispatchMode = ref<MultiBotDispatchMode>("sequential");
   const dmGroupFolded = ref<boolean>(false);
@@ -890,6 +907,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       contextBudgetPreset: contextBudgetPreset.value,
       usageUnitPrices: JSON.parse(JSON.stringify(usageUnitPrices)),
       syncConfig: JSON.parse(JSON.stringify(syncConfig.value)),
+      pendingSyncOps: unassignedOps,
+      syncOutboxes: Object.fromEntries(legacyOutboxes),
+      deferredSyncPatches: Object.fromEntries(deferredSyncPatches),
       localProjectPaths: JSON.parse(JSON.stringify(localProjectPaths)),
       deletedProjectTombstones: { ...deletedProjectTombstones },
       deletedRequirementTombstones: { ...deletedRequirementTombstones },
@@ -962,16 +982,56 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       Object.assign(compareViewByChat, loaded.compareViewByChat);
     }
     if (loaded.syncConfig) {
+      const rawLoadedDir = (loaded.syncConfig.syncDir || "").trim();
+      const normalizedLoadedDir = normalizeCloudSyncDir(rawLoadedDir);
+      const sameActualFolder =
+        rawLoadedDir.replace(/\\/g, "/").replace(/\/+$/g, "").toLowerCase() ===
+        normalizedLoadedDir.replace(/\\/g, "/").replace(/\/+$/g, "").toLowerCase();
+      const loadedWatermarksByDir: Record<string, Record<string, number>> = {};
+      for (const [k, wm] of Object.entries(loaded.syncConfig.watermarksByDir || {})) {
+        if (wm && typeof wm === "object") {
+          loadedWatermarksByDir[k] = { ...wm };
+        }
+      }
+      const nextSpaceKey = computeSyncSpaceKey(normalizedLoadedDir);
+      const effectiveWatermarks = sameActualFolder
+        ? { ...(loaded.syncConfig.watermarks || {}) }
+        : { ...(loadedWatermarksByDir[nextSpaceKey] || {}) };
+      if (nextSpaceKey) {
+        loadedWatermarksByDir[nextSpaceKey] = { ...effectiveWatermarks };
+      }
       syncConfig.value = {
         enabled: Boolean(loaded.syncConfig.enabled),
-        syncDir: loaded.syncConfig.syncDir || "",
+        syncDir: normalizedLoadedDir,
         deviceId: loaded.syncConfig.deviceId || "",
         e2eeEnabled: Boolean(loaded.syncConfig.e2eeEnabled),
         devRoots: Array.isArray(loaded.syncConfig.devRoots) ? [...loaded.syncConfig.devRoots] : [],
-        watermarks: { ...(loaded.syncConfig.watermarks || {}) },
-        lastSyncedAt: loaded.syncConfig.lastSyncedAt,
+        watermarks: effectiveWatermarks,
+        watermarksByDir: loadedWatermarksByDir,
+        lastSyncedAt: sameActualFolder ? loaded.syncConfig.lastSyncedAt : undefined,
       };
     }
+    // A legacy queue has no reliable source directory, even with only one known space.
+    const rawLegacyPending = Array.isArray(loaded.pendingSyncOps)
+      ? loaded.pendingSyncOps.filter(
+          (op): op is SyncOpRecord =>
+            Boolean(
+              op &&
+                (op.schema === "moonstone.sync_op.v1" || op.schema === "mayflower.sync_op.v1") &&
+                typeof op.opId === "string" &&
+                typeof op.targetId === "string",
+            ),
+        )
+      : [];
+    deferredSyncPatches.clear();
+    for (const [key, ops] of Object.entries(loaded.deferredSyncPatches || {})) {
+      if (Array.isArray(ops)) deferredSyncPatches.set(computeSyncSpaceKey(key) || key, ops);
+    }
+    if (loaded.deletedMessageTombstones) {
+      Object.assign(deletedMessageTombstones, loaded.deletedMessageTombstones);
+    }
+    unassignedOps = rawLegacyPending;
+    await restoreSyncOutboxes(loaded.syncOutboxes);
     if (loaded.localProjectPaths) {
       Object.assign(localProjectPaths, loaded.localProjectPaths);
     }
@@ -980,9 +1040,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     if (loaded.deletedRequirementTombstones) {
       Object.assign(deletedRequirementTombstones, loaded.deletedRequirementTombstones);
-    }
-    if (loaded.deletedMessageTombstones) {
-      Object.assign(deletedMessageTombstones, loaded.deletedMessageTombstones);
     }
     multiBotDispatchMode.value = loaded.multiBotDispatchMode === "parallel" ? "parallel" : "sequential";
     dmGroupFolded.value = loaded.dmGroupFolded === true;
@@ -1239,7 +1296,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("0.9.8").then((ver) => {
+    void getAppVersionNative("0.9.9").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1398,6 +1455,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   async function deleteMessagesByIds(chatId: string, messageIds: string[]): Promise<number> {
+    const spaceKey = captureSyncSpace();
     const cleanIds = Array.from(new Set(messageIds.map((id) => id.trim()).filter(Boolean)));
     if (!chatId || cleanIds.length === 0) return 0;
 
@@ -1415,8 +1473,23 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         }
       }
     }
-    const beforeCount = curList.length;
-    messagesByChat[chatId] = curList.filter((m) => !idSet.has(m.id));
+    const deletedAt = new Date().toISOString();
+    const ops = spaceKey ? cleanIds.map((id): SyncOpRecord => ({
+      schema: "moonstone.sync_op.v1",
+      opId: createId("sop"),
+      deviceId: syncConfig.value.deviceId || "local",
+      createdAt: deletedAt,
+      op: "delete_message",
+      targetId: id,
+      chatId,
+      deletedAt,
+    })) : [];
+    const persistedRemoved = await deletePersistedMessagesByIds(
+      chatId, cleanIds, ops.map((op) => ({ spaceKey, op })),
+    );
+    const latest = messagesByChat[chatId] || [];
+    const beforeCount = latest.length;
+    messagesByChat[chatId] = latest.filter((m) => !idSet.has(m.id));
     const removedInMem = beforeCount - messagesByChat[chatId].length;
 
     if (replyDraft.value && idSet.has(replyDraft.value.messageId)) {
@@ -1427,21 +1500,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     cancelQueuedBotsIfTriggerDeleted(chatId, idSet);
 
-    const persistedRemoved = await deletePersistedMessagesByIds(chatId, cleanIds);
-    const deletedAt = new Date().toISOString();
-    for (const id of cleanIds) {
-      deletedMessageTombstones[id] = deletedAt;
-      enqueueSyncOp({
-        schema: "moonstone.sync_op.v1",
-        opId: createId("sop"),
-        deviceId: syncConfig.value.deviceId || "local",
-        createdAt: deletedAt,
-        op: "delete_message",
-        targetId: id,
-        chatId,
-        deletedAt,
-      });
-    }
+    for (const id of cleanIds) deletedMessageTombstones[id] = deletedAt;
+    for (const op of ops) enqueueSyncOp(spaceKey, op);
     selectedMessageIds.value = selectedMessageIds.value.filter((id) => !idSet.has(id));
     if (selectedMessageIds.value.length === 0 || (messagesByChat[chatId]?.length || 0) === 0) {
       exitMessageSelectMode();
@@ -1565,6 +1625,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   async function appendAndPersistMessage(msg: ChatMessage): Promise<void> {
+    const spaceKey = captureSyncSpace();
     if (!messagesByChat[msg.chatId]) {
       messagesByChat[msg.chatId] = await loadMessagesForChat(msg.chatId, 500);
     }
@@ -1578,10 +1639,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       list.push(msg);
     }
-    await persistMessage(msg);
     const { handleByBotId } = buildBotHandleLookup(bots.value, botRuntime);
     const sanitized = sanitizeMessageForSync(msg, handleByBotId);
-    enqueueSyncOp({
+    await persistLocalOp(spaceKey, msg, {
       schema: "moonstone.sync_op.v1",
       opId: createId("sop"),
       deviceId: syncConfig.value.deviceId || "local",
@@ -2361,8 +2421,17 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       notifyIfInactive(chatId, bot.name, result.content);
     } catch (err) {
       if (apiPending.get(key) === requestId) {
-        opts?.onFailure?.("模型请求失败");
-        showToast(`${bot.name} 请求失败：${typeof err === "string" ? err : "请检查接入配置"}`, 6000);
+        const detail =
+          typeof err === "string" && err.trim()
+            ? err.trim()
+            : err instanceof Error && err.message.trim()
+              ? err.message.trim()
+              : "模型请求失败";
+        if (opts?.onFailure) {
+          opts.onFailure(detail);
+        } else {
+          showToast(`${bot.name} 请求失败：${detail}`, 6000);
+        }
       }
     } finally {
       if (flushTimer !== null) {
@@ -3809,8 +3878,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (!msg || msg.kind === "context_divider") return;
     msg.pinned = !msg.pinned;
     msg.updatedAt = new Date().toISOString();
-    await persistMessage(msg);
-    emitPatchSyncOp(msg, { pinned: msg.pinned, updatedAt: msg.updatedAt });
+    await persistPatch(captureSyncSpace(), msg, { pinned: msg.pinned, updatedAt: msg.updatedAt });
     showToast(msg.pinned ? "📌 已置顶该消息" : "↩ 已取消置顶");
   }
 
@@ -3900,8 +3968,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (!msg || msg.kind === "context_divider") return;
     msg.excludeFromContext = !msg.excludeFromContext;
     msg.updatedAt = new Date().toISOString();
-    await persistMessage(msg);
-    emitPatchSyncOp(msg, { excludeFromContext: msg.excludeFromContext, updatedAt: msg.updatedAt });
+    await persistPatch(captureSyncSpace(), msg, { excludeFromContext: msg.excludeFromContext, updatedAt: msg.updatedAt });
     if (msg.excludeFromContext) {
       cancelQueuedBotsIfTriggerDeleted(chatId, new Set([msg.id]));
     }
@@ -3915,6 +3982,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   ): Promise<void> {
     const list = messagesByChat[chatId];
     if (!list || msgIds.length === 0) return;
+    const spaceKey = captureSyncSpace();
     const idSet = new Set(msgIds);
     const now = new Date().toISOString();
     let changed = 0;
@@ -3923,8 +3991,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       if (Boolean(msg.excludeFromContext) !== exclude) {
         msg.excludeFromContext = exclude;
         msg.updatedAt = now;
-        await persistMessage(msg);
-        emitPatchSyncOp(msg, { excludeFromContext: exclude, updatedAt: now });
+        await persistPatch(spaceKey, msg, { excludeFromContext: exclude, updatedAt: now });
         changed += 1;
       }
     }
@@ -3965,6 +4032,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     messageIds?: string[];
     confirmedExternal?: boolean;
   }): Promise<{ ok: boolean; pendingConfirm?: boolean }> {
+    const spaceKey = captureSyncSpace();
     const dispatchCheck = validateChatDispatchTarget({
       botId: params.writerBotId,
       chatId: params.chatId,
@@ -4113,8 +4181,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       };
 
       list.splice(insertIdx, 0, reportCard);
-      await persistMessage(reportCard);
-      enqueueSyncOp({
+      await persistLocalOp(spaceKey, reportCard, {
         schema: "moonstone.sync_op.v1",
         opId: createId("sop"),
         deviceId: syncConfig.value.deviceId || "local",
@@ -4153,8 +4220,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (!msg || msg.kind !== "context_divider") return;
     msg.useAsContextAnchor = !msg.useAsContextAnchor;
     msg.updatedAt = new Date().toISOString();
-    await persistMessage(msg);
-    emitPatchSyncOp(msg, { useAsContextAnchor: msg.useAsContextAnchor, updatedAt: msg.updatedAt });
+    await persistPatch(captureSyncSpace(), msg, { useAsContextAnchor: msg.useAsContextAnchor, updatedAt: msg.updatedAt });
     showToast(
       msg.useAsContextAnchor
         ? "⚓ 已设为新上下文锚点（后续对话从此处起算并携带报告）"
@@ -4178,8 +4244,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (!msg || msg.kind !== "context_divider") return;
     msg.summary = clean;
     msg.updatedAt = new Date().toISOString();
-    await persistMessage(msg);
-    emitPatchSyncOp(msg, { summary: clean, updatedAt: msg.updatedAt });
+    await persistPatch(captureSyncSpace(), msg, { summary: clean, updatedAt: msg.updatedAt });
     showToast("✅ 已更新会议报告内容，后续对话将按修订版执行");
   }
 
@@ -5688,13 +5753,52 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
   }
 
-  function emitPatchSyncOp(
+  async function restoreSyncOutboxes(snapshot: PersistedWorkbenchState["syncOutboxes"]) {
+    const journal = await loadSyncJournal();
+    const seen = new Set(journal.map(({ op }) => op.opId));
+    syncOutboxes.clear();
+    legacyOutboxes.clear();
+    for (const [key, ops] of Object.entries(snapshot || {})) {
+      if (!Array.isArray(ops)) continue;
+      const space = computeSyncSpaceKey(key) || key;
+      for (const op of ops) {
+        if (seen.has(op.opId)) continue;
+        seen.add(op.opId);
+        syncOutboxForSpace(legacyOutboxes, space).push(op);
+        syncOutboxForSpace(syncOutboxes, space).push(op);
+      }
+    }
+    for (const { spaceKey, op } of journal) {
+      syncOutboxForSpace(syncOutboxes, spaceKey).push(op);
+      if (op.op === "delete_message" && op.deletedAt) {
+        const prior = deletedMessageTombstones[op.targetId];
+        if (!prior || prior < op.deletedAt) deletedMessageTombstones[op.targetId] = op.deletedAt;
+      }
+    }
+  }
+
+  function captureSyncSpace(): string {
+    return syncConfig.value.enabled ? computeSyncSpaceKey(syncConfig.value.syncDir) : "";
+  }
+
+  async function persistPatch(
+    spaceKey: string,
     msg: ChatMessage,
     patch: NonNullable<SyncOpRecord["patch"]>,
-  ): void {
-    enqueueSyncOp({
+  ): Promise<void> {
+    const opId = createId("sop");
+    // A second local edit can fall in the same millisecond or follow a faster device.
+    for (const key of Object.keys(msg.syncFieldVersions || {}) as Array<keyof NonNullable<ChatMessage["syncFieldVersions"]>>) {
+      const prior = msg.syncFieldVersions?.[key];
+      if (patch[key] !== undefined && prior && Date.parse(prior.at) >= Date.parse(patch.updatedAt)) {
+        patch.updatedAt = new Date(Date.parse(prior.at) + 1).toISOString();
+      }
+    }
+    msg.updatedAt = patch.updatedAt;
+    msg.syncFieldVersions = applySyncPatch(msg, patch, opId).syncFieldVersions;
+    await persistLocalOp(spaceKey, msg, {
       schema: "moonstone.sync_op.v1",
-      opId: createId("sop"),
+      opId,
       deviceId: syncConfig.value.deviceId || "local",
       createdAt: patch.updatedAt,
       op: "patch_message",
@@ -5704,10 +5808,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
   }
 
-  function enqueueSyncOp(op: SyncOpRecord): void {
-    if (!syncConfig.value.enabled || !syncConfig.value.syncDir.trim()) return;
-    pendingSyncOps.push(op);
-    scheduleSyncPush();
+  async function persistLocalOp(spaceKey: string, msg: ChatMessage, op: SyncOpRecord): Promise<void> {
+    try {
+      const saved = await persistMessage(msg, spaceKey ? [{ spaceKey, op }] : []);
+      if (saved && spaceKey) enqueueSyncOp(spaceKey, op);
+    } catch (err) {
+      showToast("消息或同步队列保存失败，请检查磁盘空间后重试", 5000);
+      throw err;
+    }
+  }
+
+  function enqueueSyncOp(spaceKey: string, op: SyncOpRecord): void {
+    syncOutboxForSpace(syncOutboxes, spaceKey).push(op);
+    if (spaceKey === captureSyncSpace()) scheduleSyncPush();
   }
 
   function scheduleSyncPush(): void {
@@ -5741,12 +5854,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   async function configureSync(patch: Partial<SyncConfig>): Promise<void> {
-    syncConfig.value = {
-      ...syncConfig.value,
-      ...patch,
-      devRoots: patch.devRoots ? [...patch.devRoots] : [...syncConfig.value.devRoots],
-      watermarks: patch.watermarks ? { ...patch.watermarks } : { ...syncConfig.value.watermarks },
-    };
+    const { next, spaceChanged, securityChanged } = resolveSyncConfigUpdate(syncConfig.value, patch);
+    const enabledTurnedOff = patch.enabled === false && syncConfig.value.enabled;
+    if (spaceChanged || securityChanged || enabledTurnedOff || patch.watermarks !== undefined) {
+      syncConfigEpoch += 1;
+    }
+    syncConfig.value = next;
     if (syncConfig.value.enabled && !syncConfig.value.deviceId.trim()) {
       await ensureLocalDeviceId();
     }
@@ -5760,9 +5873,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   async function setSyncPassphrase(passphrase: string): Promise<void> {
+    syncConfigEpoch += 1;
     await saveSyncPassphraseNative(passphrase);
     syncHasPassphrase.value = true;
     syncConfig.value.e2eeEnabled = true;
+    syncConfigEpoch += 1;
     await saveState();
     if (syncConfig.value.enabled && syncConfig.value.syncDir.trim()) {
       void syncNow("e2ee");
@@ -5770,14 +5885,42 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   async function clearSyncPassphrase(): Promise<void> {
+    syncConfigEpoch += 1;
     await deleteSyncPassphraseNative();
     syncHasPassphrase.value = false;
     syncConfig.value.e2eeEnabled = false;
+    syncConfigEpoch += 1;
     await saveState();
   }
 
+  async function resetSyncWatermarks(): Promise<void> {
+    syncConfigEpoch += 1;
+    const spaceKey = computeSyncSpaceKey(syncConfig.value.syncDir);
+    if (spaceKey) {
+      deferredSyncPatches.delete(spaceKey);
+    }
+    const nextMap = { ...(syncConfig.value.watermarksByDir || {}) };
+    if (spaceKey) {
+      nextMap[spaceKey] = {};
+    }
+    syncConfig.value = {
+      ...syncConfig.value,
+      watermarks: {},
+      watermarksByDir: nextMap,
+      lastSyncedAt: undefined,
+    };
+    await saveState();
+    if (syncConfig.value.enabled && syncConfig.value.syncDir.trim()) {
+      void syncNow("manual");
+    }
+  }
+
   async function syncNow(_reason: "manual" | "auto" | "boot" | "debounce" | "config" | "e2ee" = "manual"): Promise<void> {
-    if (!syncConfig.value.enabled || !syncConfig.value.syncDir.trim()) return;
+    const normalizedBootDir = normalizeCloudSyncDir(syncConfig.value.syncDir);
+    if (!syncConfig.value.enabled || !normalizedBootDir) return;
+    if (normalizedBootDir !== syncConfig.value.syncDir) {
+      syncConfig.value.syncDir = normalizedBootDir;
+    }
     if (syncInFlight) {
       syncQueuedAfterFlight = true;
       return;
@@ -5785,11 +5928,28 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     syncInFlight = true;
     syncStatus.value = "syncing";
     lastSyncPullAt = Date.now();
+
+    const runEpoch = syncConfigEpoch;
+    const snapshotSyncDir = normalizedBootDir;
+    const snapshotSpaceKey = computeSyncSpaceKey(snapshotSyncDir);
+    const pendingSyncOps = syncOutboxForSpace(syncOutboxes, snapshotSpaceKey);
+    const snapshotE2ee = Boolean(syncConfig.value.e2eeEnabled);
+    const snapshotWatermarks: Record<string, number> = { ...(syncConfig.value.watermarks || {}) };
+    const isRunStillValid = (): boolean =>
+      runEpoch === syncConfigEpoch &&
+      Boolean(syncConfig.value.enabled) &&
+      computeSyncSpaceKey(syncConfig.value.syncDir) === snapshotSpaceKey &&
+      Boolean(syncConfig.value.e2eeEnabled) === snapshotE2ee;
+
     try {
       const deviceId = await ensureLocalDeviceId();
-      const syncDir = syncConfig.value.syncDir.trim();
+      if (!isRunStillValid()) {
+        syncQueuedAfterFlight = true;
+        return;
+      }
+
       let passphrase = "";
-      if (syncConfig.value.e2eeEnabled) {
+      if (snapshotE2ee) {
         try {
           passphrase = await loadSyncPassphraseNative();
         } catch {
@@ -5797,14 +5957,27 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           syncStatusMessage.value = "已开启 E2EE 加密，但本机未找到同步口令，请在设置中重新输入";
           return;
         }
+        if (!passphrase) {
+          syncStatus.value = "error";
+          syncStatusMessage.value = "已开启 E2EE 加密，但同步口令为空，已禁止写入明文";
+          return;
+        }
+      }
+      if (!isRunStillValid()) {
+        syncQueuedAfterFlight = true;
+        return;
       }
 
       // 1. Pull remote states & incremental ops
       const pull = await syncPullRemoteChangesNative(
-        syncDir,
+        snapshotSyncDir,
         deviceId,
-        syncConfig.value.watermarks || {},
+        snapshotWatermarks,
       );
+      if (!isRunStillValid()) {
+        syncQueuedAfterFlight = true;
+        return;
+      }
       if (!pull.ready) {
         syncStatus.value = "warning";
         syncStatusMessage.value = pull.warning || "等待网盘同步目录就绪";
@@ -5845,6 +6018,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         unboundHints.length > 0 && syncConfig.value.devRoots.length > 0
           ? await syncMatchLocalReposNative(syncConfig.value.devRoots, unboundHints)
           : {};
+      if (!isRunStillValid()) {
+        syncQueuedAfterFlight = true;
+        return;
+      }
 
       const mergedState = mergeSyncStates({
         localProjects: projects.value,
@@ -5872,61 +6049,134 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         Object.assign(peerReplyPolicyByChat, mergedState.peerReplyPolicyByChat);
       }
 
-      // Decode & merge remote incremental message ops
-      const decodedOps: SyncOpRecord[] = [];
-      for (const rawOpLine of pull.remoteOps || []) {
-        try {
-          let line = rawOpLine;
-          if (isEncryptedSyncEnvelope(line)) {
-            if (!passphrase) continue;
-            line = await decryptSyncEnvelope(line, passphrase);
-          }
-          const op = JSON.parse(line) as SyncOpRecord;
-          if (op?.schema === "moonstone.sync_op.v1" || op?.schema === "mayflower.sync_op.v1") {
-            decodedOps.push(op);
-          }
-        } catch {
-          // Skip malformed or undecryptable op line safely
-        }
+      // Decode & merge remote incremental message ops WITHOUT advancing watermarks past undecryptable lines
+      const {
+        decodedOps,
+        confirmedWatermarks,
+        warnings: opWarnings,
+      } = await decodeRemoteOpsWithWatermarks({
+        initialWatermarks: snapshotWatermarks,
+        pull,
+        passphrase,
+      });
+      for (const w of opWarnings) {
+        if (!pullWarnings.includes(w)) pullWarnings.push(w);
+      }
+      if (!isRunStillValid()) {
+        syncQueuedAfterFlight = true;
+        return;
       }
 
-      if (decodedOps.length > 0) {
-        const mergedMsgs = mergeSyncMessages({
-          messagesByChat,
-          remoteOps: decodedOps,
-          deletedMessageTombstones,
-          bots: bots.value,
+      if (unassignedOps.length) pullWarnings.push("旧版待发送记录无法确认原目录，已保留在本机并暂停发送");
+      const remoteOps = [...(deferredSyncPatches.get(snapshotSpaceKey) || []), ...decodedOps];
+      if (remoteOps.length) {
+        const ids = new Set(remoteOps.map((op) => op.message?.id || op.targetId));
+        const chats = new Set(remoteOps.map((op) => op.chatId || op.message?.chatId || "").filter(Boolean));
+        for (const list of Object.values(messagesByChat)) {
+          for (const m of list) ids.delete(m.id);
+        }
+        const history = await loadSyncMessages([...ids], [...chats]);
+        if (!isRunStillValid()) throw new SyncEpochAbortedError();
+        const input = { ...messagesByChat };
+        const hidden = new Set<string>();
+        const visible = new Set(Object.values(messagesByChat).flat().map((m) => m.id));
+        for (const m of history) {
+          if (visible.has(m.id)) continue;
+          if (input[m.chatId] === messagesByChat[m.chatId]) {
+            input[m.chatId] = [...(messagesByChat[m.chatId] || [])];
+          }
+          input[m.chatId].push(m);
+          hidden.add(m.id);
+        }
+        const merged = mergeSyncMessages({
+          messagesByChat: input, remoteOps, deletedMessageTombstones, bots: bots.value,
         });
-        Object.assign(deletedMessageTombstones, mergedMsgs.deletedMessageTombstones);
-        for (const cid of mergedMsgs.touchedChatIds) {
-          messagesByChat[cid] = mergedMsgs.messagesByChat[cid] || [];
-        }
-        for (const m of mergedMsgs.upsertedMessages) {
-          await persistMessage(m);
-        }
-        for (const [cid, delIds] of Object.entries(mergedMsgs.deletedIdsByChat)) {
-          if (delIds.length > 0) {
-            await deletePersistedMessagesByIds(cid, delIds);
+        for (const m of merged.upsertedMessages) {
+          if (!isRunStillValid()) throw new SyncEpochAbortedError();
+          if (!(await persistMessage(m))) {
+            const [stored] = await loadSyncMessages([m.id], [m.chatId]);
+            const matchesStored =
+              Boolean(stored) &&
+              stored.id === m.id &&
+              stored.text === m.text &&
+              (stored.updatedAt || stored.createdAt) === (m.updatedAt || m.createdAt) &&
+              Boolean(stored.excludeFromContext) === Boolean(m.excludeFromContext) &&
+              Boolean(stored.pinned) === Boolean(m.pinned) &&
+              (stored.summary || "") === (m.summary || "");
+            if (!matchesStored) {
+              throw new Error("同步消息未能持久化，已保留同步水位");
+            }
           }
         }
+        for (const [cid, delIds] of Object.entries(merged.deletedIdsByChat)) {
+          if (!isRunStillValid()) throw new SyncEpochAbortedError();
+          if (delIds.length) await deletePersistedMessagesByIds(cid, delIds);
+        }
+        // Apply only the changed rows. Local messages may arrive during native writes.
+        const changed = new Map(merged.upsertedMessages.map((m) => [m.id, m]));
+        for (const cid of merged.touchedChatIds) {
+          const removed = new Set(merged.deletedIdsByChat[cid]);
+          const current = messagesByChat[cid];
+          const rows = (current || []).filter((m) => !removed.has(m.id)).map((m) => {
+            const update = changed.get(m.id);
+            changed.delete(m.id);
+            return update || m;
+          });
+          for (const m of merged.messagesByChat[cid]) {
+            if (changed.has(m.id) && !hidden.has(m.id)) rows.push(m);
+          }
+          if (current || rows.length) {
+            messagesByChat[cid] = rows.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+          }
+        }
+        for (const [id, ts] of Object.entries(merged.deletedMessageTombstones)) {
+          if (!deletedMessageTombstones[id] || Date.parse(ts) > Date.parse(deletedMessageTombstones[id])) {
+            deletedMessageTombstones[id] = ts;
+          }
+        }
+        // Deferred patches and their read offsets share one persisted state record.
+        deferredSyncPatches.set(snapshotSpaceKey, merged.deferredPatches);
+        if (merged.deferredPatches.length) pullWarnings.push("部分消息修改等待原消息到达");
       }
 
-      // 2. Push local ops queue & local device state snapshot
+      if (!isRunStillValid()) {
+        syncQueuedAfterFlight = true;
+        return;
+      }
+
+      // 2. Push local ops outbox (acknowledge & remove ONLY after successful write!) & local device state snapshot
       if (pendingSyncOps.length > 0) {
-        const batch = pendingSyncOps.splice(0, pendingSyncOps.length);
+        const batchSnapshot = pendingSyncOps.slice(0, 500);
         const ym = new Date().toISOString().slice(0, 7);
         const opsFile = `ops-${ym}.jsonl`;
-        const outLines: string[] = [];
-        for (const op of batch) {
-          const opWithDev: SyncOpRecord = { ...op, deviceId };
-          const rawLine = JSON.stringify(opWithDev);
-          outLines.push(
-            syncConfig.value.e2eeEnabled && passphrase
-              ? await encryptSyncEnvelope(rawLine, passphrase)
-              : rawLine,
-          );
+        const { sentOpIds, outLines } = await prepareSyncOutboxBatch(batchSnapshot, {
+          deviceId,
+          snapshotE2ee,
+          isStillValid: isRunStillValid,
+          passphrase,
+        });
+        if (!isRunStillValid()) {
+          syncQueuedAfterFlight = true;
+          return;
         }
-        await syncAppendDeviceOpsNative(syncDir, deviceId, opsFile, outLines);
+        if (outLines.length > 0) {
+          await syncAppendDeviceOpsNative(snapshotSyncDir, deviceId, opsFile, outLines);
+        }
+        // Persist deletion tombstones before discarding their recovery records.
+        const legacy = legacyOutboxes.get(snapshotSpaceKey);
+        if (legacy?.length) acknowledgeSyncOutbox(legacy, sentOpIds);
+        if (legacy || batchSnapshot.some((op) => op.op === "delete_message")) {
+          await saveState();
+          if (!legacy?.length) legacyOutboxes.delete(snapshotSpaceKey);
+        }
+        await ackSyncJournal(sentOpIds);
+        acknowledgeSyncOutbox(pendingSyncOps, sentOpIds);
+        if (pendingSyncOps.length) syncQueuedAfterFlight = true;
+      }
+
+      if (!isRunStillValid()) {
+        syncQueuedAfterFlight = true;
+        return;
       }
 
       const localSnapshot = buildSyncStateSnapshot({
@@ -5943,13 +6193,28 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         peerReplyPolicyByChat,
       });
       const stateJson = JSON.stringify(localSnapshot);
-      const statePayload =
-        syncConfig.value.e2eeEnabled && passphrase
-          ? await encryptSyncEnvelope(stateJson, passphrase)
-          : stateJson;
-      await syncWriteDeviceStateNative(syncDir, deviceId, statePayload);
+      const statePayload = await encodeSyncPayloadForWrite(stateJson, {
+        snapshotE2ee,
+        isStillValid: isRunStillValid,
+        passphrase,
+      });
+      if (!isRunStillValid()) {
+        syncQueuedAfterFlight = true;
+        return;
+      }
+      await syncWriteDeviceStateNative(snapshotSyncDir, deviceId, statePayload);
 
-      syncConfig.value.watermarks = { ...(pull.newWatermarks || {}) };
+      if (!isRunStillValid()) {
+        syncQueuedAfterFlight = true;
+        return;
+      }
+
+      const nextWatermarksByDir = { ...(syncConfig.value.watermarksByDir || {}) };
+      if (snapshotSpaceKey) {
+        nextWatermarksByDir[snapshotSpaceKey] = { ...confirmedWatermarks };
+      }
+      syncConfig.value.watermarks = { ...confirmedWatermarks };
+      syncConfig.value.watermarksByDir = nextWatermarksByDir;
       syncConfig.value.lastSyncedAt = new Date().toISOString();
       await saveState();
 
@@ -5961,13 +6226,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         syncStatusMessage.value = "";
       }
     } catch (err) {
-      syncStatus.value = "error";
-      syncStatusMessage.value = err instanceof Error ? err.message : String(err);
+      if (err instanceof SyncEpochAbortedError) {
+        syncQueuedAfterFlight = true;
+      } else {
+        syncStatus.value = "error";
+        syncStatusMessage.value = err instanceof Error ? err.message : String(err);
+      }
     } finally {
       syncInFlight = false;
       if (syncQueuedAfterFlight) {
         syncQueuedAfterFlight = false;
-        scheduleSyncPush();
+        if (syncConfig.value.enabled && syncConfig.value.syncDir.trim()) {
+          scheduleSyncPush();
+        }
       }
     }
   }
@@ -6535,6 +6806,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     configureSync,
     setSyncPassphrase,
     clearSyncPassphrase,
+    resetSyncWatermarks,
     syncNow,
     multiBotDispatchMode,
     dmGroupFolded,

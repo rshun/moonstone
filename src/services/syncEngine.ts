@@ -5,10 +5,324 @@ import type {
   PeerReplyContextPolicy,
   ProjectItem,
   RequirementItem,
+  SyncConfig,
   SyncDeviceState,
   SyncOpRecord,
+  SyncPullResult,
   SystemPromptPreset,
 } from "@/types/workbench";
+
+export const CLOUD_PINNED_SUBDIR = "moonstone";
+
+function isDropboxOrOneDriveSegment(seg: string): boolean {
+  const lower = seg.trim().toLowerCase();
+  return (
+    lower === "dropbox" ||
+    lower.startsWith("dropbox (") ||
+    lower.startsWith("dropbox-") ||
+    lower === "onedrive" ||
+    lower.startsWith("onedrive - ") ||
+    lower.startsWith("onedrive-")
+  );
+}
+
+/**
+ * When syncing via Dropbox or OneDrive (either selecting the cloud root or any path beneath it),
+ * pins the sync root directory to `<cloud_root>/moonstone`.
+ */
+export function normalizeCloudSyncDir(rawPath: string): string {
+  const trimmed = (rawPath || "").trim();
+  if (!trimmed) return "";
+
+  const useBackslash = trimmed.includes("\\") && !trimmed.includes("/");
+  const sep = useBackslash ? "\\" : "/";
+  const leadingUnc = trimmed.startsWith("\\\\");
+  const leadingSlash = !leadingUnc && trimmed.startsWith("/");
+
+  const parts = trimmed.split(/[\\/]+/).filter(Boolean);
+  if (parts.length === 0) return trimmed;
+
+  let cloudRootIdx = -1;
+  for (let i = 2; i < parts.length; i += 1) {
+    if (
+      parts[i - 2].toLowerCase() === "library" &&
+      parts[i - 1].toLowerCase() === "cloudstorage" &&
+      isDropboxOrOneDriveSegment(parts[i])
+    ) {
+      cloudRootIdx = i;
+      break;
+    }
+  }
+  if (cloudRootIdx < 0) {
+    for (let i = 0; i < parts.length; i += 1) {
+      if (isDropboxOrOneDriveSegment(parts[i])) {
+        cloudRootIdx = i;
+        break;
+      }
+    }
+  }
+
+  const buildJoined = (slice: string[], appendMoonstone: boolean): string => {
+    const prefix = leadingUnc ? "\\\\" : leadingSlash ? "/" : "";
+    const core = slice.join(sep);
+    if (appendMoonstone) {
+      return `${prefix}${core}${sep}${CLOUD_PINNED_SUBDIR}`;
+    }
+    if (slice.length === 1 && /^[A-Za-z]:$/.test(slice[0])) {
+      return `${slice[0]}${sep}`;
+    }
+    return `${prefix}${core}`;
+  };
+
+  if (cloudRootIdx >= 0) {
+    return buildJoined(parts.slice(0, cloudRootIdx + 1), true);
+  }
+  return buildJoined(parts, false);
+}
+
+export function computeSyncSpaceKey(rawPath: string): string {
+  const normalized = normalizeCloudSyncDir(rawPath);
+  if (!normalized) return "";
+  const slashPath = normalized.replace(/\\/g, "/").replace(/\/+$/g, "") || "/";
+  // Windows drive (`C:/...`) and UNC (`//server/...`) paths are case-insensitive;
+  // POSIX paths (`/data/A` vs `/data/a`) remain case-sensitive.
+  if (/^[A-Za-z]:(\/|$)/.test(slashPath) || slashPath.startsWith("//")) {
+    return slashPath.toLowerCase();
+  }
+  return slashPath;
+}
+
+export function resolveSyncConfigUpdate(
+  current: SyncConfig,
+  patch: Partial<SyncConfig>,
+): {
+  next: SyncConfig;
+  spaceChanged: boolean;
+  securityChanged: boolean;
+} {
+  const prevDirNormalized = normalizeCloudSyncDir(current.syncDir);
+  const nextDirNormalized =
+    patch.syncDir !== undefined ? normalizeCloudSyncDir(patch.syncDir) : prevDirNormalized;
+  const prevKey = computeSyncSpaceKey(prevDirNormalized);
+  const nextKey = computeSyncSpaceKey(nextDirNormalized);
+  const spaceChanged = prevKey !== nextKey;
+  const securityChanged =
+    patch.e2eeEnabled !== undefined && Boolean(patch.e2eeEnabled) !== Boolean(current.e2eeEnabled);
+
+  const nextWatermarksByDir: Record<string, Record<string, number>> = {};
+  for (const [k, wm] of Object.entries(current.watermarksByDir || {})) {
+    if (wm && typeof wm === "object") {
+      nextWatermarksByDir[k] = { ...wm };
+    }
+  }
+  if (prevKey) {
+    nextWatermarksByDir[prevKey] = { ...(current.watermarks || {}) };
+  }
+
+  let nextWatermarks: Record<string, number>;
+  if (patch.watermarks !== undefined) {
+    nextWatermarks = { ...patch.watermarks };
+  } else if (spaceChanged) {
+    nextWatermarks = nextKey && nextWatermarksByDir[nextKey] ? { ...nextWatermarksByDir[nextKey] } : {};
+  } else {
+    nextWatermarks = { ...(current.watermarks || {}) };
+  }
+  if (nextKey) {
+    nextWatermarksByDir[nextKey] = { ...nextWatermarks };
+  }
+
+  const next: SyncConfig = {
+    ...current,
+    ...patch,
+    syncDir: nextDirNormalized,
+    devRoots: patch.devRoots ? [...patch.devRoots] : [...(current.devRoots || [])],
+    watermarks: nextWatermarks,
+    watermarksByDir: nextWatermarksByDir,
+    ...(spaceChanged && patch.lastSyncedAt === undefined ? { lastSyncedAt: undefined } : {}),
+  };
+
+  return { next, spaceChanged, securityChanged };
+}
+
+export class SyncEpochAbortedError extends Error {
+  constructor(message = "同步配置已变更，已中止旧同步任务的写入") {
+    super(message);
+    this.name = "SyncEpochAbortedError";
+  }
+}
+
+export async function encodeSyncPayloadForWrite(
+  plaintext: string,
+  opts: {
+    snapshotE2ee: boolean;
+    isStillValid: () => boolean;
+    passphrase: string;
+  },
+): Promise<string> {
+  if (!opts.isStillValid()) {
+    throw new SyncEpochAbortedError();
+  }
+  if (opts.snapshotE2ee) {
+    if (!opts.passphrase) {
+      throw new Error("已开启 E2EE 加密，但未找到有效同步口令，已禁止写入明文");
+    }
+    const encrypted = await encryptSyncEnvelope(plaintext, opts.passphrase);
+    if (!opts.isStillValid()) {
+      throw new SyncEpochAbortedError();
+    }
+    return encrypted;
+  }
+  return plaintext;
+}
+
+export async function prepareSyncOutboxBatch(
+  outbox: readonly SyncOpRecord[],
+  opts: {
+    deviceId: string;
+    snapshotE2ee: boolean;
+    isStillValid: () => boolean;
+    passphrase: string;
+  },
+): Promise<{ sentOpIds: string[]; outLines: string[] }> {
+  const sentOpIds: string[] = [];
+  const outLines: string[] = [];
+  const seenBatchIds = new Set<string>();
+  for (const op of outbox) {
+    if (!opts.isStillValid()) {
+      throw new SyncEpochAbortedError();
+    }
+    if (op.opId && seenBatchIds.has(op.opId)) {
+      sentOpIds.push(op.opId);
+      continue;
+    }
+    if (op.opId) seenBatchIds.add(op.opId);
+    const opWithDev: SyncOpRecord = { ...op, deviceId: opts.deviceId };
+    const rawLine = JSON.stringify(opWithDev);
+    const encoded = await encodeSyncPayloadForWrite(rawLine, opts);
+    sentOpIds.push(op.opId);
+    outLines.push(encoded);
+  }
+  return { sentOpIds, outLines };
+}
+
+export function syncOutboxForSpace(queues: Map<string, SyncOpRecord[]>, key: string): SyncOpRecord[] {
+  if (!key) throw new Error("同步目录不能为空");
+  let queue = queues.get(key);
+  if (!queue) {
+    queue = [];
+    queues.set(key, queue);
+  }
+  return queue;
+}
+
+export function acknowledgeSyncOutbox(
+  outbox: SyncOpRecord[],
+  acknowledgedOpIds: Iterable<string>,
+): void {
+  const ackSet = new Set(acknowledgedOpIds);
+  if (ackSet.size === 0) return;
+  let writeIdx = 0;
+  for (let i = 0; i < outbox.length; i += 1) {
+    if (!ackSet.has(outbox[i].opId)) {
+      outbox[writeIdx] = outbox[i];
+      writeIdx += 1;
+    }
+  }
+  outbox.length = writeIdx;
+}
+
+export async function decodeRemoteOpsWithWatermarks(input: {
+  initialWatermarks: Record<string, number>;
+  pull: Pick<SyncPullResult, "remoteOps" | "remoteOpEntries" | "newWatermarks">;
+  passphrase: string;
+}): Promise<{
+  decodedOps: SyncOpRecord[];
+  confirmedWatermarks: Record<string, number>;
+  blockedFiles: string[];
+  warnings: string[];
+}> {
+  const confirmedWatermarks: Record<string, number> = { ...(input.initialWatermarks || {}) };
+  const decodedOps: SyncOpRecord[] = [];
+  const blockedSet = new Set<string>();
+  const warningSet = new Set<string>();
+
+  const entries = input.pull.remoteOpEntries;
+  if (Array.isArray(entries) && entries.length > 0) {
+    for (const entry of entries) {
+      const wmKey = entry.watermarkKey;
+      if (blockedSet.has(wmKey)) {
+        continue;
+      }
+      let line = entry.rawLine;
+      if (isEncryptedSyncEnvelope(line)) {
+        if (!input.passphrase) {
+          blockedSet.add(wmKey);
+          warningSet.add("检测到远端 E2EE 加密消息，请先在设置中输入同步口令（已保留同步水位，设置口令后自动恢复）");
+          continue;
+        }
+        try {
+          line = await decryptSyncEnvelope(line, input.passphrase);
+        } catch {
+          blockedSet.add(wmKey);
+          warningSet.add(`同步口令错误或解密 ${wmKey} 失败，已暂停推进该日志水位，修正口令后自动重试`);
+          continue;
+        }
+      }
+      try {
+        const op = JSON.parse(line) as SyncOpRecord;
+        if (op?.schema === "moonstone.sync_op.v1" || op?.schema === "mayflower.sync_op.v1") {
+          decodedOps.push(op);
+        }
+      } catch {
+        // Malformed plaintext/decrypted JSON object: safe to advance past corrupt non-encrypted line
+      }
+      confirmedWatermarks[wmKey] = entry.nextOffset;
+    }
+
+    for (const [wmKey, endOffset] of Object.entries(input.pull.newWatermarks || {})) {
+      if (!blockedSet.has(wmKey) && typeof endOffset === "number") {
+        confirmedWatermarks[wmKey] = Math.max(confirmedWatermarks[wmKey] ?? 0, endOffset);
+      }
+    }
+  } else {
+    let hadUndecryptable = false;
+    for (const rawOpLine of input.pull.remoteOps || []) {
+      let line = rawOpLine;
+      if (isEncryptedSyncEnvelope(line)) {
+        if (!input.passphrase) {
+          hadUndecryptable = true;
+          warningSet.add("检测到远端 E2EE 加密消息，请先在设置中输入同步口令（已保留同步水位，设置口令后自动恢复）");
+          break;
+        }
+        try {
+          line = await decryptSyncEnvelope(line, input.passphrase);
+        } catch {
+          hadUndecryptable = true;
+          warningSet.add("同步口令错误或解密远端消息失败，已暂停推进水位，修正口令后自动重试");
+          break;
+        }
+      }
+      try {
+        const op = JSON.parse(line) as SyncOpRecord;
+        if (op?.schema === "moonstone.sync_op.v1" || op?.schema === "mayflower.sync_op.v1") {
+          decodedOps.push(op);
+        }
+      } catch {
+        // Skip malformed non-encrypted JSON line
+      }
+    }
+    if (!hadUndecryptable) {
+      Object.assign(confirmedWatermarks, input.pull.newWatermarks || {});
+    }
+  }
+
+  return {
+    decodedOps,
+    confirmedWatermarks,
+    blockedFiles: Array.from(blockedSet),
+    warnings: Array.from(warningSet),
+  };
+}
 
 export interface E2eeEnvelope {
   schema: "moonstone.e2ee.v1" | "mayflower.e2ee.v1";
@@ -408,6 +722,44 @@ export function buildBotLookupByHandle(bots: BotConfig[]): Record<string, BotCon
   return map;
 }
 
+const patchFields = ["pinned", "excludeFromContext", "summary", "summaryMode", "useAsContextAnchor"] as const;
+
+export function applySyncPatch(
+  message: ChatMessage,
+  patch: NonNullable<SyncOpRecord["patch"]>,
+  opId: string,
+): ChatMessage {
+  const versions = { ...message.syncFieldVersions };
+  const result = { ...message, syncFieldVersions: versions };
+  let changed = false;
+  for (const key of patchFields) {
+    if (patch[key] === undefined) continue;
+    const prior = versions[key];
+    const at = prior?.at || message.createdAt;
+    if (!isoNewerOrEqual(patch.updatedAt, at)) continue;
+    if (prior && isoNewerOrEqual(at, patch.updatedAt) && prior.opId >= opId) continue;
+    versions[key] = { at: patch.updatedAt, opId };
+    Object.assign(result, { [key]: patch[key] });
+    changed = true;
+  }
+  if (!changed) return message;
+  if (isoNewerOrEqual(patch.updatedAt, message.updatedAt || message.createdAt)) {
+    result.updatedAt = patch.updatedAt;
+  }
+  return result;
+}
+
+// A full row replay must not erase independent patches received earlier.
+function mergeVersionedFields(base: ChatMessage, other: ChatMessage): ChatMessage {
+  for (const key of patchFields) {
+    const version = other.syncFieldVersions?.[key];
+    if (version) {
+      base = applySyncPatch(base, { [key]: other[key], updatedAt: version.at }, version.opId);
+    }
+  }
+  return base;
+}
+
 export function mergeSyncMessages(input: {
   messagesByChat: Record<string, ChatMessage[]>;
   remoteOps: SyncOpRecord[];
@@ -417,6 +769,7 @@ export function mergeSyncMessages(input: {
   messagesByChat: Record<string, ChatMessage[]>;
   deletedMessageTombstones: Record<string, string>;
   touchedChatIds: string[];
+  deferredPatches: SyncOpRecord[];
   upsertedMessages: ChatMessage[];
   deletedIdsByChat: Record<string, string[]>;
 } {
@@ -431,15 +784,32 @@ export function mergeSyncMessages(input: {
   const botByHandle = buildBotLookupByHandle(input.bots);
   const touched = new Set<string>();
   const upsertedMap = new Map<string, ChatMessage>();
-  const deletedByChatMap: Record<string, Set<string>> = {};
+  const deletedByChatMap: Record<string, Set<string>> = Object.create(null);
+  const seenOpIds = new Set<string>();
 
-  for (const op of input.remoteOps) {
+  const deferredPatches: SyncOpRecord[] = [];
+  // Different device files can arrive out of order. Replay base rows first at equal times.
+  const time = (op: SyncOpRecord) => Date.parse(
+    op.patch?.updatedAt || op.deletedAt || op.message?.updatedAt || op.message?.createdAt || op.createdAt,
+  );
+  const ordered = [...input.remoteOps].sort((a, b) =>
+    time(a) - time(b) || Number(b.op === "upsert_message") - Number(a.op === "upsert_message"),
+  );
+  for (const op of ordered) {
+    if (op.opId) {
+      if (seenOpIds.has(op.opId)) continue;
+      seenOpIds.add(op.opId);
+    }
     if (op.op === "delete_message" && op.targetId) {
+      const loc = msgLoc.get(op.targetId);
+      if (loc && op.chatId && op.chatId !== loc.chatId) continue;
       const delTs = op.deletedAt || op.createdAt;
       if (!nextTombstones[op.targetId] || isoNewerOrEqual(delTs, nextTombstones[op.targetId])) {
         nextTombstones[op.targetId] = delTs;
       }
-      const loc = msgLoc.get(op.targetId);
+      if (!loc && op.chatId) {
+        (deletedByChatMap[op.chatId] ??= new Set()).add(op.targetId);
+      }
       if (loc) {
         const list = byChat[loc.chatId] || [];
         const existing = list.find((m) => m.id === op.targetId);
@@ -463,6 +833,7 @@ export function mergeSyncMessages(input: {
         continue;
       }
 
+      deletedByChatMap[rawMsg.chatId]?.delete(rawMsg.id);
       const handle = (rawMsg.botHandle || "").trim().toLowerCase();
       const matchedBot = handle ? botByHandle[handle] : undefined;
       const { regenerateRecipientId: _dropRemoteApproval, ...cleanRawMsg } = rawMsg;
@@ -489,12 +860,14 @@ export function mergeSyncMessages(input: {
       } else {
         const list = byChat[loc.chatId];
         const existing = list.find((m) => m.id === aligned.id);
-        if (!existing || isoNewerOrEqual(msgTs, existing.updatedAt || existing.createdAt)) {
-          const idx = list.findIndex((m) => m.id === aligned.id);
-          if (idx >= 0) {
-            list[idx] = aligned;
+        if (existing) {
+          const next = isoNewerOrEqual(msgTs, existing.updatedAt || existing.createdAt)
+            ? mergeVersionedFields(aligned, existing)
+            : mergeVersionedFields(existing, aligned);
+          if (next !== existing) {
+            list[list.indexOf(existing)] = next;
             touched.add(loc.chatId);
-            upsertedMap.set(aligned.id, aligned);
+            upsertedMap.set(next.id, next);
           }
         }
       }
@@ -503,27 +876,18 @@ export function mergeSyncMessages(input: {
 
     if (op.op === "patch_message" && op.targetId && op.patch) {
       const loc = msgLoc.get(op.targetId);
-      if (!loc) continue;
+      if (!loc) {
+        const tomb = nextTombstones[op.targetId];
+        if (!tomb || !isoNewerOrEqual(tomb, op.patch.updatedAt)) deferredPatches.push(op);
+        continue;
+      }
+      if (op.chatId && op.chatId !== loc.chatId) continue;
       const list = byChat[loc.chatId] || [];
       const idx = list.findIndex((m) => m.id === op.targetId);
       if (idx < 0) continue;
       const existing = list[idx];
-      if (!isoNewerOrEqual(op.patch.updatedAt, existing.updatedAt || existing.createdAt)) {
-        continue;
-      }
-      const patched: ChatMessage = {
-        ...existing,
-        ...(op.patch.excludeFromContext !== undefined
-          ? { excludeFromContext: op.patch.excludeFromContext }
-          : {}),
-        ...(op.patch.summary !== undefined ? { summary: op.patch.summary } : {}),
-        ...(op.patch.summaryMode !== undefined ? { summaryMode: op.patch.summaryMode } : {}),
-        ...(op.patch.useAsContextAnchor !== undefined
-          ? { useAsContextAnchor: op.patch.useAsContextAnchor }
-          : {}),
-        ...(op.patch.pinned !== undefined ? { pinned: op.patch.pinned } : {}),
-        updatedAt: op.patch.updatedAt,
-      };
+      const patched = applySyncPatch(existing, op.patch, op.opId);
+      if (patched === existing) continue;
       list[idx] = patched;
       touched.add(loc.chatId);
       upsertedMap.set(patched.id, patched);
@@ -543,6 +907,8 @@ export function mergeSyncMessages(input: {
     messagesByChat: byChat,
     deletedMessageTombstones: nextTombstones,
     touchedChatIds: Array.from(touched),
+    deferredPatches: deferredPatches.filter((op) => !msgLoc.has(op.targetId) &&
+      (!nextTombstones[op.targetId] || !isoNewerOrEqual(nextTombstones[op.targetId], op.patch!.updatedAt))),
     upsertedMessages: Array.from(upsertedMap.values()),
     deletedIdsByChat,
   };

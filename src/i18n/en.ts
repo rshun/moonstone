@@ -725,7 +725,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "sync.title": "Windows ↔ macOS Cloud Folder Sync",
   "sync.subtitle": "Syncs incrementally via local Dropbox / OneDrive / iCloud Drive folders. Each device writes strictly to its own directory (zero conflicted copies or SQLite locks, zero credentials uploaded).",
   "sync.enableLabel": "Enable Cloud Folder Sync",
-  "sync.dirLabel": "Cloud Sync Root Folder (e.g. Dropbox / OneDrive/MoonstoneSync; legacy MayflowerSync still detected)",
+  "sync.dirLabel": "Cloud Sync Root Folder (Dropbox / OneDrive automatically pinned under moonstone)",
   "sync.detectBtn": "🔍 Auto-Detect Cloud Dirs",
   "sync.pickDirBtn": "📂 Browse Folder",
   "sync.deviceIdLabel": "Local Device Sync ID (exclusive write folder)",
@@ -738,6 +738,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "sync.e2eeSaveBtn": "Save Passphrase & Enable E2EE",
   "sync.e2eeClearBtn": "Clear Passphrase",
   "sync.syncNowBtn": "🔄 Sync Now",
+  "sync.resyncBtn": "🔁 Re-pull History",
   "sync.statusLabel": "Sync Status: ",
   "sync.lastSynced": "Last synced: ",
   "sync.noticeNoDir": "No Dropbox / OneDrive folder auto-detected; click Browse Folder on the right",
@@ -745,6 +746,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "sync.noticePassShort": "⚠ Passphrase must be at least 8 characters",
   "sync.noticePassSaved": "✅ Passphrase encrypted in OS vault; E2EE enabled",
   "sync.noticePassCleared": "Cleared saved sync passphrase",
+  "sync.noticeResyncStarted": "🔁 Reset sync watermarks for this folder and triggered full re-pull",
 
   // Other Modals / Drawers
   "botOps.title": "{name} — Instance Ops Console",

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::State;
@@ -31,6 +31,14 @@ pub struct SyncPeerStateEntry {
     pub payload: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRemoteOpEntry {
+    pub watermark_key: String,
+    pub next_offset: u64,
+    pub raw_line: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncPullResult {
@@ -38,6 +46,7 @@ pub struct SyncPullResult {
     pub warning: Option<String>,
     pub peer_states: Vec<SyncPeerStateEntry>,
     pub remote_ops: Vec<String>,
+    pub remote_op_entries: Vec<SyncRemoteOpEntry>,
     pub new_watermarks: BTreeMap<String, u64>,
     pub skipped_corrupt_lines: usize,
 }
@@ -184,9 +193,13 @@ pub fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-/// Reads complete `\n`-terminated JSON lines from `path` starting at `byte_offset`.
+/// Reads complete `\n`-terminated JSON lines from `path` starting at `byte_offset`,
+/// returning `(line_with_next_offset, final_offset, skipped_corrupt_count)`.
 /// Never advances the watermark past an incomplete trailing line (cloud partial upload tolerance).
-pub fn read_ops_since(path: &Path, byte_offset: u64) -> Result<(Vec<String>, u64, usize), String> {
+pub fn read_ops_since(
+    path: &Path,
+    byte_offset: u64,
+) -> Result<(Vec<(String, u64)>, u64, usize), String> {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], 0, 0)),
@@ -229,7 +242,7 @@ pub fn read_ops_since(path: &Path, byte_offset: u64) -> Result<(Vec<String>, u64
             continue;
         }
         match serde_json::from_str::<Value>(trimmed) {
-            Ok(v) if v.is_object() => valid_lines.push(trimmed.to_owned()),
+            Ok(v) if v.is_object() => valid_lines.push((trimmed.to_owned(), cursor)),
             _ => skipped_corrupt += 1,
         }
     }
@@ -237,12 +250,192 @@ pub fn read_ops_since(path: &Path, byte_offset: u64) -> Result<(Vec<String>, u64
     Ok((valid_lines, cursor, skipped_corrupt))
 }
 
-fn ensure_sync_root(sync_dir: &str) -> Result<PathBuf, String> {
-    let trimmed = sync_dir.trim();
+pub const CLOUD_PINNED_SUBDIR: &str = "moonstone";
+
+fn classify_dropbox_or_onedrive_segment(seg: &str) -> Option<&'static str> {
+    let lower = seg.trim().to_ascii_lowercase();
+    if lower == "dropbox" || lower.starts_with("dropbox (") || lower.starts_with("dropbox-") {
+        Some("Dropbox")
+    } else if lower == "onedrive"
+        || lower.starts_with("onedrive - ")
+        || lower.starts_with("onedrive-")
+    {
+        Some("OneDrive")
+    } else {
+        None
+    }
+}
+
+fn discover_dropbox_info_roots(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut info_files = Vec::new();
+    for env_key in ["APPDATA", "LOCALAPPDATA"] {
+        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            info_files.push(PathBuf::from(val).join("Dropbox").join("info.json"));
+        }
+    }
+    if let Some(h) = home {
+        info_files.push(h.join(".dropbox").join("info.json"));
+    }
+    let mut roots = Vec::new();
+    for info_path in info_files {
+        let Ok(raw) = fs::read_to_string(&info_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        for acct in ["personal", "business"] {
+            if let Some(p) = val
+                .get(acct)
+                .and_then(|o| o.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                roots.push(PathBuf::from(p));
+            }
+        }
+    }
+    roots
+}
+
+fn known_cloud_provider_roots() -> Vec<(&'static str, PathBuf)> {
+    let mut out: Vec<(&'static str, PathBuf)> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |provider: &'static str, path: PathBuf| {
+        let key = path.to_string_lossy().to_ascii_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            out.push((provider, path));
+        }
+    };
+
+    for env_key in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            push_unique("OneDrive", PathBuf::from(val));
+        }
+    }
+
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    for dbx in discover_dropbox_info_roots(home.as_deref()) {
+        push_unique("Dropbox", dbx);
+    }
+
+    if let Some(ref h) = home {
+        push_unique("Dropbox", h.join("Dropbox"));
+        push_unique("OneDrive", h.join("OneDrive"));
+        if let Ok(entries) = fs::read_dir(h) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(provider) = classify_dropbox_or_onedrive_segment(&name) {
+                    push_unique(provider, entry.path());
+                }
+            }
+        }
+        let cloud_storage = h.join("Library").join("CloudStorage");
+        if let Ok(entries) = fs::read_dir(&cloud_storage) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(provider) = classify_dropbox_or_onedrive_segment(&name) {
+                    push_unique(provider, entry.path());
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Normalizes a sync directory path: when pointing to Dropbox or OneDrive (either the cloud root
+/// itself or any subdirectory inside it), always pins the sync root to `<cloud_root>/moonstone`.
+pub fn normalize_cloud_sync_dir_with_roots(raw: &str, known_roots: &[PathBuf]) -> String {
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
+        return String::new();
+    }
+    let use_backslash = trimmed.contains('\\') && !trimmed.contains('/');
+    let sep = if use_backslash { '\\' } else { '/' };
+
+    let candidate_path = Path::new(trimmed);
+    for root in known_roots {
+        if candidate_path == root || candidate_path.starts_with(root) {
+            return root.join(CLOUD_PINNED_SUBDIR).to_string_lossy().to_string();
+        }
+    }
+
+    let leading_unc = trimmed.starts_with("\\\\");
+    let leading_slash = trimmed.starts_with('/');
+    let parts: Vec<&str> = trimmed
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return trimmed.to_owned();
+    }
+
+    let mut cloud_root_idx: Option<usize> = None;
+    for i in 0..parts.len() {
+        if i >= 2
+            && parts[i - 2].eq_ignore_ascii_case("Library")
+            && parts[i - 1].eq_ignore_ascii_case("CloudStorage")
+            && classify_dropbox_or_onedrive_segment(parts[i]).is_some()
+        {
+            cloud_root_idx = Some(i);
+            break;
+        }
+    }
+    if cloud_root_idx.is_none() {
+        for (i, seg) in parts.iter().enumerate() {
+            if classify_dropbox_or_onedrive_segment(seg).is_some() {
+                cloud_root_idx = Some(i);
+                break;
+            }
+        }
+    }
+
+    let build_joined = |slice: &[&str], append_moonstone: bool| -> String {
+        let mut out = String::new();
+        if leading_unc {
+            out.push_str("\\\\");
+        } else if leading_slash {
+            out.push('/');
+        }
+        for (idx, seg) in slice.iter().enumerate() {
+            if idx > 0 {
+                out.push(sep);
+            }
+            out.push_str(seg);
+        }
+        if append_moonstone {
+            out.push(sep);
+            out.push_str(CLOUD_PINNED_SUBDIR);
+        } else if slice.len() == 1 && slice[0].len() == 2 && slice[0].as_bytes()[1] == b':' {
+            out.push(sep);
+        }
+        out
+    };
+
+    if let Some(idx) = cloud_root_idx {
+        return build_joined(&parts[..=idx], true);
+    }
+    build_joined(&parts, false)
+}
+
+pub fn normalize_cloud_sync_dir(raw: &str) -> String {
+    let roots: Vec<PathBuf> = known_cloud_provider_roots()
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect();
+    normalize_cloud_sync_dir_with_roots(raw, &roots)
+}
+
+fn ensure_sync_root(sync_dir: &str) -> Result<PathBuf, String> {
+    let normalized = normalize_cloud_sync_dir(sync_dir);
+    if normalized.is_empty() {
         return Err("请先选择网盘同步目录".into());
     }
-    let root = PathBuf::from(trimmed);
+    let root = PathBuf::from(&normalized);
     if !root.is_absolute() {
         return Err("同步目录必须为绝对路径".into());
     }
@@ -271,23 +464,21 @@ pub fn detect_cloud_sync_dirs() -> Vec<CloudSyncCandidate> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
-    let mut push_if_dir = |provider: &str, path: PathBuf| {
-        if path.is_dir() {
-            let s = path.to_string_lossy().to_string();
-            if seen.insert(s.clone()) {
-                out.push(CloudSyncCandidate {
-                    provider: provider.to_owned(),
-                    path: s,
-                });
-            }
+    let mut push_candidate = |provider: &str, path: PathBuf| {
+        let s = path.to_string_lossy().to_string();
+        let key = s.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(CloudSyncCandidate {
+                provider: provider.to_owned(),
+                path: s,
+            });
         }
     };
 
-    for env_key in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
-        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
-            let base = PathBuf::from(val);
-            push_if_dir("OneDrive", base.join("MoonstoneSync"));
-            push_if_dir("OneDrive", base.join("MayflowerSync"));
+    // Whenever a local Dropbox or OneDrive root exists, always pin its candidate path to `<root>/moonstone`.
+    for (provider, cloud_root) in known_cloud_provider_roots() {
+        if cloud_root.is_dir() {
+            push_candidate(provider, cloud_root.join(CLOUD_PINNED_SUBDIR));
         }
     }
 
@@ -295,30 +486,19 @@ pub fn detect_cloud_sync_dirs() -> Vec<CloudSyncCandidate> {
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from);
     if let Some(h) = home {
-        push_if_dir("Dropbox", h.join("Dropbox").join("MoonstoneSync"));
-        push_if_dir("Dropbox", h.join("Dropbox").join("MayflowerSync"));
-        push_if_dir("OneDrive", h.join("OneDrive").join("MoonstoneSync"));
-        push_if_dir("OneDrive", h.join("OneDrive").join("MayflowerSync"));
-        let cloud_storage = h.join("Library").join("CloudStorage");
-        if let Ok(entries) = fs::read_dir(&cloud_storage) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                let lower = name.to_ascii_lowercase();
-                if lower.starts_with("onedrive") {
-                    push_if_dir("OneDrive", entry.path().join("MoonstoneSync"));
-                    push_if_dir("OneDrive", entry.path().join("MayflowerSync"));
-                } else if lower.starts_with("dropbox") {
-                    push_if_dir("Dropbox", entry.path().join("MoonstoneSync"));
-                    push_if_dir("Dropbox", entry.path().join("MayflowerSync"));
-                }
-            }
-        }
         let icloud = h
             .join("Library")
             .join("Mobile Documents")
             .join("com~apple~CloudDocs");
-        push_if_dir("iCloud Drive", icloud.join("MoonstoneSync"));
-        push_if_dir("iCloud Drive", icloud.join("MayflowerSync"));
+        if icloud.is_dir() {
+            push_candidate("iCloud Drive", icloud.join(CLOUD_PINNED_SUBDIR));
+            for legacy in ["MoonstoneSync", "MayflowerSync"] {
+                let leg_dir = icloud.join(legacy);
+                if leg_dir.is_dir() {
+                    push_candidate("iCloud Drive", leg_dir);
+                }
+            }
+        }
     }
 
     out
@@ -359,6 +539,34 @@ pub fn sync_write_device_state(
     write_file_atomic(&state_path, state_payload.as_bytes())
 }
 
+// Only the local device appends to its own log. Keep all complete rows on retry.
+fn repair_ops_tail(file: &mut File) -> std::io::Result<()> {
+    let end = file.metadata()?.len();
+    let mut pos = end;
+    let mut block = [0u8; 4096];
+    while pos > 0 {
+        let n = pos.min(block.len() as u64) as usize;
+        pos -= n as u64;
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut block[..n])?;
+        if let Some(idx) = block[..n].iter().rposition(|b| *b == b'\n') {
+            pos += idx as u64 + 1;
+            break;
+        }
+    }
+    if pos < end {
+        file.seek(SeekFrom::Start(pos))?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail)?;
+        if serde_json::from_slice::<Value>(&tail).is_ok_and(|v| v.is_object()) {
+            file.write_all(b"\n")?;
+        } else {
+            file.set_len(pos)?;
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn sync_append_device_ops(
     sync_dir: String,
@@ -389,16 +597,26 @@ pub fn sync_append_device_ops(
     write_manifest_if_missing(&root)?;
 
     let ops_path = dev_dir.join(&ops_file);
+    let mut payload = Vec::new();
+    for line in &lines {
+        payload.extend_from_slice(line.trim().as_bytes());
+        payload.push(b'\n');
+    }
     let mut file = OpenOptions::new()
         .create(true)
-        .append(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
         .open(&ops_path)
         .map_err(|e| format!("打开同步日志文件失败: {e}"))?;
 
-    for line in &lines {
-        writeln!(file, "{}", line.trim()).map_err(|e| format!("追加同步日志失败: {e}"))?;
-    }
+    file.lock().map_err(|e| format!("锁定同步日志失败: {e}"))?;
+    repair_ops_tail(&mut file).map_err(|e| format!("修复同步日志尾部失败: {e}"))?;
+    file.seek(SeekFrom::End(0)).map_err(|e| format!("定位同步日志末尾失败: {e}"))?;
+    file.write_all(&payload)
+        .map_err(|e| format!("追加同步日志失败: {e}"))?;
     file.flush().map_err(|e| format!("刷新同步日志失败: {e}"))?;
+    file.sync_data().map_err(|e| format!("持久化同步日志失败: {e}"))?;
     Ok(lines.len())
 }
 
@@ -421,6 +639,7 @@ pub fn sync_pull_remote_changes(
             },
             peer_states: vec![],
             remote_ops: vec![],
+            remote_op_entries: vec![],
             new_watermarks: watermarks,
             skipped_corrupt_lines: 0,
         });
@@ -428,6 +647,7 @@ pub fn sync_pull_remote_changes(
 
     let mut peer_states = Vec::new();
     let mut remote_ops = Vec::new();
+    let mut remote_op_entries = Vec::new();
     let mut new_watermarks = watermarks;
     let mut skipped_corrupt_lines = 0usize;
     let mut warnings: Vec<String> = Vec::new();
@@ -440,6 +660,7 @@ pub fn sync_pull_remote_changes(
                 warning: Some(format!("等待网盘目录就绪: {e}")),
                 peer_states: vec![],
                 remote_ops: vec![],
+                remote_op_entries: vec![],
                 new_watermarks,
                 skipped_corrupt_lines: 0,
             });
@@ -493,8 +714,15 @@ pub fn sync_pull_remote_changes(
             let wm_key = format!("{dev_id}/{ops_name}");
             let start_offset = *new_watermarks.get(&wm_key).unwrap_or(&0);
             match read_ops_since(&ops_path, start_offset) {
-                Ok((lines, end_offset, skipped)) => {
-                    remote_ops.extend(lines);
+                Ok((entries_with_offsets, end_offset, skipped)) => {
+                    for (raw_line, next_offset) in entries_with_offsets {
+                        remote_ops.push(raw_line.clone());
+                        remote_op_entries.push(SyncRemoteOpEntry {
+                            watermark_key: wm_key.clone(),
+                            next_offset,
+                            raw_line,
+                        });
+                    }
                     new_watermarks.insert(wm_key, end_offset);
                     skipped_corrupt_lines += skipped;
                 }
@@ -514,6 +742,7 @@ pub fn sync_pull_remote_changes(
         },
         peer_states,
         remote_ops,
+        remote_op_entries,
         new_watermarks,
         skipped_corrupt_lines,
     })
@@ -739,6 +968,18 @@ mod tests {
         assert_eq!(pull2.remote_ops.len(), 2);
         assert_eq!(pull2.skipped_corrupt_lines, 1);
 
+        for tail in [line2_partial, line1] {
+            fs::write(&peer_ops_path, format!("{line1}\n{tail}")).unwrap();
+            sync_append_device_ops(
+                dir.to_string_lossy().into_owned(),
+                "mac-peer-0001".into(),
+                "ops-2026-12.jsonl".into(),
+                vec![line1.into()],
+            ).unwrap();
+            let count = if tail == line1 { 3 } else { 2 };
+            assert_eq!(fs::read_to_string(&peer_ops_path).unwrap(), format!("{line1}\n").repeat(count));
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -760,5 +1001,92 @@ mod tests {
         assert!(!matched.contains_key("other"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pins_dropbox_and_onedrive_paths_under_moonstone_directory() {
+        let custom_roots = vec![PathBuf::from(if cfg!(windows) {
+            r"E:\CustomDropboxMount"
+        } else {
+            "/Volumes/Ext/CustomDropboxMount"
+        })];
+
+        assert_eq!(
+            normalize_cloud_sync_dir_with_roots(r"C:\Users\alice\Dropbox", &[]),
+            r"C:\Users\alice\Dropbox\moonstone"
+        );
+        assert_eq!(
+            normalize_cloud_sync_dir_with_roots(r"C:\Users\alice\Dropbox\MoonstoneSync", &[]),
+            r"C:\Users\alice\Dropbox\moonstone"
+        );
+        assert_eq!(
+            normalize_cloud_sync_dir_with_roots(r"D:\OneDrive - Corp\Any\Nested", &[]),
+            r"D:\OneDrive - Corp\moonstone"
+        );
+        assert_eq!(
+            normalize_cloud_sync_dir_with_roots(
+                "/Users/alice/Library/CloudStorage/OneDrive-Personal",
+                &[]
+            ),
+            "/Users/alice/Library/CloudStorage/OneDrive-Personal/moonstone"
+        );
+        assert_eq!(
+            normalize_cloud_sync_dir_with_roots(
+                "/Users/alice/Library/CloudStorage/Dropbox/MayflowerSync",
+                &[]
+            ),
+            "/Users/alice/Library/CloudStorage/Dropbox/moonstone"
+        );
+
+        // Known custom root from info.json / OneDrive env var is also pinned to `<root>/moonstone`.
+        if cfg!(windows) {
+            assert_eq!(
+                normalize_cloud_sync_dir_with_roots(r"E:\CustomDropboxMount\OldSync", &custom_roots),
+                r"E:\CustomDropboxMount\moonstone"
+            );
+        } else {
+            assert_eq!(
+                normalize_cloud_sync_dir_with_roots(
+                    "/Volumes/Ext/CustomDropboxMount/OldSync",
+                    &custom_roots
+                ),
+                "/Volumes/Ext/CustomDropboxMount/moonstone"
+            );
+        }
+
+        // Non-Dropbox/OneDrive folder and OneDriveTemp are untouched.
+        assert_eq!(
+            normalize_cloud_sync_dir_with_roots(r"D:\NAS\TeamSync", &[]),
+            r"D:\NAS\TeamSync"
+        );
+        assert_eq!(
+            normalize_cloud_sync_dir_with_roots(r"D:\OneDriveTemp\cache", &[]),
+            r"D:\OneDriveTemp\cache"
+        );
+
+        // End-to-end write into a simulated Dropbox root lands inside `<Dropbox>/moonstone/devices/...`.
+        let tmp = std::env::temp_dir().join(format!(
+            "moonstone_dropbox_pin_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_dropbox = tmp.join("Dropbox");
+        fs::create_dir_all(&fake_dropbox).unwrap();
+
+        sync_write_device_state(
+            fake_dropbox.to_string_lossy().into_owned(),
+            "win-pincheck-01".into(),
+            r#"{"projects":[],"requirements":[]}"#.into(),
+        )
+        .unwrap();
+        assert!(fake_dropbox
+            .join("moonstone")
+            .join("devices")
+            .join("win-pincheck-01")
+            .join("state.json")
+            .is_file());
+        assert!(!fake_dropbox.join("devices").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
