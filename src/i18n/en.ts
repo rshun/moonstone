@@ -245,6 +245,8 @@ export const en: Record<keyof typeof zhCN, string> = {
   "header.compareTitle": "Toggle side-by-side multi-Bot comparison grid",
   "header.reportBtn": "📋 Report",
   "header.reportBtnTitle": "Generate stage meeting report or compact context anchor (/report)",
+  "header.reportGeneratingBtn": "⏳ Generating Report…",
+  "header.reportGeneratingBtnTitle": "Generating meeting report for this topic. View live progress or stop in the chat area.",
   "header.aiFilterAll": "👁 AI Filter",
   "header.aiFilterOne": "👁 {name}",
   "header.aiFilterMulti": "👁 {name} +{more}",

@@ -16,6 +16,9 @@ const bgDraft = ref("");
 
 const reportModal = computed(() => store.meetingReportModalState);
 const bgModal = computed(() => store.bgAppendModalState);
+const isGeneratingCurrentChat = computed(() =>
+  Boolean(reportModal.value?.chatId && store.isGeneratingMeetingReport(reportModal.value.chatId)),
+);
 
 const availableWriterBots = computed(() => {
   const pool = store.chatBots.filter((b) => Boolean(b.api));
@@ -59,7 +62,7 @@ watch(bgModal, (val) => {
 
 async function handleGenerate(): Promise<void> {
   const st = reportModal.value;
-  if (!st || !writerBotId.value || store.generatingMeetingReport) return;
+  if (!st || !writerBotId.value || isGeneratingCurrentChat.value) return;
   await store.generateMeetingReport({
     chatId: st.chatId,
     writerBotId: writerBotId.value,
@@ -78,7 +81,7 @@ function handleKeydown(ev: KeyboardEvent): void {
   if (ev.key !== "Escape") return;
   if (bgModal.value) {
     store.closeAppendToProjectBg();
-  } else if (reportModal.value?.open && !store.generatingMeetingReport) {
+  } else if (reportModal.value?.open && !isGeneratingCurrentChat.value) {
     store.closeMeetingReportModal();
   }
 }
@@ -97,7 +100,7 @@ onBeforeUnmount(() => {
   <div
     v-if="reportModal?.open"
     class="mf-modal-backdrop"
-    @click.self="!store.generatingMeetingReport && store.closeMeetingReportModal()"
+    @click.self="!isGeneratingCurrentChat && store.closeMeetingReportModal()"
   >
     <div class="mf-modal">
       <div class="mf-modal-header">
@@ -114,7 +117,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="mf-icon-btn"
-          :disabled="store.generatingMeetingReport"
+          :disabled="isGeneratingCurrentChat"
           @click="store.closeMeetingReportModal()"
         >
           ✕
@@ -128,7 +131,7 @@ onBeforeUnmount(() => {
             id="report-writer-bot"
             v-model="writerBotId"
             class="mf-input"
-            :disabled="availableWriterBots.length === 0 || store.generatingMeetingReport"
+            :disabled="availableWriterBots.length === 0 || isGeneratingCurrentChat"
           >
             <option v-if="availableWriterBots.length === 0" value="">{{ t("report.noBot") }}</option>
             <option v-for="b in availableWriterBots" :key="b.id" :value="b.id">
@@ -142,13 +145,13 @@ onBeforeUnmount(() => {
           <label>{{ t("report.modeLabel") }}</label>
           <div class="mf-ext-toggles">
             <label class="mf-checkbox-line">
-              <input v-model="mode" type="radio" value="meeting_report" />
+              <input v-model="mode" type="radio" value="meeting_report" :disabled="isGeneratingCurrentChat" />
               <span>
                 <strong>{{ t("report.modeMeeting") }}</strong> — {{ t("report.modeMeetingDesc") }}
               </span>
             </label>
             <label class="mf-checkbox-line">
-              <input v-model="mode" type="radio" value="compact" />
+              <input v-model="mode" type="radio" value="compact" :disabled="isGeneratingCurrentChat" />
               <span>
                 <strong>{{ t("report.modeCompact") }}</strong> — {{ t("report.modeCompactDesc") }}
               </span>
@@ -158,7 +161,7 @@ onBeforeUnmount(() => {
 
         <div class="mf-field">
           <label class="mf-checkbox-line">
-            <input v-model="useAsAnchor" type="checkbox" />
+            <input v-model="useAsAnchor" type="checkbox" :disabled="isGeneratingCurrentChat" />
             <span>
               <strong>{{ t("report.anchorLabel") }}</strong>（{{ t("report.anchorDesc") }}）
             </span>
@@ -167,7 +170,7 @@ onBeforeUnmount(() => {
 
         <div v-if="useAsAnchor && !reportModal.messageIds?.length" class="mf-field">
           <label for="report-keep-recent">{{ t("report.keepRecent") }}</label>
-          <select id="report-keep-recent" v-model.number="keepRecentCount" class="mf-input">
+          <select id="report-keep-recent" v-model.number="keepRecentCount" class="mf-input" :disabled="isGeneratingCurrentChat">
             <option :value="0">{{ t("report.keep0") }}</option>
             <option :value="1">{{ t("report.keep1") }}</option>
             <option :value="2">{{ t("report.keep2") }}</option>
@@ -184,7 +187,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="mf-btn"
-          :disabled="store.generatingMeetingReport"
+          :disabled="isGeneratingCurrentChat"
           @click="store.closeMeetingReportModal()"
         >
           {{ t("common.cancel") }}
@@ -193,11 +196,11 @@ onBeforeUnmount(() => {
           type="button"
           class="mf-btn primary"
           :disabled="
-            store.generatingMeetingReport || !writerBotId || targetMessageCount === 0
+            isGeneratingCurrentChat || !writerBotId || targetMessageCount === 0
           "
           @click="handleGenerate"
         >
-          {{ store.generatingMeetingReport ? t("report.generating") : t("report.submit") }}
+          {{ isGeneratingCurrentChat ? t("report.generating") : t("report.submit") }}
         </button>
       </div>
     </div>

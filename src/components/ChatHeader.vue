@@ -781,10 +781,20 @@ onBeforeUnmount(() => {
         v-if="store.activeChatId && hasApiOrDirectBot"
         type="button"
         class="mf-header-btn"
-        :title="t('header.reportBtnTitle')"
+        :class="{ active: store.isGeneratingMeetingReport(store.activeChatId) }"
+        :disabled="store.isGeneratingMeetingReport(store.activeChatId)"
+        :title="
+          store.isGeneratingMeetingReport(store.activeChatId)
+            ? t('header.reportGeneratingBtnTitle')
+            : t('header.reportBtnTitle')
+        "
         @click="store.openMeetingReportModal()"
       >
-        {{ t("header.reportBtn") }}
+        {{
+          store.isGeneratingMeetingReport(store.activeChatId)
+            ? t("header.reportGeneratingBtn")
+            : t("header.reportBtn")
+        }}
       </button>
       <template v-if="store.isPrivate && store.activeBot && !store.activeBot.api">
         <button

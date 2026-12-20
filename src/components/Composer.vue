@@ -91,6 +91,8 @@ const selectedMentionIndex = ref(0);
 const overridePeerPolicy = ref<PeerReplyContextPolicy | null>(null);
 const contextPlanPreview = ref<ContextPlanResult | null>(null);
 const contextPopoverOpen = ref(false);
+const contextPopoverRef = ref<HTMLElement | null>(null);
+const contextTriggerRef = ref<HTMLElement | null>(null);
 let contextMeterTimer: number | null = null;
 
 const gitPopoverOpen = ref(false);
@@ -1052,6 +1054,13 @@ async function submit(forceLockOverride = false): Promise<void> {
 }
 
 function handleOutsideMouseDown(ev: MouseEvent): void {
+  if (ev.target instanceof Node && contextPopoverOpen.value) {
+    const insidePopover = Boolean(contextPopoverRef.value?.contains(ev.target));
+    const insideTrigger = Boolean(contextTriggerRef.value?.contains(ev.target));
+    if (!insidePopover && !insideTrigger) {
+      contextPopoverOpen.value = false;
+    }
+  }
   const root = composerWrapRef.value;
   if (!root) return;
   if (ev.target instanceof Node && !root.contains(ev.target)) {
@@ -1161,13 +1170,13 @@ watch(
 );
 
 onMounted(() => {
-  document.addEventListener("mousedown", handleOutsideMouseDown);
+  document.addEventListener("mousedown", handleOutsideMouseDown, true);
   window.addEventListener("focus", handleWindowFocusGitRefresh);
 });
 
 onBeforeUnmount(() => {
   stopComposerResize();
-  document.removeEventListener("mousedown", handleOutsideMouseDown);
+  document.removeEventListener("mousedown", handleOutsideMouseDown, true);
   window.removeEventListener("focus", handleWindowFocusGitRefresh);
   if (fileSearchTimer !== null) {
     window.clearTimeout(fileSearchTimer);
@@ -1287,7 +1296,11 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Context Breakdown & Budget Switch Popover -->
-    <div v-if="contextPopoverOpen && contextPlanPreview" class="mf-floating-menu mf-ctx-popover">
+    <div
+      v-if="contextPopoverOpen && contextPlanPreview"
+      ref="contextPopoverRef"
+      class="mf-floating-menu mf-ctx-popover"
+    >
       <div class="mf-cmd-palette-header">
         <span>{{ t("composer.ctxPopoverTitle") }}</span>
         <span class="mf-cmd-kbd-hint">
@@ -1771,6 +1784,7 @@ onBeforeUnmount(() => {
         <div class="mf-composer-footer-right">
           <template v-if="store.activeChatId && hasApiOrDirectBot && contextPlanPreview">
             <button
+              ref="contextTriggerRef"
               type="button"
               class="mf-ctx-pill-compact"
               :class="meterTierClass"
@@ -1821,10 +1835,19 @@ onBeforeUnmount(() => {
               v-if="showReportAlertInFooter"
               type="button"
               class="mf-ctx-report-alert-btn"
-              :title="t('composer.reportAlertTitle')"
+              :disabled="store.isGeneratingMeetingReport(store.activeChatId)"
+              :title="
+                store.isGeneratingMeetingReport(store.activeChatId)
+                  ? t('header.reportGeneratingBtnTitle')
+                  : t('composer.reportAlertTitle')
+              "
               @click="store.openMeetingReportModal()"
             >
-              {{ t("composer.reportAlertBtn") }}
+              {{
+                store.isGeneratingMeetingReport(store.activeChatId)
+                  ? t("header.reportGeneratingBtn")
+                  : t("composer.reportAlertBtn")
+              }}
             </button>
           </template>
           <span
