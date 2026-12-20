@@ -18,7 +18,7 @@ interface QuickSwitchEntry {
 }
 
 const store = useWorkbenchStore();
-const { t } = useI18n();
+const { t, locale, displayGroupName } = useI18n();
 const query = ref("");
 const selectedIndex = ref(0);
 const inputRef = ref<HTMLInputElement | null>(null);
@@ -27,8 +27,8 @@ const entries = computed<QuickSwitchEntry[]>(() => {
   const list: QuickSwitchEntry[] = [];
   for (const bot of store.bots) {
     const sub = bot.api
-      ? `${displayBotModeLabel(bot.api)} · ${displayBotModelLabel(bot.api)} · @${bot.api.handle}`
-      : `本地 agent-bot · :${bot.port}`;
+      ? `${displayBotModeLabel(bot.api, locale.value)} · ${displayBotModelLabel(bot.api, locale.value)} · @${bot.api.handle}`
+      : `${locale.value === "en" ? "Local agent-bot" : "本地 agent-bot"} · :${bot.port}`;
     list.push({
       key: `dm:${bot.id}`,
       kind: "dm",
@@ -43,7 +43,7 @@ const entries = computed<QuickSwitchEntry[]>(() => {
     const proj = store.projects.find((p) => p.id === req.projectId);
     const owner = req.groupId.startsWith("dm:")
       ? store.bots.find((b) => `dm:${b.id}` === req.groupId)?.name || t("header.privateBadge")
-      : store.group.name;
+      : displayGroupName(store.group);
     list.push({
       key: `req:${req.id}`,
       kind: "requirement",

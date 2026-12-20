@@ -446,7 +446,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.0.3");
+  const appVersion = ref<string>("1.0.4");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1335,7 +1335,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("1.0.3").then((ver) => {
+    void getAppVersionNative("1.0.4").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -2463,7 +2463,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         reasoning: result.reasoning || undefined,
         usage: result.usage || undefined,
         durationMs: result.durationMs,
-        modelName: resolvedModel ? resolvedModel.displayLabel : displayBotModelLabel(bot.api),
+        modelName: resolvedModel ? resolvedModel.displayLabel : displayBotModelLabel(bot.api, uiLocale.value),
         ...(resolvedTriggerId ? { triggerMessageId: resolvedTriggerId } : {}),
         ...(opts?.allowCutoffTargetWithoutRecipient ? { regenerateRecipientId: bot.id } : {}),
         createdAt: new Date().toISOString(),
@@ -4335,7 +4335,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         compactedAt: new Date().toISOString(),
         usage: result.usage || undefined,
         durationMs: result.durationMs,
-        modelName: resolvedModel ? resolvedModel.displayLabel : displayBotModelLabel(writerApi),
+        modelName: resolvedModel ? resolvedModel.displayLabel : displayBotModelLabel(writerApi, uiLocale.value),
         createdAt,
       };
 
@@ -4928,6 +4928,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         projectId: resolvedProjectId,
         topicOverrides: topicModelOverrides,
         projectOverrides: projectModelOverrides,
+        locale: uiLocale.value,
       },
     );
   }

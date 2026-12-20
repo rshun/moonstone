@@ -26,7 +26,7 @@ const emit = defineEmits<{
 }>();
 
 const store = useWorkbenchStore();
-const { t } = useI18n();
+const { t, locale, displayGroupName } = useI18n();
 const modelPickerOpen = ref(false);
 const modelPickerWrapRef = ref<HTMLElement | null>(null);
 const groupModelPickerOpen = ref(false);
@@ -70,7 +70,7 @@ const activeResolvedModel = computed(() => {
   }
   return {
     model: isDirect(bot.api.provider) && isDirectModelDefault(bot.api.model) ? "" : bot.api.model.trim(),
-    displayLabel: displayBotModelLabel(bot.api),
+    displayLabel: displayBotModelLabel(bot.api, locale.value),
     source: "bot" as ModelOverrideSource,
   };
 });
@@ -427,7 +427,7 @@ onBeforeUnmount(() => {
               :title="t('header.dmModelTitle')"
               @click="toggleModelPicker"
             >
-              {{ displayBotModeLabel(store.activeBot.api) }} · {{ displayBotModelLabel(store.activeBot.api) }}<template v-if="activeEffortFor(store.activeBot).effort"> · 🧠 {{ activeEffortFor(store.activeBot).effort }}</template> ▾
+              {{ displayBotModeLabel(store.activeBot.api, locale) }} · {{ displayBotModelLabel(store.activeBot.api, locale) }}<template v-if="activeEffortFor(store.activeBot).effort"> · 🧠 {{ activeEffortFor(store.activeBot).effort }}</template> ▾
             </button>
             <div v-if="modelPickerOpen" class="mf-model-popover">
               <div class="mf-model-popover-head">
@@ -513,7 +513,7 @@ onBeforeUnmount(() => {
       >
         <div class="mf-breadcrumb">
           <span class="mf-crumb-muted">
-            {{ store.isPrivate ? `${store.activeBot?.name || "Bot"} · ${t("header.privateBadge")}` : store.group.name }}
+            {{ store.isPrivate ? `${store.activeBot?.name || "Bot"} · ${t("header.privateBadge")}` : displayGroupName(store.group) }}
           </span>
           <span class="mf-crumb-sep">/</span>
           <button
@@ -535,8 +535,8 @@ onBeforeUnmount(() => {
               :title="t('header.dmTopicModelTitle')"
               @click="toggleModelPicker"
             >
-              {{ displayBotModeLabel(store.activeBot.api) }} ·
-              {{ activeResolvedModel?.displayLabel ?? displayBotModelLabel(store.activeBot.api) }}
+              {{ displayBotModeLabel(store.activeBot.api, locale) }} ·
+              {{ activeResolvedModel?.displayLabel ?? displayBotModelLabel(store.activeBot.api, locale) }}
               <template v-if="activeEffortFor(store.activeBot).effort"> · 🧠 {{ activeEffortFor(store.activeBot).effort }}</template>
               <span
                 v-if="activeResolvedModel && activeResolvedModel.source !== 'bot'"
@@ -754,8 +754,8 @@ onBeforeUnmount(() => {
         <div v-if="store.activeBot?.api" class="mf-header-sub">
           <span v-if="activeBotIsOpenCodeBuild" class="mf-writable-badge">{{ t("header.writableBuildBadge") }}</span>
           <span>
-            {{ displayBotModeLabel(store.activeBot.api) }} ·
-            {{ activeResolvedModel?.displayLabel ?? displayBotModelLabel(store.activeBot.api) }} ·
+            {{ displayBotModeLabel(store.activeBot.api, locale) }} ·
+            {{ activeResolvedModel?.displayLabel ?? displayBotModelLabel(store.activeBot.api, locale) }} ·
             {{ t("header.topicSubRecent") }}
           </span>
         </div>

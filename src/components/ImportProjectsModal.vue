@@ -15,7 +15,7 @@ const props = defineProps<{ open: boolean; initialTab?: "scan" | "bundle" }>();
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const store = useWorkbenchStore();
-const { t } = useI18n();
+const { t, displayGroupName } = useI18n();
 
 const modalTab = ref<"scan" | "bundle">("scan");
 const loading = ref(false);
@@ -273,7 +273,7 @@ watch(
     <div class="mf-modal mf-modal-ops">
       <div class="mf-modal-header">
         <div>
-          <h3>{{ t("importModal.title", { scope: store.isPrivate ? (store.activeBot?.name || "Bot") : store.group.name }) }}</h3>
+          <h3>{{ t("importModal.title", { scope: store.isPrivate ? (store.activeBot?.name || "Bot") : displayGroupName(store.group) }) }}</h3>
           <div class="mf-ops-subtitle">{{ t("importModal.subtitle") }}</div>
         </div>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>

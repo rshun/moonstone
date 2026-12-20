@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { displayGroupName } from "../src/i18n/core.ts";
 import {
   apiProfileError,
   apiTurns,
@@ -582,4 +583,35 @@ test("Anthropic official API and keyless loopback Ollama/LM Studio validate clea
     effort: "medium",
     source: "bot",
   });
+});
+
+test("displayBotModeLabel, displayBotModelLabel and displayGroupName localize cleanly in English", () => {
+  assert.equal(
+    displayBotModeLabel({ provider: "codex", keyEnv: "", model: "", handle: "codex" }, "en"),
+    "Direct",
+  );
+  assert.equal(
+    displayBotModeLabel(
+      { provider: "codex", keyEnv: "", model: "", handle: "codex", directMode: "build" },
+      "en",
+    ),
+    "Direct · Build",
+  );
+  assert.equal(
+    displayBotModeLabel({ provider: "ollama", keyEnv: "", model: "qwen", handle: "ol" }, "en"),
+    "Local",
+  );
+  assert.equal(
+    displayBotModelLabel({ provider: "codex", keyEnv: "", model: "", handle: "codex" }, "en"),
+    "CLI Default",
+  );
+  assert.equal(
+    displayBotModelLabel({ provider: "openai_compat", keyEnv: "", model: "", handle: "api" }, "en"),
+    "Unspecified",
+  );
+  assert.equal(displayGroupName({ id: "default", name: "群聊" }, "en"), "Group Chats");
+  assert.equal(displayGroupName({ id: "default", name: "默认群组" }, "en"), "Group Chats");
+  assert.equal(displayGroupName({ id: "default", name: "Group Chats" }, "zh-CN"), "群聊");
+  assert.equal(displayGroupName({ id: "default", name: "Backend Team" }, "en"), "Backend Team");
+  assert.equal(displayGroupName({ id: "grp-2", name: "My Group" }, "en"), "My Group");
 });

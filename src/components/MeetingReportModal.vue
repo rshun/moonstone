@@ -6,7 +6,7 @@ import { findActiveContextAnchor } from "@/services/contextPipeline";
 import { displayBotModeLabel } from "@/services/apiChat";
 
 const store = useWorkbenchStore();
-const { t } = useI18n();
+const { t, locale } = useI18n();
 
 const writerBotId = ref("");
 const mode = ref<"meeting_report" | "compact">("meeting_report");
@@ -136,7 +136,7 @@ onBeforeUnmount(() => {
           >
             <option v-if="availableWriterBots.length === 0" value="">{{ t("report.noBot") }}</option>
             <option v-for="b in availableWriterBots" :key="b.id" :value="b.id">
-              {{ b.avatar || "🤖" }} {{ b.name }} ({{ b.api ? displayBotModeLabel(b.api) : "" }} ·
+              {{ b.avatar || "🤖" }} {{ b.name }} ({{ b.api ? displayBotModeLabel(b.api, locale) : "" }} ·
               {{ store.botRuntime[b.id]?.status === "online" ? t("sidebar.botOnline") : t("sidebar.botOffline") }})
             </option>
           </select>
