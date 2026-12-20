@@ -47,19 +47,26 @@ import { buildJudgeVerdictPrompt } from "@/services/compare";
 import {
   acknowledgeSyncOutbox,
   applySyncPatch,
+  buildSyncOpsFileName,
   buildSyncStateSnapshot,
   computeSyncSpaceKey,
+  detectRemoteEncryptionRequirement,
   syncOutboxForSpace,
   decodeRemoteOpsWithWatermarks,
   decryptSyncEnvelope,
   encodeSyncPayloadForWrite,
   isEncryptedSyncEnvelope,
+  isSuppressedByDeletionTombstone,
   mergeSyncMessages,
   mergeSyncStates,
+  nextE2eeKeyEpochOnPassphraseSave,
   normalizeCloudSyncDir,
+  normalizeE2eeKeyEpoch,
   prepareSyncOutboxBatch,
+  reconcileConcurrentMessageUpdate,
   resolveSyncConfigUpdate,
   sanitizeMessageForSync,
+  shouldPausePlaintextUpload,
   SyncEpochAbortedError,
 } from "@/services/syncEngine";
 import {
@@ -438,7 +445,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.9.9");
+  const appVersion = ref<string>("1.0.0");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1005,6 +1012,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         syncDir: normalizedLoadedDir,
         deviceId: loaded.syncConfig.deviceId || "",
         e2eeEnabled: Boolean(loaded.syncConfig.e2eeEnabled),
+        e2eeKeyEpoch: normalizeE2eeKeyEpoch(loaded.syncConfig.e2eeKeyEpoch),
+        e2eeRequiredByDir:
+          loaded.syncConfig.e2eeRequiredByDir && typeof loaded.syncConfig.e2eeRequiredByDir === "object"
+            ? { ...loaded.syncConfig.e2eeRequiredByDir }
+            : {},
         devRoots: Array.isArray(loaded.syncConfig.devRoots) ? [...loaded.syncConfig.devRoots] : [],
         watermarks: effectiveWatermarks,
         watermarksByDir: loadedWatermarksByDir,
@@ -1296,7 +1308,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("0.9.9").then((ver) => {
+    void getAppVersionNative("1.0.0").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -5874,11 +5886,28 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   async function setSyncPassphrase(passphrase: string): Promise<void> {
     syncConfigEpoch += 1;
+    const hadExistingPassphrase = Boolean(syncHasPassphrase.value || syncConfig.value.e2eeEnabled);
     await saveSyncPassphraseNative(passphrase);
     syncHasPassphrase.value = true;
     syncConfig.value.e2eeEnabled = true;
+    const nextEpoch = nextE2eeKeyEpochOnPassphraseSave(
+      syncConfig.value.e2eeKeyEpoch,
+      hadExistingPassphrase,
+    );
+    const rotated = nextEpoch > normalizeE2eeKeyEpoch(syncConfig.value.e2eeKeyEpoch);
+    syncConfig.value.e2eeKeyEpoch = nextEpoch;
+    const spaceKey = computeSyncSpaceKey(syncConfig.value.syncDir);
+    if (spaceKey) {
+      syncConfig.value.e2eeRequiredByDir = {
+        ...(syncConfig.value.e2eeRequiredByDir || {}),
+        [spaceKey]: true,
+      };
+    }
     syncConfigEpoch += 1;
     await saveState();
+    if (rotated) {
+      showToast("已切换至新的加密日志分段，请确保其他同步设备已升级至最新版本");
+    }
     if (syncConfig.value.enabled && syncConfig.value.syncDir.trim()) {
       void syncNow("e2ee");
     }
@@ -6091,43 +6120,74 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         const merged = mergeSyncMessages({
           messagesByChat: input, remoteOps, deletedMessageTombstones, bots: bots.value,
         });
+        const persistedById = new Map<string, ChatMessage>();
         for (const m of merged.upsertedMessages) {
           if (!isRunStillValid()) throw new SyncEpochAbortedError();
-          if (!(await persistMessage(m))) {
-            const [stored] = await loadSyncMessages([m.id], [m.chatId]);
+          if (isSuppressedByDeletionTombstone(m, deletedMessageTombstones)) continue;
+          const liveRow = (messagesByChat[m.chatId] || []).find((x) => x.id === m.id);
+          const candidate = liveRow ? reconcileConcurrentMessageUpdate(liveRow, m) : m;
+          if (isSuppressedByDeletionTombstone(candidate, deletedMessageTombstones)) continue;
+          if (!(await persistMessage(candidate))) {
+            const [stored] = await loadSyncMessages([candidate.id], [candidate.chatId]);
             const matchesStored =
               Boolean(stored) &&
-              stored.id === m.id &&
-              stored.text === m.text &&
-              (stored.updatedAt || stored.createdAt) === (m.updatedAt || m.createdAt) &&
-              Boolean(stored.excludeFromContext) === Boolean(m.excludeFromContext) &&
-              Boolean(stored.pinned) === Boolean(m.pinned) &&
-              (stored.summary || "") === (m.summary || "");
+              stored.id === candidate.id &&
+              stored.text === candidate.text &&
+              (stored.updatedAt || stored.createdAt) === (candidate.updatedAt || candidate.createdAt) &&
+              Boolean(stored.excludeFromContext) === Boolean(candidate.excludeFromContext) &&
+              Boolean(stored.pinned) === Boolean(candidate.pinned) &&
+              (stored.summary || "") === (candidate.summary || "");
             if (!matchesStored) {
               throw new Error("同步消息未能持久化，已保留同步水位");
             }
           }
+          // P1-02: If the user deleted this message locally while `persistMessage` was awaiting,
+          // remove it from SQLite again and do not re-insert into memory.
+          if (isSuppressedByDeletionTombstone(candidate, deletedMessageTombstones)) {
+            await deletePersistedMessagesByIds(candidate.chatId, [candidate.id]);
+            continue;
+          }
+          persistedById.set(candidate.id, candidate);
         }
         for (const [cid, delIds] of Object.entries(merged.deletedIdsByChat)) {
           if (!isRunStillValid()) throw new SyncEpochAbortedError();
           if (delIds.length) await deletePersistedMessagesByIds(cid, delIds);
         }
-        // Apply only the changed rows. Local messages may arrive during native writes.
-        const changed = new Map(merged.upsertedMessages.map((m) => [m.id, m]));
+        // Apply only the changed rows and re-reconcile against any local edits or deletions
+        // that arrived during async SQLite writes.
+        const changed = new Map(persistedById);
+        const rePersistNeeded: ChatMessage[] = [];
         for (const cid of merged.touchedChatIds) {
           const removed = new Set(merged.deletedIdsByChat[cid]);
           const current = messagesByChat[cid];
-          const rows = (current || []).filter((m) => !removed.has(m.id)).map((m) => {
-            const update = changed.get(m.id);
-            changed.delete(m.id);
-            return update || m;
-          });
+          const rows = (current || [])
+            .filter((m) => !removed.has(m.id) && !isSuppressedByDeletionTombstone(m, deletedMessageTombstones))
+            .map((m) => {
+              const update = changed.get(m.id);
+              changed.delete(m.id);
+              if (!update || isSuppressedByDeletionTombstone(update, deletedMessageTombstones)) return m;
+              const reconciled = reconcileConcurrentMessageUpdate(m, update);
+              if (reconciled !== update) rePersistNeeded.push(reconciled);
+              return reconciled;
+            });
           for (const m of merged.messagesByChat[cid]) {
-            if (changed.has(m.id) && !hidden.has(m.id)) rows.push(m);
+            const nextRow = changed.get(m.id) || m;
+            if (
+              changed.has(m.id) &&
+              !hidden.has(m.id) &&
+              !isSuppressedByDeletionTombstone(nextRow, deletedMessageTombstones)
+            ) {
+              rows.push(nextRow);
+            }
           }
           if (current || rows.length) {
             messagesByChat[cid] = rows.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
           }
+        }
+        for (const reconciled of rePersistNeeded) {
+          if (!isRunStillValid()) throw new SyncEpochAbortedError();
+          if (isSuppressedByDeletionTombstone(reconciled, deletedMessageTombstones)) continue;
+          await persistMessage(reconciled);
         }
         for (const [id, ts] of Object.entries(merged.deletedMessageTombstones)) {
           if (!deletedMessageTombstones[id] || Date.parse(ts) > Date.parse(deletedMessageTombstones[id])) {
@@ -6144,11 +6204,46 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         return;
       }
 
+      // P1-03: Persist space-level E2EE requirement once observed, and fail-closed whenever
+      // remote encryption is required or remote state/logs are temporarily unreadable.
+      const remoteRequiresE2ee = detectRemoteEncryptionRequirement(pull);
+      const knownSpaceE2ee = Boolean(
+        snapshotSpaceKey && syncConfig.value.e2eeRequiredByDir?.[snapshotSpaceKey],
+      );
+      if (snapshotSpaceKey && (remoteRequiresE2ee || snapshotE2ee) && !knownSpaceE2ee) {
+        syncConfig.value.e2eeRequiredByDir = {
+          ...(syncConfig.value.e2eeRequiredByDir || {}),
+          [snapshotSpaceKey]: true,
+        };
+      }
+      const uploadGuard = shouldPausePlaintextUpload({
+        pull,
+        snapshotE2ee,
+        passphrase,
+        spaceE2eeRequired: knownSpaceE2ee || remoteRequiresE2ee,
+      });
+      if (uploadGuard.blocked) {
+        if (!pullWarnings.includes(uploadGuard.reason)) pullWarnings.push(uploadGuard.reason);
+        const nextWatermarksByDir = { ...(syncConfig.value.watermarksByDir || {}) };
+        if (snapshotSpaceKey) {
+          nextWatermarksByDir[snapshotSpaceKey] = { ...confirmedWatermarks };
+        }
+        syncConfig.value.watermarks = { ...confirmedWatermarks };
+        syncConfig.value.watermarksByDir = nextWatermarksByDir;
+        await saveState();
+        syncStatus.value = "warning";
+        syncStatusMessage.value = pullWarnings.join("；");
+        return;
+      }
+
       // 2. Push local ops outbox (acknowledge & remove ONLY after successful write!) & local device state snapshot
       if (pendingSyncOps.length > 0) {
         const batchSnapshot = pendingSyncOps.slice(0, 500);
         const ym = new Date().toISOString().slice(0, 7);
-        const opsFile = `ops-${ym}.jsonl`;
+        const opsFile = buildSyncOpsFileName(
+          ym,
+          snapshotE2ee ? syncConfig.value.e2eeKeyEpoch : undefined,
+        );
         const { sentOpIds, outLines } = await prepareSyncOutboxBatch(batchSnapshot, {
           deviceId,
           snapshotE2ee,

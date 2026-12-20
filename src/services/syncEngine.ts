@@ -231,6 +231,85 @@ export function acknowledgeSyncOutbox(
   outbox.length = writeIdx;
 }
 
+export function normalizeE2eeKeyEpoch(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return 0;
+  return Math.floor(raw);
+}
+
+export function nextE2eeKeyEpochOnPassphraseSave(
+  currentEpoch: number | undefined,
+  hadExistingPassphrase: boolean,
+): number {
+  const normalized = normalizeE2eeKeyEpoch(currentEpoch);
+  // First-time E2EE setup keeps epoch 0 (`ops-YYYY-MM.jsonl`) for full compatibility with v0.9.9.
+  // Only rotating an existing passphrase bumps the epoch into a separate segment (`ops-YYYY-MM-k<n>.jsonl`).
+  return hadExistingPassphrase ? normalized + 1 : normalized;
+}
+
+export function buildSyncOpsFileName(ym: string, keyEpoch?: number): string {
+  const epoch = normalizeE2eeKeyEpoch(keyEpoch);
+  return epoch > 0 ? `ops-${ym}-k${epoch}.jsonl` : `ops-${ym}.jsonl`;
+}
+
+export function detectRemoteEncryptionRequirement(
+  pull: Pick<SyncPullResult, "peerStates" | "remoteOps" | "remoteOpEntries" | "e2eeRequired">,
+): boolean {
+  if (pull.e2eeRequired) {
+    return true;
+  }
+  if (Array.isArray(pull.peerStates) && pull.peerStates.some((ps) => isEncryptedSyncEnvelope(ps.payload))) {
+    return true;
+  }
+  if (
+    Array.isArray(pull.remoteOpEntries) &&
+    pull.remoteOpEntries.some((entry) => isEncryptedSyncEnvelope(entry.rawLine))
+  ) {
+    return true;
+  }
+  if (Array.isArray(pull.remoteOps) && pull.remoteOps.some((line) => isEncryptedSyncEnvelope(line))) {
+    return true;
+  }
+  return false;
+}
+
+export function shouldPausePlaintextUpload(input: {
+  pull: Pick<
+    SyncPullResult,
+    "peerStates" | "remoteOps" | "remoteOpEntries" | "e2eeRequired" | "hasUnreadableRemote"
+  >;
+  snapshotE2ee: boolean;
+  passphrase: string;
+  spaceE2eeRequired: boolean;
+}): { blocked: boolean; reason: string } {
+  if (input.snapshotE2ee && input.passphrase) {
+    return { blocked: false, reason: "" };
+  }
+  if (input.spaceE2eeRequired || detectRemoteEncryptionRequirement(input.pull)) {
+    return {
+      blocked: true,
+      reason:
+        "检测到同步目录已启用端到端加密（E2EE），已暂停本机明文上传并保留待发送队列；请在设置中输入相同同步口令",
+    };
+  }
+  if (input.pull.hasUnreadableRemote) {
+    return {
+      blocked: true,
+      reason:
+        "远端同步状态或日志暂未读取就绪，无法确认加密策略；已暂停本机明文上传并保留待发送队列，稍后自动重试",
+    };
+  }
+  return { blocked: false, reason: "" };
+}
+
+export function isSuppressedByDeletionTombstone(
+  msg: Pick<ChatMessage, "id" | "createdAt" | "updatedAt">,
+  deletedMessageTombstones: Record<string, string>,
+): boolean {
+  const tomb = deletedMessageTombstones[msg.id];
+  if (!tomb) return false;
+  return isoNewerOrEqual(tomb, msg.updatedAt || msg.createdAt);
+}
+
 export async function decodeRemoteOpsWithWatermarks(input: {
   initialWatermarks: Record<string, number>;
   pull: Pick<SyncPullResult, "remoteOps" | "remoteOpEntries" | "newWatermarks">;
@@ -735,9 +814,12 @@ export function applySyncPatch(
   for (const key of patchFields) {
     if (patch[key] === undefined) continue;
     const prior = versions[key];
-    const at = prior?.at || message.createdAt;
-    if (!isoNewerOrEqual(patch.updatedAt, at)) continue;
-    if (prior && isoNewerOrEqual(at, patch.updatedAt) && prior.opId >= opId) continue;
+    // When no patch has touched this field before, accept the patch even if cross-device
+    // clock skew makes patch.updatedAt earlier than message.createdAt.
+    if (prior) {
+      if (!isoNewerOrEqual(patch.updatedAt, prior.at)) continue;
+      if (isoNewerOrEqual(prior.at, patch.updatedAt) && prior.opId >= opId) continue;
+    }
     versions[key] = { at: patch.updatedAt, opId };
     Object.assign(result, { [key]: patch[key] });
     changed = true;
@@ -758,6 +840,19 @@ function mergeVersionedFields(base: ChatMessage, other: ChatMessage): ChatMessag
     }
   }
   return base;
+}
+
+// Reconcile a remote-merged row against a live in-memory row that may have received
+// concurrent local edits while async SQLite persistence was in flight.
+export function reconcileConcurrentMessageUpdate(
+  liveMsg: ChatMessage,
+  mergedMsg: ChatMessage,
+): ChatMessage {
+  const liveTs = liveMsg.updatedAt || liveMsg.createdAt;
+  const mergedTs = mergedMsg.updatedAt || mergedMsg.createdAt;
+  const base = isoNewerOrEqual(mergedTs, liveTs) ? mergedMsg : liveMsg;
+  const other = base === mergedMsg ? liveMsg : mergedMsg;
+  return mergeVersionedFields(base, other);
 }
 
 export function mergeSyncMessages(input: {
@@ -894,6 +989,34 @@ export function mergeSyncMessages(input: {
     }
   }
 
+  // Second pass: replay any deferred patches whose target message arrived later in the same batch
+  // (for example, when cross-device clock skew sorted the patch before the base upsert_message).
+  const remainingDeferred: SyncOpRecord[] = [];
+  for (const op of deferredPatches) {
+    if (!op.targetId || !op.patch) continue;
+    const tomb = nextTombstones[op.targetId];
+    if (tomb && isoNewerOrEqual(tomb, op.patch.updatedAt)) continue;
+    const loc = msgLoc.get(op.targetId);
+    if (!loc) {
+      remainingDeferred.push(op);
+      continue;
+    }
+    if (op.chatId && op.chatId !== loc.chatId) continue;
+    const list = byChat[loc.chatId] || [];
+    const idx = list.findIndex((m) => m.id === op.targetId);
+    if (idx < 0) {
+      remainingDeferred.push(op);
+      continue;
+    }
+    const existing = list[idx];
+    const patched = applySyncPatch(existing, op.patch, op.opId);
+    if (patched !== existing) {
+      list[idx] = patched;
+      touched.add(loc.chatId);
+      upsertedMap.set(patched.id, patched);
+    }
+  }
+
   for (const chatId of touched) {
     byChat[chatId].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
   }
@@ -907,8 +1030,7 @@ export function mergeSyncMessages(input: {
     messagesByChat: byChat,
     deletedMessageTombstones: nextTombstones,
     touchedChatIds: Array.from(touched),
-    deferredPatches: deferredPatches.filter((op) => !msgLoc.has(op.targetId) &&
-      (!nextTombstones[op.targetId] || !isoNewerOrEqual(nextTombstones[op.targetId], op.patch!.updatedAt))),
+    deferredPatches: remainingDeferred,
     upsertedMessages: Array.from(upsertedMap.values()),
     deletedIdsByChat,
   };

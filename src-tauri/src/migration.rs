@@ -25,11 +25,14 @@ pub struct MigrationReport {
     pub warnings: Vec<String>,
 }
 
+const CURRENT_LEDGER_VERIFICATION_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Default)]
 struct MigrationStageState {
     completed: bool,
     db_done: bool,
     ledger_done: bool,
+    ledger_verified_version: u32,
     secrets_done: bool,
     extensions_done: bool,
 }
@@ -51,11 +54,15 @@ fn load_stage_state(marker_path: &Path) -> MigrationStageState {
                 .get("dbDone")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-        ledger_done: legacy || completed
+        ledger_done: completed
             || val
                 .get("ledgerDone")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+        ledger_verified_version: val
+            .get("ledgerVerificationVersion")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32,
         secrets_done: legacy || completed
             || val
                 .get("secretsDone")
@@ -444,7 +451,7 @@ pub fn migrate_from_legacy_mayflower_if_needed(
     let mut report = MigrationReport::default();
     let marker_path = new_data_dir.join(MIGRATION_MARKER_NAME);
     let mut stage = load_stage_state(&marker_path);
-    if stage.completed {
+    if stage.completed && stage.ledger_verified_version >= CURRENT_LEDGER_VERIFICATION_VERSION {
         report.skipped_already_migrated = true;
         return report;
     }
@@ -498,7 +505,9 @@ pub fn migrate_from_legacy_mayflower_if_needed(
             }
         }
 
-        if !stage.ledger_done {
+        if !stage.ledger_done
+            || stage.ledger_verified_version < CURRENT_LEDGER_VERIFICATION_VERSION
+        {
             let legacy_ledger = old_dir.join(crate::usage_ledger::LEDGER_FILE_NAME);
             let new_ledger = new_data_dir.join(crate::usage_ledger::LEDGER_FILE_NAME);
             match fs::create_dir_all(new_data_dir)
@@ -507,6 +516,7 @@ pub fn migrate_from_legacy_mayflower_if_needed(
                 Ok(copied) => {
                     report.migrated_ledger = copied;
                     stage.ledger_done = true;
+                    stage.ledger_verified_version = CURRENT_LEDGER_VERIFICATION_VERSION;
                 }
                 Err(err) => {
                     report.review_ledger = true;
@@ -530,6 +540,7 @@ pub fn migrate_from_legacy_mayflower_if_needed(
     } else {
         stage.db_done = true;
         stage.ledger_done = true;
+        stage.ledger_verified_version = CURRENT_LEDGER_VERIFICATION_VERSION;
         stage.secrets_done = true;
     }
 
@@ -553,6 +564,7 @@ pub fn migrate_from_legacy_mayflower_if_needed(
 
     stage.completed = stage.db_done
         && stage.ledger_done
+        && stage.ledger_verified_version >= CURRENT_LEDGER_VERIFICATION_VERSION
         && stage.secrets_done
         && stage.extensions_done
         && report.fatal_db_error.is_none()
@@ -573,6 +585,7 @@ pub fn migrate_from_legacy_mayflower_if_needed(
                 "completed": stage.completed,
                 "dbDone": stage.db_done,
                 "ledgerDone": stage.ledger_done,
+                "ledgerVerificationVersion": stage.ledger_verified_version,
                 "secretsDone": stage.secrets_done,
                 "extensionsDone": stage.extensions_done,
                 "migratedDb": report.migrated_db,
@@ -743,12 +756,58 @@ mod tests {
         store.set_kv("workbench_v1", "{}").unwrap();
         fs::write(new.join(MIGRATION_MARKER_NAME), r#"{"migratedAt":"old"}"#).unwrap();
         let stage = load_stage_state(&new.join(MIGRATION_MARKER_NAME));
-        assert!(stage.secrets_done && stage.ledger_done && stage.extensions_done);
-        assert!(!stage.db_done);
+        assert!(stage.secrets_done && stage.extensions_done);
+        assert!(!stage.db_done && !stage.ledger_done);
         let report = migrate_from_legacy_mayflower_if_needed(&new, None);
         assert!(report.review_legacy_history);
         assert!(!report.migrated_db);
         assert_eq!(store.get_kv("workbench_v1").unwrap().as_deref(), Some("{}"));
+    }
+
+    #[test]
+    fn legacy_marker_verifies_truncated_ledger_and_preserves_both_files() {
+        let root = temp_root("legacy_truncated_ledger");
+        let old = root.join(LEGACY_DATA_DIR_NAME);
+        let new = root.join("dev.moonstone.workbench");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+
+        let old_ledger = old.join(crate::usage_ledger::LEDGER_FILE_NAME);
+        let new_ledger = new.join(crate::usage_ledger::LEDGER_FILE_NAME);
+        fs::write(&old_ledger, "{\"id\":1}\n{\"id\":2}\n").unwrap();
+        fs::write(&new_ledger, "{\"id\":1}\n").unwrap();
+        fs::write(new.join(MIGRATION_MARKER_NAME), r#"{"migratedAt":"old"}"#).unwrap();
+
+        let report = migrate_from_legacy_mayflower_if_needed(&new, None);
+        assert!(report.review_ledger);
+        assert_eq!(fs::read_to_string(&old_ledger).unwrap(), "{\"id\":1}\n{\"id\":2}\n");
+        assert_eq!(fs::read_to_string(&new_ledger).unwrap(), "{\"id\":1}\n");
+    }
+
+    #[test]
+    fn completed_staged_marker_without_ledger_verification_rechecks_truncated_ledger() {
+        let root = temp_root("staged_completed_truncated_ledger");
+        let old = root.join(LEGACY_DATA_DIR_NAME);
+        let new = root.join("dev.moonstone.workbench");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+
+        let old_ledger = old.join(crate::usage_ledger::LEDGER_FILE_NAME);
+        let new_ledger = new.join(crate::usage_ledger::LEDGER_FILE_NAME);
+        fs::write(&old_ledger, "{\"id\":1}\n{\"id\":2}\n").unwrap();
+        fs::write(&new_ledger, "{\"id\":1}\n").unwrap();
+        // Marker written by an intermediate staged build before ledgerVerificationVersion existed
+        fs::write(
+            new.join(MIGRATION_MARKER_NAME),
+            r#"{"completed":true,"dbDone":true,"ledgerDone":true,"secretsDone":true,"extensionsDone":true}"#,
+        )
+        .unwrap();
+
+        let report = migrate_from_legacy_mayflower_if_needed(&new, None);
+        assert!(!report.skipped_already_migrated);
+        assert!(report.review_ledger);
+        assert_eq!(fs::read_to_string(&old_ledger).unwrap(), "{\"id\":1}\n{\"id\":2}\n");
+        assert_eq!(fs::read_to_string(&new_ledger).unwrap(), "{\"id\":1}\n");
     }
 
     #[test]

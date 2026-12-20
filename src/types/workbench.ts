@@ -29,6 +29,8 @@ export interface SyncConfig {
   syncDir: string;
   deviceId: string;
   e2eeEnabled: boolean;
+  e2eeKeyEpoch?: number;
+  e2eeRequiredByDir?: Record<string, boolean>;
   devRoots: string[];
   watermarks: Record<string, number>;
   watermarksByDir?: Record<string, Record<string, number>>;
@@ -92,6 +94,8 @@ export interface SyncPullResult {
   remoteOpEntries?: SyncRemoteOpEntry[];
   newWatermarks: Record<string, number>;
   skippedCorruptLines: number;
+  e2eeRequired?: boolean;
+  hasUnreadableRemote?: boolean;
 }
 
 export interface UsageUnitPrice {

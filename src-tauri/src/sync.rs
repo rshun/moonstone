@@ -49,6 +49,10 @@ pub struct SyncPullResult {
     pub remote_op_entries: Vec<SyncRemoteOpEntry>,
     pub new_watermarks: BTreeMap<String, u64>,
     pub skipped_corrupt_lines: usize,
+    #[serde(default)]
+    pub e2ee_required: bool,
+    #[serde(default)]
+    pub has_unreadable_remote: bool,
 }
 
 pub fn validate_device_id(device_id: &str) -> Result<(), String> {
@@ -68,14 +72,27 @@ pub fn validate_device_id(device_id: &str) -> Result<(), String> {
 }
 
 pub fn validate_ops_file(file_name: &str) -> Result<(), String> {
-    let bytes = file_name.as_bytes();
-    let valid = bytes.len() == 17
-        && file_name.starts_with("ops-")
-        && file_name.ends_with(".jsonl")
-        && bytes[4..8].iter().all(|b| b.is_ascii_digit())
-        && bytes[8] == b'-'
-        && bytes[9..11].iter().all(|b| b.is_ascii_digit());
-    if !valid {
+    let Some(stem) = file_name
+        .strip_prefix("ops-")
+        .and_then(|s| s.strip_suffix(".jsonl"))
+    else {
+        return Err("同步操作日志文件名格式无效".into());
+    };
+    let bytes = stem.as_bytes();
+    let valid_ym = bytes.len() >= 7
+        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit());
+    let rest = if valid_ym { &stem[7..] } else { "" };
+    let valid_rest = rest.is_empty()
+        || rest
+            .strip_prefix("-k")
+            .is_some_and(|epoch| {
+                !epoch.is_empty()
+                    && epoch.len() <= 10
+                    && epoch.bytes().all(|b| b.is_ascii_digit())
+            });
+    if !valid_ym || !valid_rest {
         return Err("同步操作日志文件名格式无效".into());
     }
     Ok(())
@@ -445,18 +462,78 @@ fn ensure_sync_root(sync_dir: &str) -> Result<PathBuf, String> {
     Ok(root)
 }
 
-fn write_manifest_if_missing(root: &Path) -> Result<(), String> {
+fn is_encrypted_envelope_str(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|val| {
+            val.get("schema")
+                .and_then(Value::as_str)
+                .map(|s| matches!(s, "moonstone.e2ee.v1" | "mayflower.e2ee.v1"))
+        })
+        .unwrap_or(false)
+}
+
+fn update_manifest(
+    root: &Path,
+    mark_e2ee: bool,
+    mark_rotated_segment: bool,
+) -> Result<(), String> {
     let manifest_path = root.join("manifest.json");
-    if manifest_path.exists() {
+    let existed = manifest_path.exists();
+    let mut manifest = if existed {
+        fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "schema": "moonstone.sync.v1",
+                    "layout": "per-device-exclusive-write",
+                    "note": "Zero credentials. Each device only writes under devices/<deviceId>/."
+                })
+            })
+    } else {
+        serde_json::json!({
+            "schema": "moonstone.sync.v1",
+            "layout": "per-device-exclusive-write",
+            "note": "Zero credentials. Each device only writes under devices/<deviceId>/."
+        })
+    };
+
+    let mut changed = !existed;
+    if let Some(obj) = manifest.as_object_mut() {
+        if mark_e2ee && obj.get("e2eeRequired").and_then(Value::as_bool) != Some(true) {
+            obj.insert("e2eeRequired".into(), Value::Bool(true));
+            changed = true;
+        }
+        if mark_rotated_segment {
+            if obj.get("keyEpochSegments").and_then(Value::as_bool) != Some(true) {
+                obj.insert("keyEpochSegments".into(), Value::Bool(true));
+                changed = true;
+            }
+            if obj.get("minClientVersion").and_then(Value::as_str) != Some("1.0.0") {
+                obj.insert("minClientVersion".into(), Value::String("1.0.0".into()));
+                changed = true;
+            }
+        }
+    }
+
+    if !changed {
         return Ok(());
     }
-    let manifest = serde_json::json!({
-        "schema": "moonstone.sync.v1",
-        "layout": "per-device-exclusive-write",
-        "note": "Zero credentials. Each device only writes under devices/<deviceId>/."
-    });
     let serialized = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
     write_file_atomic(&manifest_path, serialized.as_bytes())
+}
+
+fn read_manifest_e2ee_required(root: &Path) -> bool {
+    let manifest_path = root.join("manifest.json");
+    let Ok(raw) = fs::read_to_string(&manifest_path) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("e2eeRequired").and_then(Value::as_bool))
+        .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -534,7 +611,7 @@ pub fn sync_write_device_state(
     let root = ensure_sync_root(&sync_dir)?;
     fs::create_dir_all(root.join("devices").join(&device_id))
         .map_err(|e| format!("创建设备同步目录失败: {e}"))?;
-    write_manifest_if_missing(&root)?;
+    update_manifest(&root, is_encrypted_envelope_str(&state_payload), false)?;
     let state_path = root.join("devices").join(&device_id).join("state.json");
     write_file_atomic(&state_path, state_payload.as_bytes())
 }
@@ -594,7 +671,8 @@ pub fn sync_append_device_ops(
     let root = ensure_sync_root(&sync_dir)?;
     let dev_dir = root.join("devices").join(&device_id);
     fs::create_dir_all(&dev_dir).map_err(|e| format!("创建设备同步目录失败: {e}"))?;
-    write_manifest_if_missing(&root)?;
+    let has_encrypted = lines.iter().any(|l| is_encrypted_envelope_str(l));
+    update_manifest(&root, has_encrypted, ops_file.contains("-k"))?;
 
     let ops_path = dev_dir.join(&ops_file);
     let mut payload = Vec::new();
@@ -628,6 +706,13 @@ pub fn sync_pull_remote_changes(
 ) -> Result<SyncPullResult, String> {
     validate_device_id(&local_device_id)?;
     let root = ensure_sync_root(&sync_dir)?;
+    // When the cloud drive root (e.g. Dropbox / OneDrive) is already mounted and ready,
+    // auto-create the leaf sync folder (e.g. `moonstone`) on first pull to avoid deadlocking
+    // before the push phase can initialize `manifest.json` and `devices/`.
+    if !root.exists() && root.parent().is_some_and(|p| p.is_dir()) {
+        let _ = fs::create_dir_all(&root);
+    }
+    let e2ee_required = read_manifest_e2ee_required(&root);
     let devices_dir = root.join("devices");
     if !devices_dir.exists() {
         return Ok(SyncPullResult {
@@ -642,6 +727,8 @@ pub fn sync_pull_remote_changes(
             remote_op_entries: vec![],
             new_watermarks: watermarks,
             skipped_corrupt_lines: 0,
+            e2ee_required,
+            has_unreadable_remote: false,
         });
     }
 
@@ -651,6 +738,7 @@ pub fn sync_pull_remote_changes(
     let mut new_watermarks = watermarks;
     let mut skipped_corrupt_lines = 0usize;
     let mut warnings: Vec<String> = Vec::new();
+    let mut has_unreadable_remote = false;
 
     let entries = match fs::read_dir(&devices_dir) {
         Ok(e) => e,
@@ -663,6 +751,8 @@ pub fn sync_pull_remote_changes(
                 remote_op_entries: vec![],
                 new_watermarks,
                 skipped_corrupt_lines: 0,
+                e2ee_required,
+                has_unreadable_remote: true,
             });
         }
     };
@@ -690,10 +780,12 @@ pub fn sync_pull_remote_changes(
                             payload: raw,
                         });
                     } else {
+                        has_unreadable_remote = true;
                         warnings.push(format!("设备 {dev_id} 状态文件正在同步中，稍后重试"));
                     }
                 }
                 Err(e) => {
+                    has_unreadable_remote = true;
                     warnings.push(format!("读取设备 {dev_id} 状态暂未就绪: {e}"));
                 }
             }
@@ -727,6 +819,7 @@ pub fn sync_pull_remote_changes(
                     skipped_corrupt_lines += skipped;
                 }
                 Err(e) => {
+                    has_unreadable_remote = true;
                     warnings.push(format!("读取 {dev_id}/{ops_name} 失败: {e}"));
                 }
             }
@@ -745,6 +838,8 @@ pub fn sync_pull_remote_changes(
         remote_op_entries,
         new_watermarks,
         skipped_corrupt_lines,
+        e2ee_required,
+        has_unreadable_remote,
     })
 }
 
@@ -1086,6 +1181,86 @@ mod tests {
             .join("state.json")
             .is_file());
         assert!(!fake_dropbox.join("devices").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_pull_auto_creates_leaf_when_parent_exists_and_validates_key_epoch_ops_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "moonstone_pull_init_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_dropbox = tmp.join("Dropbox");
+        fs::create_dir_all(&fake_dropbox).unwrap();
+
+        // 1) Parent Dropbox exists, leaf `moonstone` does not -> pull auto-creates leaf and reports ready=true
+        let pull = sync_pull_remote_changes(
+            fake_dropbox.to_string_lossy().into_owned(),
+            "win-init-01".into(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(pull.ready);
+        assert!(pull.warning.is_none());
+        assert!(fake_dropbox.join("moonstone").is_dir());
+
+        // 2) Parent drive/root does not exist -> pull does NOT create it and reports ready=false
+        let missing_parent = tmp.join("UnmountedDrive").join("Dropbox");
+        let pull_missing = sync_pull_remote_changes(
+            missing_parent.to_string_lossy().into_owned(),
+            "win-init-01".into(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(!pull_missing.ready);
+        assert_eq!(pull_missing.warning.as_deref(), Some("等待网盘目录就绪"));
+        assert!(!missing_parent.exists());
+
+        // 3) Key-epoch rotated ops filenames are accepted alongside legacy monthly filenames
+        assert!(validate_ops_file("ops-2026-12.jsonl").is_ok());
+        assert!(validate_ops_file("ops-2026-12-k1.jsonl").is_ok());
+        assert!(validate_ops_file("ops-2026-12-k42.jsonl").is_ok());
+        assert!(validate_ops_file("ops-2026-12-k.jsonl").is_err());
+        assert!(validate_ops_file("ops-2026-12-kabc.jsonl").is_err());
+        assert!(validate_ops_file("ops-2026-12-extra.jsonl").is_err());
+
+        // 4) Writing an encrypted state persists `e2eeRequired: true` in manifest.json and surfaces on pull
+        let enc_state = r#"{"schema":"moonstone.e2ee.v1","ciphertext":"abc","iv":"def","salt":"ghi"}"#;
+        sync_write_device_state(
+            fake_dropbox.to_string_lossy().into_owned(),
+            "mac-peer-01".into(),
+            enc_state.into(),
+        )
+        .unwrap();
+        let pull_e2ee = sync_pull_remote_changes(
+            fake_dropbox.to_string_lossy().into_owned(),
+            "win-init-01".into(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(pull_e2ee.e2ee_required);
+        assert!(!pull_e2ee.has_unreadable_remote);
+
+        // 5) Partially synced / corrupt peer state.json sets has_unreadable_remote = true
+        fs::write(
+            fake_dropbox
+                .join("moonstone")
+                .join("devices")
+                .join("mac-peer-01")
+                .join("state.json"),
+            "{partial",
+        )
+        .unwrap();
+        let pull_partial = sync_pull_remote_changes(
+            fake_dropbox.to_string_lossy().into_owned(),
+            "win-init-01".into(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(pull_partial.e2ee_required);
+        assert!(pull_partial.has_unreadable_remote);
 
         let _ = fs::remove_dir_all(&tmp);
     }
