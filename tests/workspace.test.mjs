@@ -1,3 +1,4 @@
+import { msgText } from "../src/i18n/messages.ts";
 import test from "node:test";
 import { stripTypeScriptTypes } from "node:module";
 import * as workspace from "../src/services/workspace.ts";
@@ -1137,7 +1138,7 @@ function storeActions(names, bindings) {
     assert.notEqual(start, -1, name);
     return src.slice(start, src.indexOf("\n  }", start) + 4);
   }).join("\n");
-  const deps = { ...workspace, ...bindings };
+  const deps = { msgText, ...workspace, ...bindings };
   return Function(...Object.keys(deps), stripTypeScriptTypes(body) + "\nreturn {" + names.join(",") + "};")(
     ...Object.values(deps),
   );

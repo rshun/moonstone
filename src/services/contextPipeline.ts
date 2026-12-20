@@ -1,3 +1,4 @@
+import { msgText } from "../i18n/messages.ts";
 import { isSupportedImageFile, dedupeAttachmentBlocksInTurns, type ApiTurnPayload } from "./apiChat.ts";
 import type {
   ApiImageInput,
@@ -24,12 +25,12 @@ export interface BudgetPresetSpec {
 }
 
 export const CONTEXT_BUDGET_PRESETS: Record<ContextBudgetPreset, BudgetPresetSpec> = {
-  compact: { id: "compact", label: "精简 16K", shortLabel: "16K", maxTokens: 16_000, maxMessages: 40 },
-  standard: { id: "standard", label: "标准 32K", shortLabel: "32K", maxTokens: 32_000, maxMessages: 60 },
-  large: { id: "large", label: "长对话 64K", shortLabel: "64K", maxTokens: 64_000, maxMessages: 80 },
+  compact: { id: "compact", get label() { return msgText("compact16K"); }, shortLabel: "16K", maxTokens: 16_000, maxMessages: 40 },
+  standard: { id: "standard", get label() { return msgText("standard32K"); }, shortLabel: "32K", maxTokens: 32_000, maxMessages: 60 },
+  large: { id: "large", get label() { return msgText("longChat64K"); }, shortLabel: "64K", maxTokens: 64_000, maxMessages: 80 },
   max: {
     id: "max",
-    label: "极限 512KB",
+    get label() { return msgText("maximum512KB"); },
     shortLabel: "Max",
     maxTokens: Number.POSITIVE_INFINITY,
     maxMessages: 100,
@@ -130,7 +131,7 @@ export function compactPeerReplyText(text: string): { text: string; compacted: b
 
     const bodyLineCount = Math.max(0, closeIdx - i - 1);
     if (bodyLineCount > PEER_COMPACT_CODE_LINE_LIMIT) {
-      outLines.push(`[代码块已折叠 · ${lang} · 共 ${bodyLineCount} 行]`);
+      outLines.push(msgText("codeCollapsedLines", lang, bodyLineCount));
       compacted = true;
     } else {
       for (let k = i; k <= closeIdx; k += 1) {
@@ -143,7 +144,7 @@ export function compactPeerReplyText(text: string): { text: string; compacted: b
   let result = outLines.join("\n");
   if (result.length > PEER_COMPACT_CHAR_LIMIT) {
     const omitted = result.length - PEER_COMPACT_HEAD_CHARS - PEER_COMPACT_TAIL_CHARS;
-    result = `${result.slice(0, PEER_COMPACT_HEAD_CHARS)}\n…（已省略中间 ${omitted} 字符）…\n${result.slice(-PEER_COMPACT_TAIL_CHARS)}`;
+    result = msgText("charactersOmitted", result.slice(0, PEER_COMPACT_HEAD_CHARS), omitted, result.slice(-PEER_COMPACT_TAIL_CHARS));
     compacted = true;
   }
 
@@ -211,31 +212,31 @@ function resolveQuoteText(opts: {
   if (!rq) return "";
 
   const quoted = rq.messageId ? msgById.get(rq.messageId) : undefined;
-  const sender = rq.senderName || quoted?.senderName || "消息";
+  const sender = rq.senderName || quoted?.senderName || msgText("message");
 
   if (quoted && keptFullIds.has(quoted.id)) {
     const anchorSnippet = singleLineExcerpt(quoted.text || rq.excerpt || "", 80);
     return anchorSnippet
-      ? `[针对上方 ${sender} 的回复（“${anchorSnippet}”）追问]`
-      : `[针对上方 ${sender} 的回复追问]`;
+      ? msgText("followUpWithExcerpt", sender, anchorSnippet)
+      : msgText("followUp", sender);
   }
 
   if (!isCurrentTurn) {
     const shortBody = singleLineExcerpt(quoted?.text || rq.excerpt || "", 200);
-    return shortBody ? `[引用 ${sender}：${shortBody}]` : "";
+    return shortBody ? msgText("inlineQuote", sender, shortBody) : "";
   }
 
   if (quoted && quoted.text) {
     const body =
       quoted.text.length > MAX_QUOTED_MESSAGE_CHARS
-        ? `${quoted.text.slice(0, MAX_QUOTED_MESSAGE_CHARS)}\n…（引用内容过长已截断）`
+        ? msgText("quoteTruncated", quoted.text.slice(0, MAX_QUOTED_MESSAGE_CHARS))
         : quoted.text;
     const trigger = quoted.senderType === "bot" ? triggerPromptByBotMsgId.get(quoted.id) : undefined;
-    const triggerNote = trigger ? `\n（触发该回复的原用户提问：${trigger}）` : "";
-    return `引用 ${sender} 的消息：\n${body}${triggerNote}`;
+    const triggerNote = trigger ? msgText("originalQuestion", trigger) : "";
+    return msgText("quoteWithTrigger", sender, body, triggerNote);
   }
 
-  return rq.excerpt ? `引用 ${sender}：\n${rq.excerpt}` : "";
+  return rq.excerpt ? msgText("quoteExcerpt", sender, rq.excerpt) : "";
 }
 
 export function restorePromptImages(msg: ChatMessage): ApiImageInput[] | null {
@@ -295,7 +296,7 @@ export function buildContextPlan(
       id: "__draft__",
       chatId,
       senderType: "user",
-      senderName: "我",
+      senderName: msgText("me"),
       text: opts.draftMessage.text || "",
       replyTo: opts.draftMessage.replyTo,
       apiRecipients: opts.draftMessage.apiRecipients ?? [botId],
@@ -386,14 +387,14 @@ export function buildContextPlan(
   const cleanProjectBg = opts?.projectBackground?.trim() || "";
   const combinedSystemContent = [
     cleanSysPrompt,
-    cleanProjectBg ? `当前项目背景说明：\n${cleanProjectBg}` : "",
+    cleanProjectBg ? msgText("projectBackground", cleanProjectBg) : "",
   ]
     .filter(Boolean)
     .join("\n\n");
 
   const systemTokens = estimateTextTokens(cleanSysPrompt);
   const projectBgTokens = cleanProjectBg
-    ? estimateTextTokens(`当前项目背景说明：\n${cleanProjectBg}`)
+    ? estimateTextTokens(msgText("projectBackground", cleanProjectBg))
     : 0;
 
   if (cutoffMissing || cutoffTargetMismatch) {
@@ -571,7 +572,7 @@ export function buildContextPlan(
         entries.push({
           rawMsg: msg,
           role: "user",
-          textBody: `[群聊记录 · ${msg.senderName || "其他 Bot"} 的回复]：\n${compacted.text}`,
+          textBody: msgText("groupChatReplyFrom", msg.senderName || msgText("anotherBot"), compacted.text),
           isPeerReply: true,
           wasCompacted: compacted.compacted,
           isCurrentTurn: false,
@@ -580,7 +581,7 @@ export function buildContextPlan(
         entries.push({
           rawMsg: msg,
           role: "user",
-          textBody: `[群聊记录 · ${msg.senderName || "其他 Bot"} 的回复]：\n${msg.text}`,
+          textBody: msgText("groupChatReplyFrom", msg.senderName || msgText("anotherBot"), msg.text),
           isPeerReply: true,
           wasCompacted: false,
           isCurrentTurn: false,
@@ -602,7 +603,7 @@ export function buildContextPlan(
 
   // Protected fixed sections
   const anchorTurnText = anchorSummary
-    ? `[前置会议报告 / 阶段摘要]：\n${anchorSummary}`
+    ? msgText("previousMeetingReportOrSummary", anchorSummary)
     : "";
   const anchorSummaryTokens = anchorTurnText ? estimateTextTokens(anchorTurnText) + 4 : 0;
 
@@ -689,7 +690,7 @@ export function buildContextPlan(
         !isDirectCutoffTarget &&
         entry.rawMsg.id !== "__draft__"
       ) {
-        finalContent = `[群聊记录 · 用户发言]：\n${body}`;
+        finalContent = msgText("groupChatUser", body);
       } else {
         finalContent = body;
       }
@@ -783,55 +784,27 @@ export function buildMeetingReportPrompt(opts: {
   const transcriptLines: string[] = [];
 
   for (const m of validMsgs) {
-    const label = m.senderType === "user" ? "用户" : `[${m.senderName || "Bot"}]`;
+    const label = m.senderType === "user" ? msgText("user") : `[${m.senderName || "Bot"}]`;
     if (m.senderType === "bot" && m.senderName) {
       participantSet.add(m.senderName);
     }
     const cleanText = m.text.trim();
     const clipped =
       cleanText.length > 4_000
-        ? `${cleanText.slice(0, 2_800)}\n…（已省略 ${cleanText.length - 3_600} 字）…\n${cleanText.slice(-800)}`
+        ? msgText("charactersOmittedHere", cleanText.slice(0, 2_800), cleanText.length - 3_600, cleanText.slice(-800))
         : cleanText;
     transcriptLines.push(`### ${label}\n${clipped}`);
   }
 
-  const participants = Array.from(participantSet).join("、") || "单 Bot 对话";
+  const participants = Array.from(participantSet).join(", ") || msgText("singleBotChat");
   const prevSection = previousAnchorSummary?.trim()
-    ? `\n\n## 上一阶段锚点结论（需滚动整合进本次报告，保留仍有效的已定决策）\n${previousAnchorSummary.trim()}`
+    ? msgText("previousContextAnchorIntegrateIntoTheNew", previousAnchorSummary.trim())
     : "";
 
   const header =
     mode === "compact"
-      ? `请将以下话题讨论压缩为极简技术上下文摘要（严格 4 小节、条目化、零废话与寒暄，方便后续 AI 高密度接力）：
-1. **目标与约束**
-2. **已确认结论与决策**
-3. **涉及文件与关键符号**
-4. **待办与未决问题**`
-      : `请作为冷静客观的技术会议记录员，将以下讨论提炼为一份**6 段式精简会议报告**。
-写作铁律：禁止寒暄、禁止废话、禁止“A 说了什么 B 又说了什么”的流水账；必须紧凑条目化、信息密度高，同时清晰归因不同 AI 的高价值独立观点。严格使用以下 6 个标题：
+      ? msgText("compactSummaryPrompt")
+      : msgText("meetingReportPrompt", participants, validMsgs.length);
 
-### 1. 议题与范围
-（1 句话说明讨论目标 + 参会 AI（${participants}）与消息数 ${validMsgs.length} 条）
-
-### 2. 核心结论（TL;DR）
-（不超过 3–5 条最核心结论）
-
-### 3. 各 AI 精华贡献
-（按 \`[Bot名]\` 提炼独到高价值洞察/关键代码方案，剔除重复客套与无效试错）
-
-### 4. 共识与分歧
-（✅ 共识项 / ⚖️ 分歧点与权衡）
-
-### 5. 风险与待决
-（尚未拍板事项、边界条件或潜在风险）
-
-### 6. 行动清单
-（下一步可直接执行的动作）`;
-
-  return `${header}
-
-话题标题：${topicTitle?.trim() || "未命名话题"}${prevSection}
-
-## 本阶段有效对话记录（共 ${validMsgs.length} 条）
-${transcriptLines.join("\n\n")}`;
+  return msgText("reportTranscript", header, topicTitle?.trim() || msgText("untitledTopic"), prevSection, validMsgs.length, transcriptLines.join("\n\n"));
 }

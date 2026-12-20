@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { diagnostic, sourceLabel } from "@/i18n/messages";
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useI18n, type I18nKey } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
@@ -402,7 +403,7 @@ async function togglePresetMcpSource(item: DetectedExtensionPathItem): Promise<v
   if (existing) {
     await store.toggleMcpSourceEnabled(existing.id);
     store.showToast(
-      existing.enabled ? t("settings.msg.mcpSourcePaused", { label: existing.label }) : t("settings.msg.mcpSourceEnabled", { label: existing.label }),
+      existing.enabled ? t("settings.msg.mcpSourcePaused", { label: sourceLabel(existing.label) }) : t("settings.msg.mcpSourceEnabled", { label: sourceLabel(existing.label) }),
     );
     return;
   }
@@ -500,7 +501,7 @@ async function handleProbeMcp(srv: McpServerSummary): Promise<void> {
     if (res.ok) {
       expandedMcpTools[srv.key] = true;
       store.showToast(
-        t("settings.msg.mcpProbeOk", { source: srv.sourceLabel, name: srv.name, count: res.tools.length, latency: res.latencyMs }),
+        t("settings.msg.mcpProbeOk", { source: sourceLabel(srv.sourceLabel), name: srv.name, count: res.tools.length, latency: res.latencyMs }),
       );
     } else {
       store.showToast(t("settings.msg.mcpProbeFailed", { name: srv.name, error: res.error || t("settings.msg.connectionError") }), 4500);
@@ -878,7 +879,7 @@ onBeforeUnmount(() => {
                 </button>
               </div>
               <div v-if="store.globalShortcutError" class="mf-error-text">
-                {{ store.globalShortcutError }}
+                {{ diagnostic(store.globalShortcutError) }}
               </div>
             </div>
           </div>
@@ -1071,7 +1072,7 @@ onBeforeUnmount(() => {
                   :checked="src.enabled"
                   @change="store.toggleMcpSourceEnabled(src.id)"
                 />
-                <strong style="white-space: nowrap">{{ src.label }}</strong>
+                <strong style="white-space: nowrap">{{ sourceLabel(src.label) }}</strong>
                 <span class="mf-ext-scope-badge">{{ src.format.toUpperCase() }}</span>
                 <code class="mf-ext-dir-path" :title="src.path">{{ src.path }}</code>
               </label>
@@ -1151,7 +1152,7 @@ onBeforeUnmount(() => {
             <div v-for="grp in groupedMcpServers" :key="grp.sourceId" class="mf-mcp-source-group">
               <div class="mf-mcp-source-head">
                 <div class="mf-mcp-source-title">
-                  <strong>{{ grp.sourceLabel }}</strong>
+                  <strong>{{ sourceLabel(grp.sourceLabel) }}</strong>
                   <code class="mf-ext-dir-path">{{ grp.sourcePath }}</code>
                   <span class="mf-ext-scope-badge">
                     {{ grp.servers.filter((s) => s.enabled && !s.configError).length }} / {{ grp.servers.length }}
@@ -1205,7 +1206,7 @@ onBeforeUnmount(() => {
                       <div v-if="srv.headerKeyNames.length > 0" class="mf-ext-card-sub">
                         {{ t("settings.mcpHeaderKeys") }} <code>{{ srv.headerKeyNames.join(", ") }}</code>
                       </div>
-                      <div v-if="srv.configError" class="mf-model-popover-err">{{ srv.configError }}</div>
+                      <div v-if="srv.configError" class="mf-model-popover-err">{{ diagnostic(srv.configError) }}</div>
                     </div>
                     <div class="mf-settings-actions-inline">
                       <button
@@ -1591,7 +1592,7 @@ onBeforeUnmount(() => {
                 {{ t("sync.lastSynced") }} {{ store.syncConfig.lastSyncedAt }}
               </div>
               <div v-if="store.syncStatusMessage" class="mf-muted" style="font-size: 12px; color: var(--warning-text)">
-                {{ store.syncStatusMessage }}
+                {{ diagnostic(store.syncStatusMessage) }}
               </div>
               <div v-if="syncActionNotice" class="mf-muted" style="font-size: 12px; margin-top: 4px">
                 {{ syncActionNotice }}

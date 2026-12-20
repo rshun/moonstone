@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { diagnostic } from "@/i18n/messages";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import type { PresetModalTarget } from "@/components/PromptPresetModal.vue";
@@ -320,7 +321,7 @@ function botStatusLabel(botId: string): string {
   const rt = store.botRuntime[botId];
   if (bot?.api) {
     if (!bot.enabled) return t("common.paused");
-    if (rt?.status === "error") return rt.lastError || t("sidebar.botCheckConfig");
+    if (rt?.status === "error") return diagnostic(rt.lastError || "") || t("sidebar.botCheckConfig");
     return `@${bot.api.handle} · ${rt?.status === "online" ? bot.api.model : t("sidebar.botChecking")}`;
   }
   const managedSuffix = bot?.exePath ? (bot.autoStart ? t("sidebar.botAutoStartTag") : t("sidebar.botManagedTag")) : "";
@@ -936,7 +937,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
         type="button"
         class="mf-sync-pill"
         :class="`sync-${store.syncStatus}`"
-        :title="store.syncStatusMessage || store.syncConfig.lastSyncedAt || t('sync.syncNowBtn')"
+        :title="diagnostic(store.syncStatusMessage || '') || store.syncConfig.lastSyncedAt || t('sync.syncNowBtn')"
         @click="store.syncNow('manual')"
       >
         {{

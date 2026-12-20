@@ -1,3 +1,4 @@
+import { currentLocale, msgText } from "../i18n/messages.ts";
 import { Marked } from "marked";
 import hljs from "highlight.js";
 import DOMPurify from "dompurify";
@@ -27,7 +28,7 @@ function createMarked(autoHighlight: boolean): Marked {
         const normalizedLang = (lang || "").trim().toLowerCase();
         const encoded = encodeURIComponent(text);
         if (autoHighlight && normalizedLang === "mermaid") {
-          return `<div class="mf-code-block mf-mermaid-block" data-mermaid="${encoded}"><div class="mf-code-header"><span class="mf-code-lang">mermaid</span><div class="mf-mermaid-header-actions"><button type="button" class="mf-copy-btn mf-mermaid-toggle-btn" data-mermaid-toggle="1">源码</button><button type="button" class="mf-copy-btn" data-code="${encoded}">复制</button></div></div><div class="mf-mermaid-canvas"><div class="mf-mermaid-loading">正在渲染 Mermaid 图表…</div></div><pre class="mf-mermaid-source" hidden><code class="hljs language-mermaid">${escapeHtml(text)}</code></pre></div>`;
+          return `<div class="mf-code-block mf-mermaid-block" data-mermaid="${encoded}"><div class="mf-code-header"><span class="mf-code-lang">mermaid</span><div class="mf-mermaid-header-actions"><button type="button" class="mf-copy-btn mf-mermaid-toggle-btn" data-mermaid-toggle="1">${msgText("sourceCode")}</button><button type="button" class="mf-copy-btn" data-code="${encoded}">${msgText("copyCode")}</button></div></div><div class="mf-mermaid-canvas"><div class="mf-mermaid-loading">${msgText("drawing")}</div></div><pre class="mf-mermaid-source" hidden><code class="hljs language-mermaid">${escapeHtml(text)}</code></pre></div>`;
         }
         let highlighted = "";
         let displayLang = normalizedLang || "text";
@@ -42,7 +43,7 @@ function createMarked(autoHighlight: boolean): Marked {
         } else {
           highlighted = escapeHtml(text);
         }
-        return `<div class="mf-code-block"><div class="mf-code-header"><span class="mf-code-lang">${escapeHtml(displayLang)}</span><button type="button" class="mf-copy-btn" data-code="${encoded}">复制</button></div><pre><code class="hljs language-${escapeHtml(displayLang)}">${highlighted}</code></pre></div>`;
+        return `<div class="mf-code-block"><div class="mf-code-header"><span class="mf-code-lang">${escapeHtml(displayLang)}</span><button type="button" class="mf-copy-btn" data-code="${encoded}">${msgText("copyCode")}</button></div><pre><code class="hljs language-${escapeHtml(displayLang)}">${highlighted}</code></pre></div>`;
       },
       link({ href, title, text }: { href: string; title?: string | null; text: string }) {
         const safeHref = escapeHtml(href || "");
@@ -58,7 +59,8 @@ const markedStreamingInstance = createMarked(false);
 
 export function renderMarkdown(source: string): string {
   const input = source || "";
-  const cached = markdownCache.get(input);
+  const cacheKey = currentLocale.value + ":" + input;
+  const cached = markdownCache.get(cacheKey);
   if (cached !== undefined) return cached;
   const { text: tokenized, tokens, markerPrefix } = extractMathPlaceholders(input);
   const parsedHtml = markedInstance.parse(tokenized, { async: false }) as string;
@@ -80,7 +82,7 @@ export function renderMarkdown(source: string): string {
     const oldestKey = markdownCache.keys().next().value;
     if (oldestKey !== undefined) markdownCache.delete(oldestKey);
   }
-  markdownCache.set(input, clean);
+  markdownCache.set(cacheKey, clean);
   return clean;
 }
 
@@ -259,8 +261,8 @@ export async function hydrateRichMarkdown(container: HTMLElement | null): Promis
         document.getElementById(renderId)?.remove();
         document.getElementById(`d${renderId}`)?.remove();
         if (!block.isConnected) return;
-        const msg = err instanceof Error ? err.message : String(err || "语法解析失败");
-        canvas.innerHTML = `<div class="mf-mermaid-error">⚠ Mermaid 渲染失败：${escapeHtml(msg.slice(0, 220))}</div>`;
+        const msg = err instanceof Error ? err.message : String(err || msgText("parseError"));
+        canvas.innerHTML = `<div class="mf-mermaid-error">⚠ ${msgText("diagramError")}${escapeHtml(msg.slice(0, 220))}</div>`;
         block.setAttribute("data-mermaid-theme", latestTheme);
         block.setAttribute("data-mermaid-error", "1");
         if (sourcePre) {
@@ -268,7 +270,7 @@ export async function hydrateRichMarkdown(container: HTMLElement | null): Promis
           canvas.hidden = true;
         }
         if (toggleBtn) {
-          toggleBtn.textContent = "图表";
+          toggleBtn.textContent = msgText("diagram");
         }
       }
     });
@@ -285,7 +287,7 @@ export function toggleMermaidSource(btn: HTMLElement): void {
   const showingSource = !sourcePre.hidden;
   sourcePre.hidden = showingSource;
   canvas.hidden = !showingSource;
-  btn.textContent = showingSource ? "源码" : "图表";
+  btn.textContent = showingSource ? msgText("sourceCode") : msgText("diagram");
 }
 
 export async function copyCodeFromButton(btn: HTMLElement): Promise<void> {
@@ -295,13 +297,13 @@ export async function copyCodeFromButton(btn: HTMLElement): Promise<void> {
   try {
     await navigator.clipboard.writeText(decoded);
     const original = btn.textContent;
-    btn.textContent = "已复制";
+    btn.textContent = msgText("copiedCode");
     btn.classList.add("copied");
     window.setTimeout(() => {
-      btn.textContent = original || "复制";
+      btn.textContent = original || msgText("copyCode");
       btn.classList.remove("copied");
     }, 1500);
   } catch {
-    btn.textContent = "复制失败";
+    btn.textContent = msgText("copyError");
   }
 }

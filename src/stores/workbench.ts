@@ -1,3 +1,4 @@
+import { msgText, ProjectFileMissing, diagnostic } from "../i18n/messages.ts";
 import { defineStore } from "pinia";
 import { computed, reactive, ref } from "vue";
 import {
@@ -214,6 +215,7 @@ import {
   saveWorkbenchState,
   sendNativeNotification,
   setBotCursor,
+  setNativeLanguage,
   setCloseToTrayNative,
   setGlobalShortcutNative,
   setLocalBotAutostart,
@@ -306,7 +308,7 @@ function attachStaleSessionRecoveryButton(msg: ChatMessage): void {
   const hasNewBtn = msg.buttons?.some((row) => row.some((b) => b.command.trim() === "/new"));
   if (hasNewBtn) return;
   const resetRow: InlineButton[] = [
-    { label: "🔄 重置失效会话 (/new)", command: "/new", style: "primary" },
+    { label: msgText("resetExpiredSessionNew"), command: "/new", style: "primary" },
   ];
   msg.buttons = msg.buttons && msg.buttons.length > 0 ? [...msg.buttons, resetRow] : [resetRow];
 }
@@ -352,7 +354,7 @@ function createInitialState(): PersistedWorkbenchState {
     bots: [],
     group: {
       id: "default",
-      name: "群聊",
+      name: msgText("groupChats"),
       botIds: [],
       mode: "mention",
       maxTurns: 4,
@@ -417,7 +419,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const groups = ref<DefaultGroupConfig[]>([
     {
       id: "default",
-      name: "群聊",
+      name: msgText("groupChats"),
       botIds: [],
       mode: "mention",
       maxTurns: 4,
@@ -446,7 +448,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.0.5");
+  const appVersion = ref<string>("1.0.6");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -531,12 +533,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     void cancelApiChat(requestId)
       .then(() => {
         if (!silent) {
-          showToast("已中断会议报告生成", 3500);
+          showToast(msgText("reportGenerationInterrupted"), 3500);
         }
       })
       .catch(() => {
         if (!silent) {
-          showToast("已停止等待会议报告生成，远端请求可能仍在运行", 4500);
+          showToast(msgText("stoppedWaitingForTheReportTheRemote"), 4500);
         }
       });
   }
@@ -727,14 +729,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     uiZoomScale.value = next;
     await syncUiZoom();
     await saveState();
-    showToast(`🔍 界面缩放：${Math.round(effectiveUiZoom.value * 100)}%（Ctrl+0 恢复自动）`, 1800);
+    showToast(msgText("zoomCtrl0ForAutomaticScaling", Math.round(effectiveUiZoom.value * 100)), 1800);
   }
 
   async function resetUiZoomAuto(): Promise<void> {
     uiZoomMode.value = "auto";
     await syncUiZoom();
     await saveState();
-    showToast(`🔍 界面缩放已恢复自动适配（当前 ${Math.round(effectiveUiZoom.value * 100)}%）`, 2000);
+    showToast(msgText("automaticScalingRestored", Math.round(effectiveUiZoom.value * 100)), 2000);
   }
 
   function applyMessageFontSizeToDom(): void {
@@ -748,7 +750,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     uiZoomScale.value = clampedPct / 100;
     await syncUiZoom();
     await saveState();
-    showToast(`🔍 界面缩放：${Math.round(effectiveUiZoom.value * 100)}%（Ctrl+0 恢复自动）`, 1800);
+    showToast(msgText("zoomCtrl0ForAutomaticScaling", Math.round(effectiveUiZoom.value * 100)), 1800);
   }
 
   async function setMessageFontSize(px: number): Promise<void> {
@@ -760,7 +762,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     messageFontSize.value = next;
     applyMessageFontSizeToDom();
     await saveState();
-    showToast(`🔤 正文字号已设为 ${next}px`, 1600);
+    showToast(msgText("messageFontSizeSetToPx", next), 1600);
   }
 
   async function setDesktopNotifications(enabled: boolean): Promise<void> {
@@ -769,21 +771,21 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       if (!granted) {
         desktopNotifications.value = false;
         await saveState();
-        showToast("系统通知权限未开启，请在系统设置中允许 Moonstone 发送通知");
+        showToast(msgText("allowMoonstoneNotificationsInSystemSettingsFirst"));
         return;
       }
       desktopNotifications.value = true;
       await saveState();
-      showToast("🔔 已开启系统消息推送");
+      showToast(msgText("notificationsEnabled"));
       void sendNativeNotification(
-        "Moonstone 消息推送已开启",
-        "当窗口处于后台或收到其他会话回复时，将通过系统通知提醒你。",
+        msgText("moonstoneNotificationsEnabled"),
+        msgText("youWillReceiveNotificationsInTheBackground"),
       );
       return;
     }
     desktopNotifications.value = false;
     await saveState();
-    showToast("🔕 已关闭系统消息推送");
+    showToast(msgText("notificationsDisabled"));
   }
 
   async function toggleDesktopNotifications(): Promise<void> {
@@ -808,7 +810,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     return groups.value[0] || {
       id: "default",
-      name: "群聊",
+      name: msgText("groupChats"),
       botIds: [],
       mode: "mention",
       maxTurns: 4,
@@ -984,6 +986,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const persisted = await loadWorkbenchState();
     const loaded = persisted || createInitialState();
     setLocale(loaded.locale === "en" ? "en" : "zh-CN");
+    await setNativeLanguage(uiLocale.value === "en").catch((err) => showToast(String(err)));
     void setWindowTitleNative(t("app.title"));
     if (loaded.themeMode === "light" || loaded.themeMode === "dark" || loaded.themeMode === "system") {
       themeMode.value = loaded.themeMode;
@@ -1224,7 +1227,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }));
     const legacyGroup = {
       ...loaded.group,
-      name: !loaded.group.name || loaded.group.name === "默认群组" ? "群聊" : loaded.group.name,
+      name: !loaded.group.name || loaded.group.name === "默认群组" ? msgText("groupChats") : loaded.group.name,
       mode: "mention" as const,
     };
     groups.value = pruneGroupBotIds(
@@ -1335,7 +1338,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("1.0.5").then((ver) => {
+    void getAppVersionNative("1.0.6").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1386,7 +1389,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       onStatusChange: (botId: string, status: ConnectionStatus, error?: string) => {
         const rt = ensureRuntime(botId);
         rt.status = status;
-        rt.lastError = error;
+        rt.lastError = error ? diagnostic(error) : undefined;
         if (status === "online") {
           if (typeof activeTarget !== "undefined" && activeTarget.value?.kind === "requirement") {
             void syncRequirementContext(activeTarget.value.requirementId, [botId]);
@@ -1398,11 +1401,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           // A dropped event stream says nothing about the remote write outcome.
           for (const prog of Object.values(progressByKey)) {
             if (prog.botId === botId && prog.source === "local") {
-              prog.text = "连接中断，等待确认任务状态";
+              prog.text = msgText("disconnectedWaitingForTaskStatus");
             }
           }
           if (requirements.value.some((r) => writeLockCoordinator.hasRunningLocalTask(r.chatId, botId))) {
-            showToast("连接中断，保留项目写锁。请等待完成事件，强制接管前请确认远端已停止写入。", 6000);
+            showToast(msgText("disconnectedTheProjectWriteLockRemainsActive"), 6000);
           }
         }
       },
@@ -1547,7 +1550,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     const count = Math.max(removedInMem, persistedRemoved);
-    showToast(`🗑 已删除 ${count} 条消息`);
+    showToast(msgText("deletedMessages", count));
     return count;
   }
 
@@ -1571,7 +1574,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     cancelQueuedBotsIfTriggerDeleted(cid, null);
     await deletePersistedMessagesForChat(cid);
     exitMessageSelectMode();
-    showToast("🧹 已清空当前会话的全部本地消息");
+    showToast(msgText("clearedAllLocalMessagesInThisChat"));
   }
 
   function resetAiFilter(): void {
@@ -1744,7 +1747,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           chatId,
           botId,
           displayName: senderName,
-          text: String(p.text || "处理中…"),
+          text: String(p.text || msgText("processing")),
           startedAt: Date.now(),
           updatedAt: Date.now(),
           cancelPhase: "idle",
@@ -1765,7 +1768,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             chatId,
             botId,
             displayName: senderName,
-            text: String(p.text || "正在处理…"),
+            text: String(p.text || msgText("working")),
             startedAt: Date.now(),
             updatedAt: Date.now(),
             cancelPhase: "idle",
@@ -1797,7 +1800,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         await completeLocalTurn(botId, chatId, triggerId);
         notifyIfInactive(chatId, senderName, msg.text);
         if (isMissingRemoteSessionReply(msg.text)) {
-          showToast("会话已失效，请使用回复中的重置按钮，确认后再手动发送原问题。");
+          showToast(msgText("sessionExpiredUseTheResetButtonIn"));
         }
         break;
       }
@@ -1861,7 +1864,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         if (!hasProgress) await completeLocalTurn(botId, chatId, triggerId);
         notifyIfInactive(chatId, senderName, msg.text);
         if (isMissingRemoteSessionReply(msg.text)) {
-          showToast("会话已失效，请使用回复中的重置按钮，确认后再手动发送原问题。");
+          showToast(msgText("sessionExpiredUseTheResetButtonIn"));
         }
         break;
       }
@@ -1884,7 +1887,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           createdAt: ev.created_at || new Date().toISOString(),
         };
         await appendAndPersistMessage(msg);
-        notifyIfInactive(chatId, senderName, att ? `[文件] ${att.name}` : "发送了一个文件");
+        notifyIfInactive(chatId, senderName, att ? msgText("file", att.name) : msgText("sentAFile"));
         break;
       }
       case "reaction": {
@@ -1935,9 +1938,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const req = requirements.value.find((r) => r.chatId === chatId);
     if (req) {
       const proj = projects.value.find((p) => p.id === req.projectId);
-      scopeLabel = `${proj?.name || "工作项目"} / ${req.title} · ${senderName}`;
+      scopeLabel = `${proj?.name || msgText("project")} / ${req.title} · ${senderName}`;
     }
-    const preview = (body || "").replace(/\s+/g, " ").trim().slice(0, 120) || "收到一条新回复";
+    const preview = (body || "").replace(/\s+/g, " ").trim().slice(0, 120) || msgText("newReply");
     void sendNativeNotification(scopeLabel, preview, () => {
       void navigateToChatId(chatId);
     });
@@ -1988,12 +1991,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         const result = typeof reader.result === "string" ? reader.result : "";
         const comma = result.indexOf(",");
         if (!result || comma < 0) {
-          reject(new Error("读取图片文件失败"));
+          reject(new Error(msgText("couldNotReadTheImage")));
           return;
         }
         resolve({ dataUrl: result, base64: result.slice(comma + 1) });
       };
-      reader.onerror = () => reject(new Error("读取图片文件失败"));
+      reader.onerror = () => reject(new Error(msgText("couldNotReadTheImage")));
       reader.readAsDataURL(file);
     });
   }
@@ -2174,17 +2177,17 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         if (showComposerTakeoverBar) {
           lockConflictNotice.value = { projectId: proj.id, holder: res.holder };
           showToast(
-            `项目「${proj.name}」正被「${res.holder.requirement_title}」占用写锁，请等待或手动强制接管。`,
+            msgText("projectIsLockedByWaitOrTake", proj.name, res.holder.requirement_title),
             4500,
           );
         } else {
           showToast(
-            `项目「${proj.name}」正被「${res.holder.requirement_title}」占用写锁，请等待当前写入完成后再试。`,
+            msgText("projectIsLockedByWaitForWrites", proj.name, res.holder.requirement_title),
             4500,
           );
         }
       } else {
-        showToast(`项目「${proj.name}」当前无法取得写锁，请稍后重试。`, 4500);
+        showToast(msgText("couldNotLockProjectTryAgainLater", proj.name), 4500);
       }
       return { ok: false };
     }
@@ -2211,7 +2214,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     opts: ApiTurnOptions | undefined,
     history: readonly ChatMessage[],
   ) {
-    if (!bot.api) throw new Error("目标模型不可用");
+    if (!bot.api) throw new Error(msgText("modelUnavailable"));
     const chatGid = resolveGroupIdForChat(chatId);
     const chatPrompt =
       chatSystemPrompts[chatId]?.trim() ||
@@ -2296,10 +2299,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       isOnline: (id) => ensureRuntime(id).status !== "offline" && ensureRuntime(id).status === "online",
       requireApiBot: true,
     });
-    if (!dispatchCheck.ok) return opts?.onFailure?.("目标不可用");
+    if (!dispatchCheck.ok) return opts?.onFailure?.(msgText("targetUnavailable"));
 
     const key = `${bot.id}:${chatId}`;
-    if (apiPending.has(key)) return opts?.onFailure?.("已有请求");
+    if (apiPending.has(key)) return opts?.onFailure?.(msgText("requestAlreadyPending"));
 
     const buildCheck = validateOpenCodeBuildContext({
       bot,
@@ -2308,9 +2311,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       projects: projects.value,
     });
     if (!buildCheck.ok) {
-      opts?.onFailure?.("项目不可写");
+      opts?.onFailure?.(msgText("projectIsReadOnly"));
       showToast(
-        `${bot.name} 可写模式（build）要求在已绑定项目目录的话题中使用，请先绑定目录或切回只读 plan 模式`,
+        msgText("requiresALinkedProjectFolderInBuild", bot.name),
         4500,
       );
       return;
@@ -2324,7 +2327,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       chatId,
       progressId: requestId,
       displayName: bot.name,
-      text: "正在等待模型回复…",
+      text: msgText("waitingForAReply"),
       streamingText: "",
       streamingReasoning: "",
       startedAt: Date.now(),
@@ -2340,7 +2343,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           false,
         );
         if (!lockGuard.ok) {
-          opts?.onFailure?.("无法取得写锁");
+          opts?.onFailure?.(msgText("couldNotAcquireTheWriteLock"));
           return;
         }
         releaseTurnWriteLock = lockGuard.release;
@@ -2369,7 +2372,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         plan.cutoffTargetMismatch ||
         !plan.turns.some((turn) => turn.role === "user")
       ) {
-        opts?.onFailure?.("原始问题已不可用");
+        opts?.onFailure?.(msgText("originalQuestionUnavailable"));
         return;
       }
       const turns = plan.turns;
@@ -2387,12 +2390,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         if (pendingReasoning) {
           prog.streamingReasoning = `${prog.streamingReasoning || ""}${pendingReasoning}`;
           pendingReasoning = "";
-          if (!prog.streamingText) prog.text = "正在深度思考…";
+          if (!prog.streamingText) prog.text = msgText("thinking");
         }
         if (pendingDelta) {
           prog.streamingText = `${prog.streamingText || ""}${pendingDelta}`;
           pendingDelta = "";
-          prog.text = "正在流式输出…";
+          prog.text = msgText("streamingReply");
         }
         prog.updatedAt = Date.now();
         flushedOnce = true;
@@ -2415,7 +2418,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             if (prog) {
               prog.streamingText = "";
               prog.streamingReasoning = "";
-              prog.text = chunk.statusText || "正在纯只读模式重新生成…";
+              prog.text = chunk.statusText || msgText("regeneratingInReadOnlyMode");
               prog.updatedAt = Date.now();
             }
             return;
@@ -2476,11 +2479,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             ? err.trim()
             : err instanceof Error && err.message.trim()
               ? err.message.trim()
-              : "模型请求失败";
+              : msgText("modelRequestFailed");
         if (opts?.onFailure) {
           opts.onFailure(detail);
         } else {
-          showToast(`${bot.name} 请求失败：${detail}`, 6000);
+          showToast(msgText("requestFailed", bot.name, detail), 6000);
         }
       }
     } finally {
@@ -2509,12 +2512,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     void cancelApiChat(requestId)
       .then(() => {
         if (!silent) {
-          showToast("已中断本地等待，远端服务可能仍在生成并产生费用", 4500);
+          showToast(msgText("stoppedWaitingLocallyRemoteGenerationMayContinue"), 4500);
         }
       })
       .catch(() => {
         if (!silent) {
-          showToast("已停止接收回复，远端请求可能仍在运行并产生费用", 4500);
+          showToast(msgText("stoppedReceivingRepliesTheRemoteRequestMay"), 4500);
         }
       });
   }
@@ -2576,7 +2579,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     if (explicitOrderIds?.some((id) => !onlineBots.some((bot) => bot.id === id))) {
       const missing = targetBots.filter((bot) => explicitSet?.has(bot.id) && !onlineBots.includes(bot));
-      showToast(`${missing.map((b) => b.name).join("、") || "所选 Bot"} 已离线或不可用，本次未发送`);
+      showToast(msgText("messageUnsentOfflineOrUnavailable", missing.map((b) => b.name).join(", ") || msgText("selectedBot")));
       return false;
     }
     const recipients = onlineBots.map(describeDispatchRecipient);
@@ -2585,14 +2588,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       JSON.stringify(confirmed.target) !== JSON.stringify(target) ||
       JSON.stringify(confirmed.recipients) !== JSON.stringify(recipients)
     )) {
-      showToast("会话或收件人已变更，请重新确认发送");
+      showToast(msgText("chatOrRecipientsChangedConfirmBeforeSending"));
       return false;
     }
     const activeQueue = sequentialQueues.get(target.chatId);
     for (const b of apiBots) {
       const rt = ensureRuntime(b.id);
       if (rt.status !== "online") {
-        showToast(rt.lastError || `请先启用并配置 ${b.name}`);
+        showToast(rt.lastError || msgText("enableAndConfigureFirst", b.name));
         return false;
       }
       if (
@@ -2603,11 +2606,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           queuedBotIds: activeQueue?.botIds,
         })
       ) {
-        showToast(`${b.name} 仍在回复或排队中，请稍候或先停止请求`);
+        showToast(msgText("isRespondingOrQueuedWaitOrStop", b.name));
         return false;
       }
       if (text.startsWith("/")) {
-        showToast("直连和 API Bot 不支持本机 /斜杠 指令（请使用顶部「新上下文」或「预设」按钮）");
+        showToast(msgText("directAndAPIBotsDoNotSupport"));
         return false;
       }
     }
@@ -2624,7 +2627,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       });
       if (!buildCheck.ok) {
         showToast(
-          `${b.name} 可写模式（build）要求在已绑定项目目录的话题中使用，请先绑定目录或切回只读 plan 模式`,
+          msgText("requiresALinkedProjectFolderInBuild", b.name),
           4500,
         );
         return false;
@@ -2634,8 +2637,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (onlineBots.length === 0) {
       showToast(
         !privateChat && targetBots.some((b) => b.api)
-          ? "请使用 @点名或在输入框上方勾选要回复的 Bot"
-          : "当前会话没有在线的 Bot，请检查连接。",
+          ? msgText("mentionABotWithOrSelectOne")
+          : msgText("noBotsOnlineInThisChatCheck"),
       );
       return false;
     }
@@ -2648,17 +2651,17 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (effectiveDispatchMode === "sequential" && localBots.some((b) =>
       pendingLocalTriggerIds.has(`${b.id}:${target.chatId}`) ||
       writeLockCoordinator.hasRunningLocalTask(target.chatId, b.id))) {
-      showToast("本地 Bot 尚有任务未结束，请等待后再顺序发送");
+      showToast(msgText("waitForLocalBotTasksToFinish"));
       return false;
     }
     if (activeQueue) {
       if (effectiveDispatchMode === "sequential") {
-        showToast("当前话题已有串行任务正在执行，请等待完成或先停止当前队列");
+        showToast(msgText("aSequenceIsRunningInThisTopic"));
         return false;
       }
       const busyBot = onlineBots.find((b) => activeQueue.botIds.has(b.id) || activeQueue.localTurn?.botId === b.id);
       if (busyBot) {
-        showToast(`${busyBot.name} 仍在排队中，请等待当前队列完成或先停止`);
+        showToast(msgText("isQueuedWaitOrStopTheQueue", busyBot.name));
         return false;
       }
     }
@@ -2673,7 +2676,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         onlineBots.map((b) => b.id),
       );
       if (!reservedQueue) {
-        showToast("当前话题已有串行任务正在执行，请等待完成或先停止当前队列");
+        showToast(msgText("aSequenceIsRunningInThisTopic"));
         return false;
       }
     }
@@ -2692,7 +2695,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         for (const f of stagedFiles) {
           if (isSupportedImageFile(f.type)) {
             if (f.size > 4 * 1024 * 1024) {
-              showToast(`图片 ${f.name} 超过 4MB 上限`);
+              showToast(msgText("imageExceeds4MB", f.name));
               return false;
             }
             const nonCodexDirect = apiBots.find(
@@ -2700,7 +2703,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             );
             if (nonCodexDirect) {
               showToast(
-                `目前直连 CLI 仅 Codex 支持原生图片附件，请取消勾选 ${nonCodexDirect.name} 或改用视觉 API`,
+                msgText("onlyCodexSupportsNativeImagesInDirect", nonCodexDirect.name),
               );
               return false;
             }
@@ -2711,7 +2714,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
               continue;
             }
             if (apiImages.length >= 3) {
-              showToast("单次最多附带 3 张图片");
+              showToast(msgText("attachUpTo3ImagesPerMessage"));
               return false;
             }
             seenImageKeys.add(imgKey);
@@ -2726,7 +2729,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             });
           } else if (isSupportedTextFile(f.name, f.type)) {
             if (f.size > 128 * 1024) {
-              showToast(`文本/代码附件 ${f.name} 超过 128KB 上限`);
+              showToast(msgText("textOrCodeAttachmentExceeds128KB", f.name));
               return false;
             }
             const content = await f.text();
@@ -2739,7 +2742,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             seenTextContents.add(content);
             apiTextBlocks.push(buildAttachmentTextBlock(f.name, content));
           } else {
-            showToast(`直连和 API Bot 暂不支持二进制文件 ${f.name}（仅支持图片或文本/代码/日志）`);
+            showToast(msgText("binaryFileIsUnsupportedDirectAndAPI", f.name));
             return false;
           }
         }
@@ -2747,7 +2750,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         const projectWorkDir =
           target.kind === "requirement" ? workDirAtSend : "";
         if (incomingProjectFiles.length > 0 && !projectWorkDir) {
-          showToast("当前项目未绑定工作目录，无法读取项目文件");
+          showToast(msgText("linkAProjectFolderBeforeReadingFiles"));
           return false;
         }
         if (projectWorkDir) {
@@ -2782,7 +2785,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
                 );
                 if (nonCodexDirect) {
                   showToast(
-                    `目前直连 CLI 仅 Codex 支持原生图片附件，请取消勾选 ${nonCodexDirect.name} 或改用视觉 API`,
+                    msgText("onlyCodexSupportsNativeImagesInDirect", nonCodexDirect.name),
                   );
                   return false;
                 }
@@ -2792,7 +2795,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
                   continue;
                 }
                 if (apiImages.length >= 3) {
-                  showToast("单次最多附带 3 张图片");
+                  showToast(msgText("attachUpTo3ImagesPerMessage"));
                   return false;
                 }
                 seenImageKeys.add(imgKey);
@@ -2830,8 +2833,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
                   ? err
                   : err instanceof Error
                     ? err.message
-                    : "读取项目文件失败";
-              if (!cand.explicit && msg.includes("在项目目录中未找到文件")) {
+                    : msgText("couldNotReadTheProjectFile");
+              if (!cand.explicit && err instanceof ProjectFileMissing) {
                 continue;
               }
               showToast(msg, 4500);
@@ -2841,7 +2844,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         }
 
         if (skippedDuplicateCount > 0) {
-          showToast(`已自动去重 ${skippedDuplicateCount} 份重复文档/图片`, 2200);
+          showToast(msgText("skippedDuplicateDocumentsOrImages", skippedDuplicateCount), 2200);
         }
       }
 
@@ -2902,7 +2905,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           req.chatId !== target.chatId ||
           req.groupId !== target.groupId
         ) {
-          showToast("话题与项目不匹配，请重新选择话题");
+          showToast(msgText("topicAndProjectDoNotMatchSelect"));
           return false;
         }
         if (localBots.length) {
@@ -2910,7 +2913,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             writeLockCoordinator.hasRunningLocalTask(target.chatId, bot.id),
           );
           if (proj.writeDirs.length && busyBot) {
-            showToast(`${busyBot.name} 仍在执行任务，请等待完成后再发送`);
+            showToast(msgText("waitForToFinishBeforeSending", busyBot.name));
             return false;
           }
           const syncRes = await syncRequirementContextDetailed(
@@ -2919,9 +2922,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           );
           if (!syncRes.ok) {
             const failedHint =
-              syncRes.failedBotNames.length > 0 ? `（${syncRes.failedBotNames.join("、")}）` : "";
+              syncRes.failedBotNames.length > 0 ? ` (${syncRes.failedBotNames.join(", ")})` : "";
             showToast(
-              `项目上下文同步失败${failedHint}，请检查 Bot 连接与目录设置。消息未发送。`,
+              msgText("projectContextSyncFailedCheckTheBot", failedHint),
               4500,
             );
             return false;
@@ -2995,7 +2998,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           apiRecipients: apiBots.length ? apiBots.map((b) => b.id) : undefined,
           chatId: target.chatId,
           senderType: "user",
-          senderName: "你",
+          senderName: msgText("you"),
           text: combinedText,
           replyTo: replyQuote,
           attachments: displayAttachments,
@@ -3007,7 +3010,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           await sendLockGuard.release();
         }
         showToast(
-          err instanceof Error ? err.message : "附件上传或消息保存失败，消息未发送。",
+          err instanceof Error ? err.message : msgText("attachmentUploadOrMessageStorageFailedMessage"),
           4500,
         );
         return false;
@@ -3018,7 +3021,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         if (!failures.size) return;
         const details = onlineBots.filter((b) => failures.has(b.id))
           .map((b) => `${b.name}（${failures.get(b.id)}）`);
-        showToast(`未完成：${details.join("、")}。请仅重试失败的 Bot。`, 6000);
+        showToast(msgText("incompleteRetryOnlyTheFailedBots", details.join(", ")), 6000);
       };
 
       if (effectiveDispatchMode === "sequential") {
@@ -3064,7 +3067,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             chatId: target.chatId,
             progressId: createId("queue"),
             displayName: qBot.name,
-            text: `排队中（第 ${idx + 1} / ${totalCount} 位，等待前序 AI 回复）`,
+            text: msgText("queuedOfWaitingForEarlierReplies", idx + 1, totalCount),
             streamingText: "",
             streamingReasoning: "",
             startedAt: queueBaseNow + idx,
@@ -3076,11 +3079,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         const dispatchBot = async (bot: BotConfig) => {
           if (bot.api) {
             const prepared = snapshots.get(bot.id);
-            if (!prepared) throw new Error("目标类型已变更");
+            if (!prepared) throw new Error(msgText("targetTypeChanged"));
             const queuedBot = queuedBots.get(bot.id);
             if (!queuedBot?.api || queuedBot.api.provider !== bot.api.provider ||
                 queuedBot.api.directMode !== bot.api.directMode || queuedBot.api.baseUrl !== bot.api.baseUrl) {
-              throw new Error("模型连接或写入模式已变更，请重新发送");
+              throw new Error(msgText("modelConnectionOrWriteModeChangedSend"));
             }
             await runApiTurn(queuedBot, target.chatId, {
               ...turnOptions, prepared, queue: queueState,
@@ -3092,11 +3095,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             return;
           }
           const conn = connections.get(bot.id);
-          if (!conn) throw new Error("Bot 已断开连接");
+          if (!conn) throw new Error(msgText("botDisconnected"));
           const rollback = localNeedsLock
             ? writeLockCoordinator.markLocalBotPending(target.chatId, bot.id)
             : undefined;
-          if (rollback === null) throw new Error("Bot 仍在执行任务，请稍后再试");
+          if (rollback === null) throw new Error(msgText("botIsBusyTryAgainLater"));
           const done = waitForLocalTurn(queueState, bot.id, messageId);
           enqueueLocalTriggerId(bot.id, target.chatId, messageId);
           try {
@@ -3104,14 +3107,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
               chat_id: target.chatId,
               message_id: messageId,
               idempotency_key: `send:${target.chatId}:${messageId}:${bot.id}`,
-              sender_name: "你",
+              sender_name: msgText("you"),
               is_group: !privateChat,
               text,
               reply_to_text: replyQuote?.excerpt,
               mentions: effectiveMentions,
               attachment_ids: attachmentsByBot.get(bot.id),
             });
-            if (!receipt.accepted && !receipt.duplicate) throw new Error("Bot 未接收消息");
+            if (!receipt.accepted && !receipt.duplicate) throw new Error(msgText("botDidNotAcceptTheMessage"));
           } catch (err) {
             removeQueuedLocalTriggerId(bot.id, target.chatId, messageId);
             rollback?.();
@@ -3121,7 +3124,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           const timer = window.setTimeout(() => {
             queueState.cancelled = true;
             queueState.localTurn?.finish();
-            showToast(`${bot.name} 未返回完成事件，已停止队列，请确认远端任务状态`, 6000);
+            showToast(msgText("queueStoppedDidNotSignalCompletionCheck", bot.name), 6000);
           }, 10 * 60_000);
           try {
             await done;
@@ -3152,7 +3155,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
                 delete progressByKey[bKey];
               }
               if (!wasStillQueued || apiPending.has(bKey)) {
-                failures.set(bot.id, "已移出队列或忙碌");
+                failures.set(bot.id, msgText("removedFromQueueOrBusy"));
                 continue;
               }
               const liveBot = resolveLiveDispatchableBot({
@@ -3168,14 +3171,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
                 isOnline: (id) => ensureRuntime(id).status === "online",
               });
               if (!liveBot || Boolean(liveBot.api) !== snapshots.has(bot.id)) {
-                failures.set(bot.id, "目标已变更或离线");
+                failures.set(bot.id, msgText("targetChangedOrOffline"));
                 reportFailures();
                 continue;
               }
               try {
                 await dispatchBot(liveBot);
               } catch {
-                failures.set(bot.id, "发送失败，请检查连接和配置");
+                failures.set(bot.id, msgText("sendFailedCheckConnectionAndSettings"));
                 reportFailures();
               }
             }
@@ -3206,30 +3209,30 @@ export const useWorkbenchStore = defineStore("workbench", () => {
               overridePeerPolicy: opts?.overridePeerPolicy,
               cutoffMessageId: localMsg.id,
               onFailure: (reason) => failures.set(bot.id, reason),
-            }).catch(() => { failures.set(bot.id, "请求异常"); });
+            }).catch(() => { failures.set(bot.id, msgText("requestError")); });
             trackedApiPromises.push(runPromise);
             return;
           }
           const conn = connections.get(bot.id);
-          if (!conn) throw new Error("Bot 已断开连接");
+          if (!conn) throw new Error(msgText("botDisconnected"));
           const rollback = localNeedsLock
             ? writeLockCoordinator.markLocalBotPending(target.chatId, bot.id)
             : undefined;
-          if (rollback === null) throw new Error("Bot 仍在执行任务，请稍后再试");
+          if (rollback === null) throw new Error(msgText("botIsBusyTryAgainLater"));
           enqueueLocalTriggerId(bot.id, target.chatId, messageId);
           try {
             const receipt = await conn.sendMessage({
               chat_id: target.chatId,
               message_id: messageId,
               idempotency_key: `send:${target.chatId}:${messageId}:${bot.id}`,
-              sender_name: "你",
+              sender_name: msgText("you"),
               is_group: !privateChat,
               text,
               reply_to_text: replyQuote?.excerpt,
               mentions: effectiveMentions,
               attachment_ids: attachmentsByBot.get(bot.id),
             });
-            if (!receipt.accepted && !receipt.duplicate) throw new Error("Bot 未接收消息");
+            if (!receipt.accepted && !receipt.duplicate) throw new Error(msgText("botDidNotAcceptTheMessage"));
           } catch (err) {
             removeQueuedLocalTriggerId(bot.id, target.chatId, messageId);
             rollback?.();
@@ -3252,7 +3255,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       results.forEach((result, index) => {
         if (result.status === "rejected") {
           const bot = onlineBots[index];
-          failures.set(bot.id, connections.has(bot.id) ? "本地发送失败或忙碌" : "连接已断开");
+          failures.set(bot.id, connections.has(bot.id) ? msgText("localSendFailedOrBotBusy") : msgText("disconnected"));
         }
       });
       reportFailures();
@@ -3288,29 +3291,29 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
     if (!dispatchCheck.ok) {
       if (dispatchCheck.reason === "not_member") {
-        showToast("该 Bot 已不在当前群组中，无法执行历史按钮操作。");
+        showToast(msgText("thisButtonIsUnavailableBecauseTheBot"));
       } else if (
         dispatchCheck.reason === "chat_dead" ||
         dispatchCheck.reason === "invalid_topic_context"
       ) {
-        showToast("关联的项目或话题已失效，无法执行该按钮操作。");
+        showToast(msgText("thisButtonIsUnavailableBecauseTheProject"));
       } else if (dispatchCheck.reason === "offline") {
-        showToast("该按钮对应的 Bot 当前离线，无法执行。");
+        showToast(msgText("theBotForThisButtonIsOffline"));
       } else {
-        showToast("该按钮对应的 Bot 当前不可用，无法执行。");
+        showToast(msgText("theBotForThisButtonIsUnavailable"));
       }
       return;
     }
 
     const conn = connections.get(msg.botId);
     if (!conn) {
-      showToast("该按钮对应的 Bot 当前离线，无法执行。");
+      showToast(msgText("theBotForThisButtonIsOffline"));
       return;
     }
 
     const queue = sequentialQueues.get(msg.chatId);
     if (queue?.localTurn?.botId === msg.botId || queue?.botIds.has(msg.botId)) {
-      showToast("该 Bot 正在执行顺序任务，请稍后再试");
+      showToast(msgText("botIsRunningASequenceTryAgain"));
       return;
     }
     pendingButtonKeys[guardKey] = true;
@@ -3323,7 +3326,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         needsWriteLock = proj.writeDirs.length > 0;
         if (needsWriteLock) {
           if (writeLockCoordinator.hasRunningLocalTask(msg.chatId, msg.botId)) {
-            showToast("Bot 仍在执行任务，请稍后再试");
+            showToast(msgText("botIsBusyTryAgainLater"));
             return;
           }
           const acquiredGuard = await acquireManagedWriteLock(proj, req, false, false);
@@ -3335,9 +3338,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         const syncRes = await syncRequirementContextDetailed(req.id, [msg.botId]);
         if (!syncRes.ok) {
           const failedHint =
-            syncRes.failedBotNames.length > 0 ? `（${syncRes.failedBotNames.join("、")}）` : "";
+            syncRes.failedBotNames.length > 0 ? ` (${syncRes.failedBotNames.join(", ")})` : "";
           showToast(
-            `项目上下文同步失败${failedHint}，请检查 Bot 连接与目录设置。按钮操作未执行。`,
+            msgText("projectContextSyncFailedCheckTheConnection", failedHint),
             4500,
           );
           return;
@@ -3350,7 +3353,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         ? writeLockCoordinator.markLocalBotPending(msg.chatId, msg.botId)
         : undefined;
       if (rollback === null) {
-        showToast("Bot 仍在执行任务，请稍后再试");
+        showToast(msgText("botIsBusyTryAgainLater"));
         return;
       }
       try {
@@ -3358,18 +3361,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           chat_id: msg.chatId,
           message_id: createId("cb"),
           idempotency_key: idemKey,
-          sender_name: "你",
+          sender_name: msgText("you"),
           is_group: isGroup,
           text: btn.command,
           direct_bot_callback: true,
         });
-        if (!receipt.accepted && !receipt.duplicate) throw new Error("Bot 未接收按钮操作");
+        if (!receipt.accepted && !receipt.duplicate) throw new Error(msgText("botDidNotAcceptTheAction"));
       } catch (err) {
         rollback?.();
         throw err;
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "按钮回调失败");
+      showToast(err instanceof Error ? err.message : msgText("buttonActionFailed"));
     } finally {
       if (buttonLockRelease) {
         await buttonLockRelease();
@@ -3435,7 +3438,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     );
     if (forceClearedOfflineLocal) {
       await maybeReleaseProjectLock(target.chatId);
-      showToast("已强制解除离线 Bot 的本地写锁等待，继续操作前请确认远端进程已停止写入。", 5500);
+      showToast(msgText("releasedTheOfflineBotSLocalLock"), 5500);
     }
   }
 
@@ -3463,7 +3466,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const results = await Promise.allSettled(
       onlineBots.map((b) => {
         const conn = connections.get(b.id);
-        if (!conn) return Promise.reject(new Error("Bot 已断开连接"));
+        if (!conn) return Promise.reject(new Error(msgText("botDisconnected")));
         return conn.syncContext(req.chatId, {
           project_id: proj.id,
           project_name: proj.name,
@@ -3524,7 +3527,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       discovered = await discoverLocalBots();
     } catch (err) {
       if (!silent) {
-        showToast(`❌ 扫描本机实例失败：${err instanceof Error ? err.message : "读取清单异常"}`);
+        showToast(msgText("localScanFailed", err instanceof Error ? err.message : msgText("couldNotReadTheManifest")));
       }
       return { added: 0, updated: 0, total: 0 };
     }
@@ -3533,8 +3536,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       if (!silent) {
         showToast(
           isTauriRuntime()
-            ? "未在本地发现已部署的 agent-bot 实例（instances.json 暂不存在或为空）"
-            : "浏览器预览模式无法读取本机 instances.json，请在 Tauri 桌面端中使用。",
+            ? msgText("noLocalAgentBotInstancesFoundInstances")
+            : msgText("useTheDesktopAppToReadLocal"),
         );
       }
       return { added: 0, updated: 0, total: 0 };
@@ -3627,14 +3630,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (!silent) {
       if (added > 0 || updated > 0) {
         showToast(
-          `✅ 已同步本机 Bot：新增 ${added} 个，更新 ${updated} 个（共发现 ${discovered.length} 个实例）`,
+          msgText("localBotsAddedUpdatedInstancesFound", added, updated, discovered.length),
           3800,
         );
       } else {
-        showToast(`✅ 本机 ${discovered.length} 个托管实例配置均已是最新状态`);
+        showToast(msgText("allManagedLocalInstancesAreUpTo", discovered.length));
       }
     } else if (added > 0) {
-      showToast(`✨ 已自动发现并接入 ${added} 个本机 agent-bot 实例`, 3600);
+      showToast(msgText("connectedToNewlyDiscoveredLocalAgentBot", added), 3600);
     }
 
     return { added, updated, total: discovered.length };
@@ -3657,7 +3660,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const bot = bots.value.find((b) => b.id === botId);
     if (!bot) return false;
     if (!bot.exePath || !bot.dir) {
-      showToast("该实例未关联本机可执行文件路径，请先点击“扫描本机”同步清单。");
+      showToast(msgText("executablePathMissingScanLocalInstancesFirst"));
       return false;
     }
     try {
@@ -3670,10 +3673,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       rt.status = "connecting";
       rt.lastError = undefined;
       scheduleReconnectProbes(bot.id, [450, 1200, 2400, 4200]);
-      showToast(`▶ 已在后台无窗口启动「${bot.name}」，正在建立连接…`);
+      showToast(msgText("startedInTheBackgroundConnecting", bot.name));
       return true;
     } catch (err) {
-      showToast(`❌ 启动失败：${err instanceof Error ? err.message : "拉起进程异常"}`, 4200);
+      showToast(msgText("startFailed", err instanceof Error ? err.message : msgText("couldNotStartProcess")), 4200);
       return false;
     }
   }
@@ -3684,10 +3687,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     try {
       await shutdownBot(bot);
       connections.get(bot.id)?.disconnect(true);
-      showToast(`⏹ 已通知「${bot.name}」安全刷盘并停止运行`);
+      showToast(msgText("askedToSaveAndStop", bot.name));
       return true;
     } catch (err) {
-      showToast(`❌ 停止失败：${err instanceof Error ? err.message : "请求异常"}`, 4200);
+      showToast(msgText("stopFailed", err instanceof Error ? err.message : msgText("requestError")), 4200);
       return false;
     }
   }
@@ -3701,10 +3704,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const rt = ensureRuntime(bot.id);
       rt.status = "connecting";
       scheduleReconnectProbes(bot.id, [650, 1600, 3200]);
-      showToast(`🔄 正在平滑重启「${bot.name}」…`);
+      showToast(msgText("restarting", bot.name));
       return true;
     } catch (err) {
-      showToast(`❌ 重启失败：${err instanceof Error ? err.message : "请求异常"}`, 4200);
+      showToast(msgText("restartFailed", err instanceof Error ? err.message : msgText("requestError")), 4200);
       return false;
     }
   }
@@ -3712,24 +3715,24 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function setManagedBotAutostart(botId: string, enable: boolean): Promise<boolean> {
     const bot = bots.value.find((b) => b.id === botId);
     if (!bot || !bot.exePath || !bot.dir) {
-      showToast("该实例未关联本机可执行文件路径，无法设置开机自启动。");
+      showToast(msgText("cannotEnableStartupWithoutALocalExecutable"));
       return false;
     }
     try {
       const actual = await setLocalBotAutostart(bot.exePath, bot.dir, enable);
       bot.autoStart = actual;
       await saveState();
-      showToast(actual ? `✅ 已开启「${bot.name}」开机无窗口自启动` : `已关闭「${bot.name}」开机自启动`);
+      showToast(actual ? msgText("willStartInTheBackgroundAtLogin", bot.name) : msgText("disabledStartupFor", bot.name));
       return true;
     } catch (err) {
-      showToast(`❌ 设置开机自启动失败：${err instanceof Error ? err.message : "执行异常"}`, 4500);
+      showToast(msgText("couldNotChangeStartupSettings", err instanceof Error ? err.message : msgText("operationFailed")), 4500);
       return false;
     }
   }
 
   async function checkManagedBotUpgrade(botId: string): Promise<BotUpgradeCheckInfo> {
     const bot = bots.value.find((b) => b.id === botId);
-    if (!bot) throw new Error("未找到对应 Bot 实例");
+    if (!bot) throw new Error(msgText("botInstanceNotFound"));
     return checkBotUpgrade(bot);
   }
 
@@ -3739,10 +3742,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     expectedTag = "",
   ): Promise<BotUpgradeRunInfo> {
     const bot = bots.value.find((b) => b.id === botId);
-    if (!bot) throw new Error("未找到对应 Bot 实例");
+    if (!bot) throw new Error(msgText("botInstanceNotFound"));
     const res = await runBotUpgrade(bot, target, expectedTag);
     if (res.restarting) {
-      showToast("Bot 正在重启，重新连接后请核对版本", 4500);
+      showToast(msgText("botRestartingVerifyTheVersionAfterReconnecting"), 4500);
       connections.get(bot.id)?.disconnect(false);
       ensureRuntime(bot.id).status = "connecting";
       scheduleReconnectProbes(bot.id, [900, 2200, 4200, 6500]);
@@ -3753,7 +3756,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function fetchManagedBotLog(botId: string, tailBytes = 32768): Promise<string> {
     const bot = bots.value.find((b) => b.id === botId);
     if (!bot || !bot.logPath) {
-      throw new Error("该实例未登记本地日志路径（log_path）");
+      throw new Error(msgText("noLocalLogPathRegisteredForThis"));
     }
     return readLocalBotLog(bot.logPath, tailBytes);
   }
@@ -3869,7 +3872,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (!pending) return;
     pendingExternalSend.value = null;
     if (pending.chatId && pending.chatId !== activeChatId.value) {
-      showToast("当前会话已切换，已取消发送");
+      showToast(msgText("chatChangedSendingCanceled"));
       return;
     }
     if (rememberBots && pending.firstTimeBots.length > 0) {
@@ -3879,7 +3882,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       await saveState();
     }
     if (pending.chatId && pending.chatId !== activeChatId.value) {
-      showToast("当前会话已切换，已取消发送");
+      showToast(msgText("chatChangedSendingCanceled"));
       return;
     }
     if (pending.customAction) {
@@ -3917,11 +3920,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       kind: "context_divider",
       chatId: cid,
       senderType: "system",
-      senderName: "系统",
-      text: "已开启新上下文（以上历史不再发送给模型）",
+      senderName: msgText("system"),
+      text: msgText("contextDivider"),
       createdAt: new Date().toISOString(),
     });
-    showToast("🧹 已开启新上下文，之后提问不会再携带上方历史");
+    showToast(msgText("newContextStartedEarlierMessagesExcluded"));
   }
 
   async function toggleMessagePin(chatId: string, msgId: string): Promise<void> {
@@ -3932,7 +3935,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     msg.pinned = !msg.pinned;
     msg.updatedAt = new Date().toISOString();
     await persistPatch(captureSyncSpace(), msg, { pinned: msg.pinned, updatedAt: msg.updatedAt });
-    showToast(msg.pinned ? "📌 已置顶该消息" : "↩ 已取消置顶");
+    showToast(msg.pinned ? msgText("messagePinned") : msgText("messageUnpinned"));
   }
 
   function openConsolidatePinnedToBg(chatId: string, singleMsgId?: string): void {
@@ -3941,11 +3944,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       ? list.filter((m) => m.id === singleMsgId)
       : list.filter((m) => Boolean(m.pinned));
     if (pinned.length === 0) {
-      showToast("当前话题暂无可沉淀的置顶消息");
+      showToast(msgText("noPinnedMessagesInThisTopic"));
       return;
     }
     const req = requirements.value.find((r) => r.chatId === chatId);
-    const md = buildPinnedSummaryMarkdown(req?.title || "当前话题", pinned);
+    const md = buildPinnedSummaryMarkdown(req?.title || msgText("currentTopic"), pinned);
     if (!md) return;
     openAppendToProjectBg(chatId, md);
   }
@@ -3953,7 +3956,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function forkTopicFromMessage(chatId: string, msgId: string): Promise<RequirementItem | null> {
     const srcReq = requirements.value.find((r) => r.chatId === chatId);
     if (!srcReq) {
-      showToast("仅项目话题内支持从历史消息创建分支");
+      showToast(msgText("onlyProjectTopicsSupportBranchingFromHistory"));
       return null;
     }
     const history = messagesByChat[chatId] || (await loadMessagesForChat(chatId, 500));
@@ -3962,14 +3965,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const newChatId = requirementChatId(srcReq.groupId, srcReq.projectId, newReqId);
     const cloned = buildForkedTopicMessages(history, msgId, newChatId, (p) => createId(p || "msg"));
     if (!cloned || cloned.length === 0) {
-      showToast("未找到分支起点消息");
+      showToast(msgText("branchStartingMessageNotFound"));
       return null;
     }
 
     const siblings = requirements.value
       .filter((r) => r.projectId === srcReq.projectId)
       .map((r) => r.title);
-    const title = dedupeTitle(`${srcReq.title} (分支)`, siblings);
+    const title = dedupeTitle(msgText("branch", srcReq.title), siblings);
     const forkedReq: RequirementItem = {
       id: newReqId,
       projectId: srcReq.projectId,
@@ -4010,7 +4013,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await saveState();
     scheduleSyncPush();
     await selectRequirement(forkedReq.id);
-    showToast(`🌿 已创建分支话题「${title}」（继承 ${cloned.length} 条对话）`, 3200);
+    showToast(msgText("createdBranchWithMessages", title, cloned.length), 3200);
     return forkedReq;
   }
 
@@ -4025,7 +4028,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (msg.excludeFromContext) {
       cancelQueuedBotsIfTriggerDeleted(chatId, new Set([msg.id]));
     }
-    showToast(msg.excludeFromContext ? "🚫 该消息已排除出上下文" : "↩ 该消息已恢复带入上下文");
+    showToast(msg.excludeFromContext ? msgText("messageExcludedFromContext") : msgText("messageRestoredToContext"));
   }
 
   async function setMessagesExcludeFromContext(
@@ -4053,7 +4056,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         cancelQueuedBotsIfTriggerDeleted(chatId, idSet);
       }
       showToast(
-        exclude ? `🚫 已批量排除 ${changed} 条消息出上下文` : `↩ 已批量恢复 ${changed} 条消息到上下文`,
+        exclude ? msgText("excludedMessagesFromContext", changed) : msgText("restoredMessagesToContext", changed),
       );
     }
   }
@@ -4062,7 +4065,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const cid = opts?.chatId || activeChatId.value;
     if (!cid) return;
     if (meetingReportPending[cid]) {
-      showToast("当前话题正在生成会议报告，请在对话区查看进度或点击中断");
+      showToast(msgText("reportInProgressCheckProgressOrStop"));
       return;
     }
     meetingReportModalState.value = {
@@ -4091,7 +4094,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }): Promise<{ ok: boolean; pendingConfirm?: boolean }> {
     const spaceKey = captureSyncSpace();
     if (meetingReportPending[params.chatId]) {
-      showToast("当前话题正在生成会议报告，请稍候或先中断当前任务");
+      showToast(msgText("reportInProgressWaitOrInterruptThe"));
       return { ok: false };
     }
     const dispatchCheck = validateChatDispatchTarget({
@@ -4106,26 +4109,26 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
     if (!dispatchCheck.ok) {
       if (dispatchCheck.reason === "wrong_bot_kind") {
-        showToast("请选择一个直连 CLI 或 API Bot 作为执笔 AI");
+        showToast(msgText("chooseADirectCLIOrAPIBot"));
       } else if (dispatchCheck.reason === "not_member") {
-        showToast("所选执笔 Bot 已不在当前群组中");
+        showToast(msgText("theSelectedWriterLeftTheGroup"));
       } else if (
         dispatchCheck.reason === "chat_dead" ||
         dispatchCheck.reason === "invalid_topic_context"
       ) {
-        showToast("当前话题或关联项目已失效，无法生成会议报告");
+        showToast(msgText("cannotGenerateTheReportTopicOrProject"));
       } else if (dispatchCheck.reason === "offline" && dispatchCheck.bot) {
         const rt = ensureRuntime(dispatchCheck.bot.id);
-        showToast(rt.lastError || `请先启用并检查 ${dispatchCheck.bot.name} 状态`);
+        showToast(rt.lastError || msgText("enableAndCheckItsStatusFirst", dispatchCheck.bot.name));
       } else {
-        showToast("所选执笔 Bot 不可用或已停用");
+        showToast(msgText("selectedWriterUnavailableOrDisabled"));
       }
       return { ok: false };
     }
     const writerBot = dispatchCheck.bot;
     const writerApi = writerBot.api;
     if (!writerApi) {
-      showToast("请选择一个直连 CLI 或 API Bot 作为执笔 AI");
+      showToast(msgText("chooseADirectCLIOrAPIBot"));
       return { ok: false };
     }
 
@@ -4143,7 +4146,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     );
 
     if (targetMsgs.length === 0 && !anchorSummary) {
-      showToast("当前阶段暂无可汇总的有效对话记录");
+      showToast(msgText("noEligibleMessagesToSummarize"));
       return { ok: false };
     }
 
@@ -4156,11 +4159,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     );
     const firstTime = !externalSendAckBotIds.value.includes(writerBot.id);
     if (!params.confirmedExternal && (otherBotNames.length > 0 || firstTime)) {
-      const modeLabel = params.mode === "compact" ? "极简压缩摘要" : "6 段式会议报告";
+      const modeLabel = params.mode === "compact" ? msgText("compactSummary") : msgText("sixSectionReport");
       const peerNote =
         otherBotNames.length > 0
-          ? `包含来自 ${otherBotNames.join("、")} 的回复，将发送给 ${writerBot.name} 生成${modeLabel}。`
-          : `将本话题 ${targetMsgs.length} 条记录发送给 ${writerBot.name} 生成${modeLabel}。`;
+          ? msgText("repliesFromWillBeSentToFor", otherBotNames.join(", "), writerBot.name, modeLabel)
+          : msgText("sendMessagesFromThisTopicToFor", targetMsgs.length, writerBot.name, modeLabel);
       pendingExternalSend.value = {
         chatId: params.chatId,
         isGroup: !params.chatId.startsWith("dm:"),
@@ -4170,8 +4173,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         bots: [writerBot],
         firstTimeBots: firstTime ? [writerBot] : [],
         customAction: {
-          title: "📋 生成会议报告 / 阶段汇总外发确认",
-          summaryText: `${peerNote} 请确认内容不含敏感凭据或私有密钥。`,
+          title: msgText("confirmSendingDataForAReportOr"),
+          summaryText: msgText("verifyThatTheContentContainsNoCredentials", peerNote),
           run: async () => {
             await generateMeetingReport({ ...params, confirmedExternal: true });
           },
@@ -4190,7 +4193,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     const prompt = buildMeetingReportPrompt({
       mode: params.mode,
-      topicTitle: req?.title || "当前话题",
+      topicTitle: req?.title || msgText("currentTopic"),
       previousAnchorSummary: idFilter ? undefined : anchorSummary,
       messages: targetMsgs,
     });
@@ -4198,8 +4201,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const requestId = createId("report");
     const reportKey = `report:${params.chatId}`;
     const isCompact = params.mode === "compact";
-    const taskTitle = isCompact ? "🗜 压缩摘要" : "📋 会议报告";
-    const initialStatus = `正在提炼 ${targetMsgs.length} 条消息，生成${isCompact ? "压缩摘要" : "会议报告"}…`;
+    const taskTitle = isCompact ? msgText("summaryTitle") : msgText("meetingReport");
+    const initialStatus = msgText("summarizingMessagesForA", targetMsgs.length, isCompact ? msgText("summary") : msgText("reportLabel"));
 
     if (meetingReportModalState.value?.chatId === params.chatId) {
       meetingReportModalState.value = null;
@@ -4236,13 +4239,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         prog.streamingReasoning = `${prog.streamingReasoning || ""}${pendingReasoning}`;
         pendingReasoning = "";
         if (!prog.streamingText) {
-          prog.text = `正在整理${isCompact ? "压缩摘要" : "会议报告"}（深度思考中…）`;
+          prog.text = msgText("preparingThinking", isCompact ? msgText("summary") : msgText("reportLabel"));
         }
       }
       if (pendingDelta) {
         prog.streamingText = `${prog.streamingText || ""}${pendingDelta}`;
         pendingDelta = "";
-        prog.text = `正在流式生成${isCompact ? "压缩摘要" : "会议报告"}…`;
+        prog.text = msgText("streaming", isCompact ? msgText("summary") : msgText("reportLabel"));
       }
       prog.updatedAt = Date.now();
       flushedOnce = true;
@@ -4267,7 +4270,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             if (prog) {
               prog.streamingText = "";
               prog.streamingReasoning = "";
-              prog.text = chunk.statusText || "正在纯只读模式重新生成报告…";
+              prog.text = chunk.statusText || msgText("regeneratingTheReportInReadOnlyMode");
               prog.updatedAt = Date.now();
             }
             return;
@@ -4303,7 +4306,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
       const summary = result.content.trim();
       if (!summary) {
-        showToast("生成结果为空，请重试或更换模型");
+        showToast(msgText("emptyResultRetryOrChooseAnotherModel"));
         return { ok: false };
       }
 
@@ -4325,8 +4328,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         kind: "context_divider",
         chatId: params.chatId,
         senderType: "system",
-        senderName: "系统",
-        text: `${isCompact ? "压缩摘要" : "会议报告"}（涵盖 ${targetMsgs.length} 条消息）`,
+        senderName: msgText("system"),
+        text: msgText("messages", isCompact ? msgText("summary") : msgText("reportLabel"), targetMsgs.length),
         summary,
         summaryMode: params.mode,
         useAsContextAnchor: params.useAsAnchor,
@@ -4355,15 +4358,15 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       });
       showToast(
         params.useAsAnchor
-          ? `✅ 已生成${isCompact ? "压缩摘要" : "会议报告"}并设为新上下文锚点`
-          : "✅ 已生成会议报告卡片（未影响原上下文连续窗口）",
+          ? msgText("generatedAndSetItAsTheNew", isCompact ? msgText("summary") : msgText("reportLabel"))
+          : msgText("reportCreatedExistingContextUnchanged"),
         4200,
       );
       return { ok: true };
     } catch (err) {
       if (isCurrent()) {
         showToast(
-          `❌ 生成会议报告失败：${err instanceof Error ? err.message : typeof err === "string" ? err : "请求异常"}`,
+          msgText("reportGenerationFailed", err instanceof Error ? err.message : typeof err === "string" ? err : msgText("requestError")),
           5000,
         );
       }
@@ -4393,8 +4396,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await persistPatch(captureSyncSpace(), msg, { useAsContextAnchor: msg.useAsContextAnchor, updatedAt: msg.updatedAt });
     showToast(
       msg.useAsContextAnchor
-        ? "⚓ 已设为新上下文锚点（后续对话从此处起算并携带报告）"
-        : "↩ 已取消上下文锚点（恢复历史对话连续带入）",
+        ? msgText("contextNowStartsHereAndIncludesThis")
+        : msgText("anchorRemovedEarlierMessagesRestoredToContext"),
     );
   }
 
@@ -4405,7 +4408,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   ): Promise<void> {
     const clean = nextSummary.trim();
     if (!clean) {
-      showToast("报告正文不能为空");
+      showToast(msgText("reportContentCannotBeEmpty"));
       return;
     }
     const list = messagesByChat[chatId];
@@ -4415,7 +4418,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     msg.summary = clean;
     msg.updatedAt = new Date().toISOString();
     await persistPatch(captureSyncSpace(), msg, { summary: clean, updatedAt: msg.updatedAt });
-    showToast("✅ 已更新会议报告内容，后续对话将按修订版执行");
+    showToast(msgText("updatedReportFutureChatsWillUseThe"));
   }
 
   function openAppendToProjectBg(chatId: string, content: string): void {
@@ -4424,7 +4427,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const req = requirements.value.find((r) => r.chatId === chatId);
     const proj = req ? projects.value.find((p) => p.id === req.projectId) : activeProject.value;
     if (!proj) {
-      showToast("当前会话未关联工作项目，无法沉淀到项目背景");
+      showToast(msgText("linkThisChatToAProjectBefore"));
       return;
     }
     bgAppendModalState.value = {
@@ -4443,7 +4446,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (!modal) return;
     const clean = editedContent.trim();
     if (!clean) {
-      showToast("待追加的背景内容不能为空");
+      showToast(msgText("backgroundContentCannotBeEmpty"));
       return;
     }
     const proj = projects.value.find((p) => p.id === modal.projectId);
@@ -4462,7 +4465,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         void syncRequirementContext(r.id);
       }
     }
-    showToast(`📌 已将会议报告沉淀至项目「${proj.name}」背景`);
+    showToast(msgText("addedReportToTheBackgroundOf", proj.name));
   }
 
   async function exportTopicToMarkdown(
@@ -4482,12 +4485,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         foldLongAttachments: opts?.foldLongAttachments ?? true,
       });
       const defaultName = makeExportFileName("moonstone-minutes", req.title).replace(/\.json$/, ".md");
-      const savedPath = await exportMarkdownDocument(defaultName, md, "导出话题为 Markdown 纪要");
+      const savedPath = await exportMarkdownDocument(defaultName, md, msgText("exportTopicAsMarkdown"));
       if (savedPath) {
-        showToast(`✅ 已导出 Markdown 纪要：${savedPath}`, 4200);
+        showToast(msgText("exportedMarkdown", savedPath), 4200);
       }
     } catch (err) {
-      showToast(`❌ 导出 Markdown 失败：${err instanceof Error ? err.message : "写入失败"}`);
+      showToast(msgText("markdownExportFailed", err instanceof Error ? err.message : msgText("writeFailed")));
     }
   }
 
@@ -4500,7 +4503,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const proj = req ? projects.value.find((p) => p.id === req.projectId) : activeProject.value;
     try {
       const md = buildMarkdownMinutes({
-        title: `${req?.title || "对话片段"}（精选 ${chosen.length} 条）`,
+        title: msgText("selected", req?.title || msgText("chatExcerpt"), chosen.length),
         projectName: proj?.name,
         messages: chosen,
         includeReasoning: false,
@@ -4510,12 +4513,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         /\.json$/,
         ".md",
       );
-      const savedPath = await exportMarkdownDocument(defaultName, md, "导出所选消息为 Markdown");
+      const savedPath = await exportMarkdownDocument(defaultName, md, msgText("exportSelectedMessagesAsMarkdown"));
       if (savedPath) {
-        showToast(`✅ 已导出精选纪要：${savedPath}`, 4200);
+        showToast(msgText("exportedSelection", savedPath), 4200);
       }
     } catch (err) {
-      showToast(`❌ 导出 Markdown 失败：${err instanceof Error ? err.message : "写入失败"}`);
+      showToast(msgText("markdownExportFailed", err instanceof Error ? err.message : msgText("writeFailed")));
     }
   }
 
@@ -4523,18 +4526,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (!msg.summary?.trim()) return;
     const req = requirements.value.find((r) => r.chatId === msg.chatId);
     try {
-      const header = `# ${req?.title || "话题"} · 会议报告\n\n- 生成时间：${msg.compactedAt || msg.createdAt}\n- 涵盖消息：${msg.compactedCount ?? "-"} 条\n\n`;
+      const header = msgText("meetingReportGeneratedMessages", req?.title || msgText("topic"), msg.compactedAt || msg.createdAt, msg.compactedCount ?? "-");
       const content = `${header}${msg.summary.trim()}\n`;
       const defaultName = makeExportFileName("moonstone-report", req?.title || "report").replace(
         /\.json$/,
         ".md",
       );
-      const savedPath = await exportMarkdownDocument(defaultName, content, "导出会议报告 (.md)");
+      const savedPath = await exportMarkdownDocument(defaultName, content, msgText("exportMeetingReportMd"));
       if (savedPath) {
-        showToast(`✅ 已导出会议报告：${savedPath}`, 4200);
+        showToast(msgText("exportedReport", savedPath), 4200);
       }
     } catch (err) {
-      showToast(`❌ 导出会议报告失败：${err instanceof Error ? err.message : "写入失败"}`);
+      showToast(msgText("reportExportFailed", err instanceof Error ? err.message : msgText("writeFailed")));
     }
   }
 
@@ -4563,7 +4566,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const next = !isChatProjectBackgroundEnabled(chatId);
     includeProjectBgByChat[chatId] = next;
     await saveState();
-    showToast(next ? "📎 已开启：提问时自动带入项目背景" : "已关闭：不再自动带入项目背景");
+    showToast(next ? msgText("automaticallyIncludingProjectBackground") : msgText("automaticProjectBackgroundDisabled"));
   }
 
   function isGroupContextShared(chatId: string): boolean {
@@ -4582,8 +4585,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await saveState();
     showToast(
       next
-        ? "🔗 已开启：群聊中所有 @Bot 可共享本话题近期讨论与文档"
-        : "🔒 已关闭：各 Bot 仅接收自己被 @ 的对话与显式引用",
+        ? msgText("mentionedBotsCanShareThisTopicS")
+        : msgText("botsReceiveOnlyTheirOwnMentionsAnd"),
     );
   }
 
@@ -4616,7 +4619,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
     }
     await saveState();
-    showToast(next ? "📎 群聊已开启：所有群组话题自动带入项目背景" : "群聊已关闭：不再自动带入项目背景");
+    showToast(next ? msgText("projectBackgroundEnabledForAllGroupTopics") : msgText("automaticGroupProjectBackgroundDisabled"));
   }
 
   async function toggleGroupShareContext(targetGroupId?: string): Promise<void> {
@@ -4631,8 +4634,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await saveState();
     showToast(
       next
-        ? "🔗 群聊已开启：群聊话题共享各 Bot 讨论与文档"
-        : "🔒 群聊已关闭：群聊话题严格隔离各 Bot 历史",
+        ? msgText("botsShareDiscussionHistoryInGroupTopics")
+        : msgText("botContextsAreIsolatedInGroupTopics"),
     );
   }
 
@@ -4646,7 +4649,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       projects.value.find((p) => p.groupId === gid && !p.archived) ||
       projects.value.find((p) => p.groupId === gid);
     if (!targetProj) {
-      showToast("该群组下暂无可导出的工作项目");
+      showToast(msgText("noProjectsToExportInThisGroup"));
       return;
     }
     await exportProjectToJson(targetProj.id);
@@ -4655,7 +4658,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function toggleAutoCheckUpdates(): Promise<void> {
     autoCheckUpdates.value = !autoCheckUpdates.value;
     await saveState();
-    showToast(autoCheckUpdates.value ? "已开启启动自动检查更新" : "已关闭启动自动检查更新（仍可手动点击检查）");
+    showToast(autoCheckUpdates.value ? msgText("automaticUpdateChecksEnabledAtStartup") : msgText("startupChecksDisabledYouCanStillCheck"));
   }
 
   async function setMultiBotDispatchMode(mode: MultiBotDispatchMode): Promise<void> {
@@ -4754,7 +4757,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     closeToTray.value = enabled;
     await setCloseToTrayNative(enabled);
     await saveState();
-    showToast(enabled ? "🖥 已开启：关闭窗口时最小化到系统托盘" : "已关闭：点击关闭按钮将直接退出应用");
+    showToast(enabled ? msgText("closingTheWindowNowMinimizesToThe") : msgText("closingTheWindowNowQuitsTheApp"));
   }
 
   async function setGlobalShortcut(shortcut: string): Promise<boolean> {
@@ -4766,8 +4769,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       await saveState();
       showToast(
         globalShortcut.value
-          ? `⌨️ 全局快捷键已生效：${globalShortcut.value}`
-          : "已清除全局唤起快捷键",
+          ? msgText("globalShortcutEnabled", globalShortcut.value)
+          : msgText("globalShortcutCleared"),
       );
       return true;
     } catch (err) {
@@ -4809,19 +4812,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
     if (!dispatchCheck.ok) {
       if (dispatchCheck.reason === "wrong_bot_kind") {
-        showToast("仅直连或 API Bot 支持一键重答 / 换模型重答");
+        showToast(msgText("onlyDirectOrAPIBotsSupportRegenerating"));
       } else if (dispatchCheck.reason === "not_member") {
-        showToast("该 Bot 已不在当前群组中，无法重答");
+        showToast(msgText("cannotRegenerateBecauseTheBotLeftThe"));
       } else if (
         dispatchCheck.reason === "chat_dead" ||
         dispatchCheck.reason === "invalid_topic_context"
       ) {
-        showToast("当前话题或关联项目已失效，无法重答");
+        showToast(msgText("cannotRegenerateBecauseTheTopicOrProject"));
       } else if (dispatchCheck.reason === "offline" && dispatchCheck.bot) {
         const rt = ensureRuntime(dispatchCheck.bot.id);
-        showToast(rt.lastError || `请先启用并配置 ${dispatchCheck.bot.name}`);
+        showToast(rt.lastError || msgText("enableAndConfigureFirst", dispatchCheck.bot.name));
       } else {
-        showToast("目标 Bot 不可用或已停用，无法重答");
+        showToast(msgText("cannotRegenerateBecauseTheBotIsDisabled"));
       }
       return;
     }
@@ -4838,7 +4841,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         queuedBotIds: activeQueue?.botIds,
       })
     ) {
-      showToast(`${bot.name} 仍在回复或排队中，请稍候或先停止请求`);
+      showToast(msgText("isRespondingOrQueuedWaitOrStop", bot.name));
       return;
     }
 
@@ -4849,11 +4852,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       overrideBotId,
     );
     if (!triggerUserMsg) {
-      showToast("无法确认原始提问或收件人，请重新发送问题");
+      showToast(msgText("originalQuestionOrRecipientsUnknownSendThe"));
       return;
     }
     if (triggerUserMsg.excludeFromContext) {
-      showToast("对应的原始提问已被排除出上下文，请先恢复纳入上下文后再重答");
+      showToast(msgText("restoreTheOriginalQuestionToContextBefore"));
       return;
     }
 
@@ -4865,7 +4868,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
     if (!buildCheck.ok) {
       showToast(
-        `${bot.name} 可写模式（build）要求在已绑定项目目录的话题中使用，请先绑定目录或切回只读 plan 模式`,
+        msgText("requiresALinkedProjectFolderInBuild", bot.name),
         4500,
       );
       return;
@@ -4873,7 +4876,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     const images = restorePromptImages(triggerUserMsg);
     if (!images || (images.length && isDirect(bot.api.provider) && bot.api.provider !== "codex")) {
-      showToast("原图片不可用或当前直连模型不支持图片，请重新上传或选择支持图片的模型");
+      showToast(msgText("imageUnavailableOrUnsupportedUploadItAgain"));
       return;
     }
 
@@ -4883,7 +4886,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         prefillComposer(
           dispatchCheck.isPrivate ? cleanUserText : `@${bot.api.handle} ${cleanUserText}`,
         );
-        showToast("该 Bot 尚未完成首次外发确认，已填入输入框供确认后发送", 4000);
+        showToast(msgText("reviewTheQuestionInTheInputBox"), 4000);
         return;
       }
       pendingExternalSend.value = {
@@ -4895,8 +4898,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         bots: [bot],
         firstTimeBots: [bot],
         customAction: {
-          title: "🔄 换模型重答外发确认",
-          summaryText: `将原提问${images.length ? `及 ${images.length} 张图片` : ""}发送给「${bot.name}」重新生成回复，请确认不含敏感凭据。`,
+          title: msgText("confirmRegenerationWithAnotherModel"),
+          summaryText: msgText("sendTheOriginalQuestionToAgainVerify", images.length ? msgText("andImages", images.length) : "", bot.name),
           run: async () => {
             await regenerateBotMessage(msgId, overrideBotId, true);
           },
@@ -5235,7 +5238,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   async function deleteGroup(groupId: string): Promise<boolean> {
     if (groups.value.length <= 1) {
-      showToast("至少需要保留一个工作群组");
+      showToast(msgText("keepAtLeastOneGroup"));
       return false;
     }
     const target = groups.value.find((g) => g.id === groupId);
@@ -5243,7 +5246,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const remaining = groups.value.filter((g) => g.id !== groupId);
     const fallbackGroup = remaining[0];
     const fallbackGroupId = fallbackGroup?.id ?? "default";
-    const fallbackGroupName = fallbackGroup?.name ?? "默认群组";
+    const fallbackGroupName = fallbackGroup?.name ?? msgText("defaultGroup");
     const migratedReqsBefore = requirements.value.filter((r) => r.groupId === groupId);
     const removedBotIds = computeRemovedGroupBotIds(target.botIds, fallbackGroup?.botIds ?? []);
 
@@ -5284,7 +5287,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
     }
 
-    showToast(`🗑 已删除群组「${target.name}」（原有项目已保留至「${fallbackGroupName}」）`);
+    showToast(msgText("deletedProjectsMovedTo", target.name, fallbackGroupName));
     return true;
   }
 
@@ -5338,7 +5341,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         groupFoldedById[saved.groupId] = false;
       }
       // Create an initial topic automatically for convenience
-      const initialReq = await createRequirement(saved.id, "默认话题", "💬");
+      const initialReq = await createRequirement(saved.id, msgText("defaultTopic"), "💬");
       await selectRequirement(initialReq.id);
     }
     localProjectPaths[saved.id] = {
@@ -5382,8 +5385,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     scheduleSyncPush();
     showToast(
       proj.archived
-        ? `📦 已归档工作项目「${proj.name}」（可在左下角开启“显示已归档项目”查看或恢复）`
-        : `↩ 已取消归档工作项目「${proj.name}」`,
+        ? msgText("archivedShowArchivedProjectsAtTheBottom", proj.name)
+        : msgText("unarchived", proj.name),
     );
   }
 
@@ -5429,13 +5432,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const savedPath = await exportJsonDocument(
         defaultName,
         serializeTransferBundle(bundle),
-        "导出工作项目为 JSON (v2)",
+        msgText("exportProjectAsJSONV2"),
       );
       if (savedPath) {
-        showToast(`✅ 已导出项目「${proj.name}」JSON：${savedPath}`, 4200);
+        showToast(msgText("exportedAsJSON", proj.name, savedPath), 4200);
       }
     } catch (err) {
-      showToast(`❌ 导出失败：${err instanceof Error ? err.message : "写入 JSON 失败"}`);
+      showToast(msgText("exportFailed", err instanceof Error ? err.message : msgText("couldNotWriteJSON")));
     }
   }
 
@@ -5454,32 +5457,32 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const savedPath = await exportJsonDocument(
         defaultName,
         serializeTransferBundle(bundle),
-        "导出话题为 JSON",
+        msgText("exportTopicAsJSON"),
       );
       if (savedPath) {
-        showToast(`✅ 已导出话题「${req.title}」JSON：${savedPath}`, 4200);
+        showToast(msgText("exportedTopicAsJSON", req.title, savedPath), 4200);
       }
     } catch (err) {
-      showToast(`❌ 导出话题失败：${err instanceof Error ? err.message : "写入 JSON 失败"}`);
+      showToast(msgText("topicExportFailed", err instanceof Error ? err.message : msgText("couldNotWriteJSON")));
     }
   }
 
   async function importTopicFromJson(targetProjectId: string, rawJson?: string): Promise<void> {
     const proj = projects.value.find((p) => p.id === targetProjectId);
     if (!proj) {
-      showToast("未找到目标工作项目");
+      showToast(msgText("projectNotFound"));
       return;
     }
     try {
       let jsonText = rawJson;
       if (jsonText === undefined) {
-        const picked = await pickAndReadJsonDocument("导入话题包 (.json)");
+        const picked = await pickAndReadJsonDocument(msgText("importTopicJson"));
         if (!picked) return;
         jsonText = picked.content;
       }
       const parsed = parseTransferBundle(jsonText);
       if (parsed.kind !== "topic") {
-        showToast("所选文件是项目导出包，请在侧边栏「📦 导入项目包」中导入", 4200);
+        showToast(msgText("thisFileContainsAProjectUseImport"), 4200);
         return;
       }
 
@@ -5522,13 +5525,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       await selectRequirement(newReq.id);
 
       const handleNote =
-        matchedHandles.length > 0 ? `，已对齐 ${matchedHandles.length} 个 Bot 归属` : "";
+        matchedHandles.length > 0 ? msgText("matchedBots", matchedHandles.length) : "";
       showToast(
-        `✅ 已导入话题「${newReq.title}」（${materialized.length} 条消息${handleNote}）`,
+        msgText("importedTopicMessages", newReq.title, materialized.length, handleNote),
         4500,
       );
     } catch (err) {
-      showToast(`❌ 导入话题失败：${err instanceof Error ? err.message : "格式无效"}`, 4800);
+      showToast(msgText("topicImportFailed", err instanceof Error ? err.message : msgText("invalidFormat")), 4800);
     }
   }
 
@@ -5654,12 +5657,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const dirTip = cleanWorkDir
       ? ""
       : repoHint
-        ? `；可在侧边栏点击 📍 绑定本机目录（原仓库：${repoHint}）`
-        : "；可在侧边栏或项目设置中绑定本机目录";
+        ? msgText("linkAFolderInTheSidebarOriginal", repoHint)
+        : msgText("linkAFolderInTheSidebarOr");
     const handleTip =
-      matchedHandleSet.size > 0 ? `，对齐 ${matchedHandleSet.size} 个 Bot` : "";
+      matchedHandleSet.size > 0 ? msgText("botsMatched", matchedHandleSet.size) : "";
     showToast(
-      `✅ 已导入项目「${newProj.name}」（${createdReqIds.length} 个话题 · ${totalImportedMessages} 条消息${handleTip}${dirTip}）`,
+      msgText("importedProjectTopicsMessages", newProj.name, createdReqIds.length, totalImportedMessages, handleTip, dirTip),
       5200,
     );
     return newProj;
@@ -5696,7 +5699,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void syncRequirementContext(r.id);
     }
     void refreshExtensions(picked);
-    showToast(`📍 已为「${proj.name}」绑定本机目录：${picked}`, 4200);
+    showToast(msgText("linkedTo", proj.name, picked), 4200);
     return picked;
   }
 
@@ -5714,7 +5717,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       id,
       projectId,
       groupId: proj.groupId,
-      title: title.trim() || "新话题",
+      title: title.trim() || msgText("newTopic"),
       icon: icon.trim() || "💬",
       status: "active",
       chatId: requirementChatId(proj.groupId, projectId, id),
@@ -5762,7 +5765,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   async function setUiLocale(next: UiLocale): Promise<void> {
     setLocale(next);
+    toastMessage.value = null;
+    await setNativeLanguage(next === "en").catch((err) => showToast(String(err)));
     void setWindowTitleNative(t("app.title"));
+    void refreshExtensions(activeProject.value?.workDir);
     await saveState();
   }
 
@@ -5783,7 +5789,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     replies: ChatMessage[];
   }): void {
     if (!payload.replies || payload.replies.length < 2) {
-      showToast("需要至少 2 条 Bot 回复才能发起单轮对比裁决");
+      showToast(msgText("atLeastTwoBotRepliesAreRequired"));
       return;
     }
     judgeModalState.value = {
@@ -5817,26 +5823,26 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
     if (!dispatchCheck.ok) {
       if (dispatchCheck.reason === "wrong_bot_kind") {
-        showToast("请选择一个 API 或直连 CLI Bot 作为裁判");
+        showToast(msgText("chooseAnAPIOrDirectCLIBot"));
       } else if (dispatchCheck.reason === "not_member") {
-        showToast("所选裁判 Bot 已不在当前群组中");
+        showToast(msgText("theSelectedJudgeLeftTheGroup"));
       } else if (
         dispatchCheck.reason === "chat_dead" ||
         dispatchCheck.reason === "invalid_topic_context"
       ) {
-        showToast("当前话题或关联项目已失效，无法执行裁决");
+        showToast(msgText("cannotCompareBecauseTheTopicOrProject"));
       } else if (dispatchCheck.reason === "offline" && dispatchCheck.bot) {
         const rt = ensureRuntime(dispatchCheck.bot.id);
-        showToast(rt.lastError || `请先启用并检查 ${dispatchCheck.bot.name} 状态`);
+        showToast(rt.lastError || msgText("enableAndCheckItsStatusFirst", dispatchCheck.bot.name));
       } else {
-        showToast("所选裁判 Bot 不可用或已停用");
+        showToast(msgText("selectedJudgeUnavailableOrDisabled"));
       }
       return { ok: false };
     }
     const judgeBot = dispatchCheck.bot;
     const judgeApi = judgeBot.api;
     if (!judgeApi) {
-      showToast("请选择一个 API 或直连 CLI Bot 作为裁判");
+      showToast(msgText("chooseAnAPIOrDirectCLIBot"));
       return { ok: false };
     }
 
@@ -5858,8 +5864,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         bots: [judgeBot],
         firstTimeBots: firstTime ? [judgeBot] : [],
         customAction: {
-          title: "⚖️ 单轮快速裁决外发确认",
-          summaryText: `将本轮来自 ${peerNames.join("、")} 的 ${params.replies.length} 条模型回复转发给裁判「${judgeBot.name}」进行对比裁决，请确认不含私有凭据。`,
+          title: msgText("confirmSendingRepliesForComparison"),
+          summaryText: msgText("forwardRepliesFromToForComparisonVerify", peerNames.join(", "), params.replies.length, judgeBot.name),
           run: async () => {
             await runQuickJudge({ ...params, confirmedExternal: true });
           },
@@ -5911,11 +5917,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       };
       await appendAndPersistMessage(verdictMsg);
       judgeModalState.value = null;
-      showToast(`⚖️ ${judgeBot.name} 已完成本轮对比裁决`);
+      showToast(msgText("finishedComparingReplies", judgeBot.name));
       return { ok: true };
     } catch (err) {
       showToast(
-        `❌ 裁决请求失败：${err instanceof Error ? err.message : typeof err === "string" ? err : "请求异常"}`,
+        msgText("comparisonFailed", err instanceof Error ? err.message : typeof err === "string" ? err : msgText("requestError")),
         5000,
       );
       return { ok: false };
@@ -5984,7 +5990,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const saved = await persistMessage(msg, spaceKey ? [{ spaceKey, op }] : []);
       if (saved && spaceKey) enqueueSyncOp(spaceKey, op);
     } catch (err) {
-      showToast("消息或同步队列保存失败，请检查磁盘空间后重试", 5000);
+      showToast(msgText("couldNotSaveMessagesOrTheSync"), 5000);
       throw err;
     }
   }
@@ -6065,7 +6071,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     syncConfigEpoch += 1;
     await saveState();
     if (rotated) {
-      showToast("已切换至新的加密日志分段，请确保其他同步设备已升级至最新版本");
+      showToast(msgText("switchedToANewEncryptedLogSegment"));
     }
     if (syncConfig.value.enabled && syncConfig.value.syncDir.trim()) {
       void syncNow("e2ee");
@@ -6142,12 +6148,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           passphrase = await loadSyncPassphraseNative();
         } catch {
           syncStatus.value = "error";
-          syncStatusMessage.value = "已开启 E2EE 加密，但本机未找到同步口令，请在设置中重新输入";
+          syncStatusMessage.value = msgText("e2EEEnabledLocalPassphraseMissingPlaintextUploads");
           return;
         }
         if (!passphrase) {
           syncStatus.value = "error";
-          syncStatusMessage.value = "已开启 E2EE 加密，但同步口令为空，已禁止写入明文";
+          syncStatusMessage.value = msgText("e2EEEnabledEmptyPassphrasePlaintextUploadsBlocked");
           return;
         }
       }
@@ -6168,7 +6174,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
       if (!pull.ready) {
         syncStatus.value = "warning";
-        syncStatusMessage.value = pull.warning || "等待网盘同步目录就绪";
+        syncStatusMessage.value = pull.warning || msgText("waitingForTheCloudSyncFolder");
         return;
       }
 
@@ -6179,7 +6185,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           let raw = ps.payload;
           if (isEncryptedSyncEnvelope(raw)) {
             if (!passphrase) {
-              pullWarnings.push(`设备 ${ps.deviceId} 使用了 E2EE 加密，请先在本机设置同一口令`);
+              pullWarnings.push(msgText("deviceUsesE2EEEnterTheSyncPassphrase", ps.deviceId));
               continue;
             }
             raw = await decryptSyncEnvelope(raw, passphrase);
@@ -6189,7 +6195,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             decodedPeerStates.push(parsed);
           }
         } catch {
-          pullWarnings.push(`解密或解析设备 ${ps.deviceId} 状态失败`);
+          pullWarnings.push(msgText("couldNotDecryptOrParseStateFor", ps.deviceId));
         }
       }
 
@@ -6255,7 +6261,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         return;
       }
 
-      if (unassignedOps.length) pullWarnings.push("旧版待发送记录无法确认原目录，已保留在本机并暂停发送");
+      if (unassignedOps.length) pullWarnings.push(msgText("originalFolderUnknownOlderPendingRecordsRemain"));
       const remoteOps = [...(deferredSyncPatches.get(snapshotSpaceKey) || []), ...decodedOps];
       if (remoteOps.length) {
         const ids = new Set(remoteOps.map((op) => op.message?.id || op.targetId));
@@ -6297,7 +6303,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
               Boolean(stored.pinned) === Boolean(candidate.pinned) &&
               (stored.summary || "") === (candidate.summary || "");
             if (!matchesStored) {
-              throw new Error("同步消息未能持久化，已保留同步水位");
+              throw new Error(msgText("couldNotSaveSyncedMessagesSyncPosition"));
             }
           }
           // P1-02: If the user deleted this message locally while `persistMessage` was awaiting,
@@ -6355,7 +6361,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         }
         // Deferred patches and their read offsets share one persisted state record.
         deferredSyncPatches.set(snapshotSpaceKey, merged.deferredPatches);
-        if (merged.deferredPatches.length) pullWarnings.push("部分消息修改等待原消息到达");
+        if (merged.deferredPatches.length) pullWarnings.push(msgText("someEditsAreWaitingForTheOriginal"));
       }
 
       if (!isRunStillValid()) {
@@ -6549,7 +6555,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     await saveState();
     scheduleSyncPush();
-    showToast(`🗑 已删除话题「${req.title}」`);
+    showToast(msgText("deletedTopic", req.title));
   }
 
   async function deleteProject(projectId: string): Promise<void> {
@@ -6601,7 +6607,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     await saveState();
     scheduleSyncPush();
-    showToast(`🗑 已删除工作项目「${proj.name}」（本机磁盘代码目录未受影响）`);
+    showToast(msgText("deletedProjectLocalFilesAreUnchanged", proj.name));
   }
 
   function normalizeDirKey(dir: string): string {
@@ -6638,7 +6644,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const proj: ProjectItem = {
         id: projId,
         groupId: projectScope.value,
-        name: item.name.trim() || "导入项目",
+        name: item.name.trim() || msgText("importedProject"),
         icon: item.icon || "📁",
         workDir: item.work_dir.trim(),
         background: item.suggested_background,
@@ -6654,7 +6660,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         id: reqId,
         projectId: projId,
         groupId: proj.groupId,
-        title: "默认话题",
+        title: msgText("defaultTopic"),
         icon: "💬",
         status: "active",
         chatId: requirementChatId(proj.groupId, projId, reqId),
@@ -6674,9 +6680,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       if (lastCreatedReqId) {
         await selectRequirement(lastCreatedReqId);
       }
-      showToast(`✅ 已成功导入 ${importedCount} 个本机 AI 项目`);
+      showToast(msgText("importedLocalAIProjects", importedCount));
     } else {
-      showToast("所选项目均已在工作台中，无需重复导入");
+      showToast(msgText("allSelectedProjectsAreAlreadyInThe"));
     }
     return importedCount;
   }
@@ -6708,9 +6714,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           return;
         }
       }
-      showToast("无法打开该文件：对应 Bot 未连接。");
+      showToast(msgText("cannotOpenFileBotDisconnected"));
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "打开文件失败");
+      showToast(err instanceof Error ? err.message : msgText("couldNotOpenFile"));
     }
   }
 
@@ -6803,7 +6809,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       ...extensionsConfig.value,
       disabledMcpServers: Array.from(disabled),
     });
-    showToast(`已仅保留来自「${target.sourceLabel}」的 ${target.name}`);
+    showToast(msgText("keptOnlyFrom", target.sourceLabel, target.name));
   }
 
   async function setMcpSourceAllEnabled(sourceId: string, enable: boolean): Promise<void> {
@@ -6919,18 +6925,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           appUpdateModalOpen.value = true;
         } else if (previouslyNotifiedVer !== info.latest_version) {
           showToast(
-            `✨ 发现新版本 Moonstone v${info.latest_version}，点击左下角「检查更新」即可自动升级`,
+            msgText("moonstoneVAvailableSelectCheckForUpdates", info.latest_version),
             4800,
           );
         }
       } else if (!silent) {
-        showToast(`当前已是最新版本 v${appVersion.value}`);
+        showToast(msgText("youHaveTheLatestVersionV", appVersion.value));
       }
       return info;
     } catch (err) {
       appUpdateLastStatus.value = "error";
       if (!silent) {
-        showToast(err instanceof Error ? `检查更新失败：${err.message}` : "检查更新失败");
+        showToast(err instanceof Error ? msgText("updateCheckFailed", err.message) : msgText("updateCheckError"));
       }
       return null;
     } finally {
@@ -6954,7 +6960,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     try {
       await openExternalUrlNative(url);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "打开 GitHub 发布页面失败");
+      showToast(err instanceof Error ? err.message : msgText("couldNotOpenGitHubReleases"));
     }
   }
 
@@ -6974,7 +6980,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       downloaded_bytes: 0,
       total_bytes: info.asset_size || 0,
       percent: 1,
-      message: "正在连接 GitHub 下载新版本安装包…",
+      message: msgText("connectingToGitHubToDownloadTheInstaller"),
     };
 
     try {
@@ -6990,7 +6996,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         },
       );
     } catch (err) {
-      appUpdateError.value = err instanceof Error ? err.message : "自动下载或安装更新失败";
+      appUpdateError.value = err instanceof Error ? err.message : msgText("automaticDownloadOrInstallationFailed");
       installingAppUpdate.value = false;
     }
   }

@@ -59,14 +59,14 @@ pub(super) fn list_models_http(
         cmd,
         id,
         config,
-        "无法启动系统 curl",
-        "连接失败或超时，请检查网络与 Anthropic 接口地址",
+        native_text!("Could not start system curl", "无法启动系统 curl"),
+        native_text!("Connection failed or timed out. Check the network and Anthropic endpoint.", "连接失败或超时，请检查网络与 Anthropic 接口地址"),
     )?;
     let body = check_http_status(&raw)?;
-    let data: Value = serde_json::from_str(body).map_err(|_| "模型列表响应不是有效的 JSON")?;
+    let data: Value = serde_json::from_str(body).map_err(|_| native_text!("Invalid JSON in model list", "模型列表响应不是有效的 JSON"))?;
     let items = data["data"]
         .as_array()
-        .ok_or("模型接口未返回 data 列表，请手动填写模型 ID")?;
+        .ok_or(native_text!("Missing data array. Check the models endpoint.", "模型接口未返回 data 列表，请手动填写模型 ID"))?;
     let mut unique = BTreeSet::new();
     for item in items {
         if let Some(model_id) = item["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -96,7 +96,7 @@ fn convert_tools(openai_tools: &[Value]) -> Vec<Value> {
 
 fn build_messages_and_system(turns: &[Turn]) -> Result<(Option<Vec<Value>>, Vec<Value>, bool), String> {
     if turns.is_empty() || turns.len() > 101 {
-        return Err("对话格式或长度无效".into());
+        return Err(native_text!("Invalid conversation format or length", "对话格式或长度无效").into());
     }
     let mut system_blocks: Option<Vec<Value>> = None;
     let mut merged: Vec<(String, Vec<Value>)> = Vec::new();
@@ -106,7 +106,7 @@ fn build_messages_and_system(turns: &[Turn]) -> Result<(Option<Vec<Value>>, Vec<
         match turn.role.as_str() {
             "system" => {
                 if idx != 0 || !turn.images.is_empty() {
-                    return Err("系统提示词位置或格式无效".into());
+                    return Err(native_text!("Invalid system prompt position or format", "系统提示词位置或格式无效").into());
                 }
                 if !turn.content.trim().is_empty() {
                     system_blocks = Some(vec![json!({
@@ -123,7 +123,7 @@ fn build_messages_and_system(turns: &[Turn]) -> Result<(Option<Vec<Value>>, Vec<
                 }
                 if !turn.images.is_empty() {
                     if turn.role != "user" || turn.images.len() > 3 {
-                        return Err("仅用户消息支持最多 3 张图片附件".into());
+                        return Err(native_text!("Only user messages support images (up to 3)", "仅用户消息支持最多 3 张图片附件").into());
                     }
                     has_images = true;
                     for img in &turn.images {
@@ -135,7 +135,7 @@ fn build_messages_and_system(turns: &[Turn]) -> Result<(Option<Vec<Value>>, Vec<
                                 b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
                             })
                         {
-                            return Err("图片格式无效或体积过大（仅支持 PNG/JPEG/WEBP/GIF）".into());
+                            return Err(native_text!("Invalid or oversized image. Use PNG, JPEG, WEBP or GIF.", "图片格式无效或体积过大（仅支持 PNG/JPEG/WEBP/GIF）").into());
                         }
                         blocks.push(json!({
                             "type": "image",
@@ -158,12 +158,12 @@ fn build_messages_and_system(turns: &[Turn]) -> Result<(Option<Vec<Value>>, Vec<
                 }
                 merged.push((turn.role.clone(), blocks));
             }
-            _ => return Err("对话格式无效".into()),
+            _ => return Err(native_text!("Invalid conversation format", "对话格式无效").into()),
         }
     }
 
     if merged.is_empty() {
-        return Err("对话格式无效".into());
+        return Err(native_text!("Invalid conversation format", "对话格式无效").into());
     }
 
     // Apply ephemeral prompt-caching breakpoint to the prior user turn when multi-turn.
@@ -243,7 +243,7 @@ fn execute_round(
     };
     if body.len() > max_body {
         return Err(RoundError::simple(
-            "对话或附件过长，请新建上下文或精简内容",
+            native_text!("Conversation or attachments too long. Shorten them or start a new context.", "对话或附件过长，请新建上下文或精简内容"),
         ));
     }
 
@@ -266,8 +266,8 @@ fn execute_round(
         cmd,
         id.to_owned(),
         config,
-        "无法启动系统 curl",
-        "连接失败或超时，请检查网络与 Anthropic 接口地址",
+        native_text!("Could not start system curl", "无法启动系统 curl"),
+        native_text!("Connection failed or timed out. Check the network and Anthropic endpoint.", "连接失败或超时，请检查网络与 Anthropic 接口地址"),
         |line_bytes| {
             let Ok(line_str) = std::str::from_utf8(line_bytes) else {
                 return;
@@ -349,10 +349,10 @@ fn execute_round(
     )
     .map_err(RoundError::simple)?;
 
-    let raw_str = std::str::from_utf8(&raw).map_err(|_| RoundError::simple("响应编码无效"))?;
+    let raw_str = std::str::from_utf8(&raw).map_err(|_| RoundError::simple(native_text!("Invalid response encoding", "响应编码无效")))?;
     let (resp_body, code) = raw_str
         .rsplit_once(STATUS_MARKER)
-        .ok_or_else(|| RoundError::simple("Anthropic API 未返回有效响应"))?;
+        .ok_or_else(|| RoundError::simple(native_text!("Anthropic API returned no usable response", "Anthropic API 未返回有效响应")))?;
     let trimmed_code = code.trim();
     if let Err(err) = http_code_error(trimmed_code) {
         let is_400_422 = matches!(trimmed_code, "400" | "422");
@@ -381,10 +381,10 @@ fn execute_round(
             })
             .collect();
         if stream_err && content_acc.trim().is_empty() && tool_calls.is_empty() {
-            return Err(RoundError::simple("Anthropic 流式响应返回错误，请检查模型和额度"));
+            return Err(RoundError::simple(native_text!("Anthropic stream error", "Anthropic 流式响应返回错误，请检查模型和额度")));
         }
         if content_acc.trim().is_empty() && tool_calls.is_empty() {
-            return Err(RoundError::simple("Anthropic 接口未返回文字内容"));
+            return Err(RoundError::simple(native_text!("Anthropic returned no text", "Anthropic 接口未返回文字内容")));
         }
         return Ok(RoundOutcome {
             content: content_acc,
@@ -400,7 +400,7 @@ fn execute_round(
 
     // Non-stream JSON fallback
     let data: Value =
-        serde_json::from_str(resp_body).map_err(|_| RoundError::simple("不是有效的 JSON 响应"))?;
+        serde_json::from_str(resp_body).map_err(|_| RoundError::simple(native_text!("Invalid JSON response", "不是有效的 JSON 响应")))?;
     let mut text_out = String::new();
     let mut thinking_out = String::new();
     let mut tool_calls = Vec::new();
@@ -446,7 +446,7 @@ fn execute_round(
         }
     }
     if text_out.trim().is_empty() && tool_calls.is_empty() {
-        return Err(RoundError::simple("Anthropic 接口未返回文字内容"));
+        return Err(RoundError::simple(native_text!("Anthropic returned no text", "Anthropic 接口未返回文字内容")));
     }
     let usage = data
         .get("usage")
@@ -507,7 +507,7 @@ pub(super) fn send_with_mcp(
             Ok(out) => out,
             Err(err) if round == 0 && err.retry_without_tools => {
                 use_tools = false;
-                emit_status(app, &id, "当前 Anthropic 模型不支持工具调用，已切换为纯对话模式…");
+                emit_status(app, &id, native_text!("This Anthropic model does not support tools. Switching to chat only…", "当前 Anthropic 模型不支持工具调用，已切换为纯对话模式…"));
                 execute_round(
                     &profile,
                     system_blocks.as_deref(),
@@ -543,7 +543,7 @@ pub(super) fn send_with_mcp(
 
         if outcome.tool_calls.is_empty() || round >= MAX_TOOL_ROUNDS {
             let final_content = if outcome.content.trim().is_empty() {
-                return Err("Anthropic 接口未返回最终文字回复".into());
+                return Err(native_text!("Anthropic returned no final text", "Anthropic 接口未返回最终文字回复").into());
             } else {
                 outcome.content
             };
@@ -560,7 +560,7 @@ pub(super) fn send_with_mcp(
         }
 
         let Some(ref mut hub) = mcp_hub else {
-            return Err("模型请求了未启用的 MCP 工具".into());
+            return Err(native_text!("The model requested a disabled MCP tool", "模型请求了未启用的 MCP 工具").into());
         };
         let mut assistant_blocks: Vec<Value> = Vec::new();
         if !outcome.content.is_empty() {
@@ -591,7 +591,7 @@ pub(super) fn send_with_mcp(
                 .resolve_route(&tc.name)
                 .map(|(s, t)| format!("{s}/{t}"))
                 .unwrap_or_else(|| tc.name.clone());
-            emit_status(app, &id, &format!("🔌 正在调用 MCP 工具：{label}…"));
+            emit_status(app, &id, &native_format!("🔌 Calling MCP tool: {label}…", "🔌 正在调用 MCP 工具：{label}…"));
             let tool_output = redact(&hub.call_openai_tool(&tc.name, &tc.arguments), &key);
             tool_results.push(json!({
                 "type": "tool_result",
@@ -603,8 +603,8 @@ pub(super) fn send_with_mcp(
             "role": "user",
             "content": tool_results
         }));
-        emit_status(app, &id, "正在整合 MCP 工具结果继续回复…");
+        emit_status(app, &id, native_text!("Incorporating MCP results…", "正在整合 MCP 工具结果继续回复…"));
     }
 
-    Err("MCP 工具调用轮次超出限制".into())
+    Err(native_text!("MCP tool round limit exceeded", "MCP 工具调用轮次超出限制").into())
 }

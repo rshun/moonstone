@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import { diagnostic } from "@/i18n/messages";
 import { computed } from "vue";
 import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
 
 const store = useWorkbenchStore();
-const { t } = useI18n();
+const { t, locale } = useI18n();
 
 const info = computed(() => store.appUpdateInfo);
 const progress = computed(() => store.appUpdateProgress);
@@ -20,7 +21,7 @@ function formatDate(iso?: string): string {
   if (!iso) return "";
   const dt = new Date(iso);
   if (Number.isNaN(dt.getTime())) return "";
-  return dt.toLocaleString("zh-CN", {
+  return dt.toLocaleString(locale.value, {
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -119,7 +120,7 @@ function handleBackdropClick(): void {
         <div v-if="store.installingAppUpdate || progress" class="mf-update-progress-card">
           <div class="mf-update-progress-top">
             <span class="mf-update-phase-msg">
-              {{ progress?.message || t("appUpdate.preparing") }}
+              {{ diagnostic(progress?.message || "", t("appUpdate.preparing")) || t("appUpdate.preparing") }}
             </span>
             <span class="mf-update-pct">
               <template v-if="progressByteSummary">{{ progressByteSummary }} · </template>
@@ -135,7 +136,7 @@ function handleBackdropClick(): void {
         </div>
 
         <div v-if="store.appUpdateError" class="mf-ops-alert error">
-          <div>❌ {{ store.appUpdateError }}</div>
+          <div>❌ {{ diagnostic(store.appUpdateError) }}</div>
           <div style="margin-top: 6px">
             <button type="button" class="mf-mini-btn" @click="store.openAppReleasePage()">
               {{ t("appUpdate.manualDownload") }}

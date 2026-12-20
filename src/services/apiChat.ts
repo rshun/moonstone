@@ -1,3 +1,4 @@
+import { msgText, currentLocale } from "../i18n/messages.ts";
 import type {
   ApiChatUsage,
   ApiImageInput,
@@ -13,26 +14,26 @@ export const directEngines = {
 } as const;
 
 export const SYSTEM_PROMPT_PRESETS: SystemPromptPreset[] = [
-  { id: "none", label: "默认（无预设）", prompt: "" },
+  { id: "none", get label() { return msgText("defaultNoPreset"); }, prompt: "" },
   {
     id: "reviewer",
-    label: "🔍 代码评审官",
-    prompt: "你是一位严格、务实的高级代码评审官。请先指出正确性、安全边界与性能隐患，再给出最小改动建议，避免空泛赞美。",
+    get label() { return msgText("codeReviewer"); },
+    get prompt() { return msgText("reviewerPrompt"); },
   },
   {
     id: "architect",
-    label: "🏗 架构设计师",
-    prompt: "你是一位资深系统架构师。请从模块边界、状态一致性、失败恢复与长期演进成本角度分析问题，先给结论再分点阐述。",
+    get label() { return msgText("systemArchitect"); },
+    get prompt() { return msgText("architectPrompt"); },
   },
   {
     id: "concise",
-    label: "⚡ 极简直答",
-    prompt: "请用最简洁的中文直接给出结论、关键步骤或可直接执行的代码片段，不要寒暄或重复问题。",
+    get label() { return msgText("conciseAnswers"); },
+    get prompt() { return msgText("concisePrompt"); },
   },
   {
     id: "translator",
-    label: "🌐 双语精译",
-    prompt: "请准确翻译输入文本（中英互译），保留技术术语、代码标识符和原有语气；如有歧义简短标注。",
+    get label() { return msgText("bilingualTranslator"); },
+    get prompt() { return msgText("translationPrompt"); },
   },
 ];
 
@@ -82,7 +83,7 @@ export function buildAttachmentTextBlock(name: string, content: string): string 
     if (m[0].length > maxRun) maxRun = m[0].length;
   }
   const fence = "`".repeat(maxRun + 1);
-  return `附件文件 \`${cleanName}\`：\n${fence}\n${content}\n${fence}`;
+  return msgText("attachment", cleanName, fence, content, fence);
 }
 
 export function extractAtFileMentions(text: string, knownBotHandles: Iterable<string>): string[] {
@@ -102,7 +103,7 @@ export function extractAtFileMentions(text: string, knownBotHandles: Iterable<st
 }
 
 function createAttachmentBlockRegex(): RegExp {
-  return /附件文件 `([^`\n]+)`：\n(`{3,})\n([\s\S]*?)\n\2(?=\n|$)/g;
+  return /(?:附件文件|Attachment) `([^`\n]+)`[：:]\n(`{3,})\n([\s\S]*?)\n\2(?=\n|$)/g;
 }
 
 export type MessageTextSegment =
@@ -119,7 +120,7 @@ export type MessageTextSegment =
 
 export function splitAttachmentTextBlocks(text: string, previewLineLimit = 6): MessageTextSegment[] {
   if (!text) return [];
-  if (!text.includes("附件文件 `")) {
+  if (!/(?:附件文件|Attachment) `/.test(text)) {
     return [{ kind: "text", content: text }];
   }
 
@@ -169,7 +170,7 @@ export function splitAttachmentTextBlocks(text: string, previewLineLimit = 6): M
 }
 
 export function stripAttachmentTextBlocks(text: string): string {
-  if (!text || !text.includes("附件文件 `")) return text;
+  if (!text || !/(?:附件文件|Attachment) `/.test(text)) return text;
   const stripped = text.replace(createAttachmentBlockRegex(), "").replace(/\n{3,}/g, "\n\n").trim();
   return stripped || text;
 }
@@ -181,7 +182,7 @@ export function dedupeAttachmentBlocksInTurns(turns: ApiTurnPayload[]): ApiTurnP
 
   for (let i = cloned.length - 1; i >= 0; i -= 1) {
     const turn = cloned[i];
-    if (turn.role !== "user" || !turn.content.includes("附件文件 `")) continue;
+    if (turn.role !== "user" || !/(?:附件文件|Attachment) `/.test(turn.content)) continue;
     const matches = Array.from(turn.content.matchAll(blockRe));
     if (matches.length === 0) continue;
 
@@ -193,7 +194,7 @@ export function dedupeAttachmentBlocksInTurns(turns: ApiTurnPayload[]): ApiTurnP
       const start = m.index ?? -1;
       if (start < 0) continue;
       if (seenFiles.has(key)) {
-        const placeholder = `（重复文档 \`${name}\` 已去重，内容以最新消息中的完整版为准）`;
+        const placeholder = msgText("duplicateDocumentOmittedUseTheLatestFull", name);
         updated = `${updated.slice(0, start)}${placeholder}${updated.slice(start + m[0].length)}`;
       } else {
         seenFiles.add(key);
@@ -232,19 +233,19 @@ export function validateDirectModel(model?: string): string {
   if (isDirectModelDefault(model)) return "";
   const trimmed = (model ?? "").trim();
   if (trimmed.length > 200 || trimmed.startsWith("-") || !/^[\x21-\x7e]+$/.test(trimmed)) {
-    return "直连模型名称仅允许可见 ASCII 字符，且不能以 - 开头";
+    return msgText("useVisibleASCIICharactersForTheDirect");
   }
   return "";
 }
 
 export function validateBaseUrl(raw?: string): string {
   const trimmed = (raw ?? "").trim();
-  if (!trimmed) return "请填写兼容接口地址 (Base URL)";
+  if (!trimmed) return msgText("enterTheCompatibleAPIBaseURL");
   let url: URL;
   try {
     url = new URL(trimmed);
   } catch {
-    return "API 地址格式无效";
+    return msgText("invalidAPIURL");
   }
   const local = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
   if (
@@ -255,7 +256,7 @@ export function validateBaseUrl(raw?: string): string {
     url.search ||
     url.hash
   ) {
-    return "API 地址需要 HTTPS（本机可用 HTTP），不能包含凭据、查询或片段";
+    return msgText("useHTTPSHTTPAllowedLocallyWithoutCredentials");
   }
   return "";
 }
@@ -367,25 +368,25 @@ export function apiProfileError(
   opts?: { hasSavedSecret?: boolean; pendingSecret?: string },
 ): string {
   if (!/^[a-z][a-z0-9_-]{1,31}$/.test(profile.handle)) {
-    return "点名标识用 2–32 位小写字母、数字、下划线或短横线，首位为字母";
+    return msgText("invalidBotHandle");
   }
   if (profile.directMode !== undefined && profile.directMode !== "plan" && profile.directMode !== "build") {
-    return "直连执行模式仅支持 plan 或 build";
+    return msgText("directModeMustBePlanOrBuild");
   }
   if (profile.directMode === "build" && !isDirect(profile.provider)) {
-    return "仅直连 CLI Bot 支持 build 可写模式";
+    return msgText("onlyDirectCLIBotsSupportBuildMode");
   }
   if (profile.reasoningEffort !== undefined && !isValidReasoningEffort(profile.reasoningEffort)) {
-    return "思考强度仅支持 none / low / medium / high / xhigh";
+    return msgText("invalidReasoningEffort");
   }
   if (isDirect(profile.provider)) {
     return validateDirectModel(profile.model);
   }
-  if (!profile.model.trim() || profile.model.length > 200) return "请填写模型名称";
+  if (!profile.model.trim() || profile.model.length > 200) return msgText("enterAModelName");
   const authMode = effectiveAuthMode(profile);
   if (authMode === "none") {
     if (!isLocalModelProvider(profile.provider)) {
-      return "仅 Ollama / LM Studio 本机模型支持免密钥连接";
+      return msgText("onlyLocalOllamaAndLMStudioModels");
     }
     const base =
       profile.baseUrl?.trim() ||
@@ -394,21 +395,21 @@ export function apiProfileError(
     if (err) return err;
     const host = new URL(base).hostname;
     if (host !== "127.0.0.1" && host !== "localhost" && host !== "[::1]") {
-      return "合规与安全限制：本机免密钥模型仅允许连接 127.0.0.1 / localhost";
+      return msgText("keylessLocalModelsMayConnectOnlyTo");
     }
     return "";
   }
   if (authMode === "stored") {
-    if (!profile.secretId?.trim()) return "缺少加密密钥标识";
+    if (!profile.secretId?.trim()) return msgText("missingEncryptedKeyIdentifier");
     const pending = (opts?.pendingSecret ?? "").trim();
     if (opts && !opts.hasSavedSecret && !pending) {
-      return "请输入并保存 API 密钥";
+      return msgText("enterAndSaveTheAPIKey");
     }
     if (
       pending &&
       (pending.length > 8192 || !/^[\x21-\x7e]+$/.test(pending) || pending.includes('"') || pending.includes("\\"))
     ) {
-      return "API 密钥包含无效字符（不允许空格、引号或反斜杠）";
+      return msgText("invalidAPIKeySpacesQuotesAndBackslashes");
     }
     if (profile.provider === "compatible") {
       return validateBaseUrl(profile.baseUrl);
@@ -419,10 +420,10 @@ export function apiProfileError(
     return "";
   }
   if (!/^[A-Z][A-Z0-9_]*_API_KEY$/.test(profile.keyEnv) || profile.keyEnv.length > 100) {
-    return "请填写以 _API_KEY 结尾的大写环境变量名，不要粘贴密钥";
+    return msgText("enterAnUppercaseEnvironmentVariableEndingIn");
   }
   if (profile.provider === "compatible" && profile.keyEnv === "DEEPSEEK_API_KEY") {
-    return "DEEPSEEK_API_KEY 仅用于 DeepSeek 官方预设";
+    return msgText("deepSeekVariableReserved");
   }
   if ((profile.provider === "compatible" || profile.provider === "anthropic") && profile.baseUrl?.trim()) {
     return validateBaseUrl(profile.baseUrl);
@@ -448,14 +449,17 @@ export function formatUsageSummary(
   modelName?: string,
 ): string {
   const parts: string[] = [];
-  if (modelName?.trim()) parts.push(modelName.trim());
+  if (modelName?.trim()) {
+    const name = modelName.trim();
+    parts.push(currentLocale.value === "en" && name === "CLI 默认模型" ? "CLI Default" : name);
+  }
   const dur = formatDurationMs(durationMs);
   if (dur) parts.push(dur);
   if (usage) {
     if (usage.inputTokens != null && usage.outputTokens != null) {
-      parts.push(`输入 ${usage.inputTokens} / 输出 ${usage.outputTokens} tokens`);
+      parts.push(msgText("inputOutputTokens", usage.inputTokens, usage.outputTokens));
     } else if (usage.totalTokens != null) {
-      parts.push(`总计 ${usage.totalTokens} tokens`);
+      parts.push(msgText("totalTokens", usage.totalTokens));
     }
   }
   return parts.join(" · ");
@@ -473,7 +477,7 @@ export function buildSkillSystemSection(opts: {
     const blocks = active.map(
       (s) => `### Skill: ${s.name.trim()}\n${s.content.trim()}`,
     );
-    sections.push(`本轮已显式激活以下 Skill 指南，请优先遵循：\n\n${blocks.join("\n\n")}`);
+    sections.push(msgText("prioritizeTheseExplicitlyActivatedSkillInstructions", blocks.join("\n\n")));
   }
 
   const indexRows = (opts.autoIndexSkills ?? []).filter(
@@ -482,10 +486,10 @@ export function buildSkillSystemSection(opts: {
   if (indexRows.length > 0) {
     const lines = indexRows.slice(0, 60).map((s) => {
       const desc = s.description.trim().replace(/\s+/g, " ").slice(0, 140);
-      return `- \`${s.name.trim()}\`: ${desc || "自定义技能"}`;
+      return `- \`${s.name.trim()}\`: ${desc || msgText("customSkill")}`;
     });
     sections.push(
-      `当前环境已装配的可用 Skills 目录索引（用户可通过输入框 Skill 选择器按需激活全文）：\n${lines.join("\n")}`,
+      msgText("availableSkillsActivateFullInstructionsWithThe", lines.join("\n")),
     );
   }
 
@@ -534,13 +538,13 @@ function resolveReplyQuote(
     if (quoted && !includedIds.has(quoted.id) && quoted.text) {
       const body =
         quoted.text.length > MAX_QUOTED_MESSAGE_CHARS
-          ? `${quoted.text.slice(0, MAX_QUOTED_MESSAGE_CHARS)}\n…（引用内容过长已截断）`
+          ? msgText("quoteTruncated", quoted.text.slice(0, MAX_QUOTED_MESSAGE_CHARS))
           : quoted.text;
-      const sender = msg.replyTo.senderName || quoted.senderName || "消息";
-      return `引用 ${sender} 的消息：\n${body}`;
+      const sender = msg.replyTo.senderName || quoted.senderName || msgText("message");
+      return msgText("quotedMessage", sender, body);
     }
   }
-  return msg.replyTo.excerpt ? `引用：\n${msg.replyTo.excerpt}` : "";
+  return msg.replyTo.excerpt ? msgText("quote", msg.replyTo.excerpt) : "";
 }
 
 function mergeConsecutiveTurns(turns: ApiTurnPayload[]): ApiTurnPayload[] {
@@ -600,12 +604,12 @@ export function apiTurns(
       } else if (msg.senderType === "bot") {
         turns.push({
           role: "user",
-          content: `[群聊记录 · ${msg.senderName || "其他 Bot"} 的回复]：\n${msg.text}`,
+          content: msgText("groupChatReplyFrom", msg.senderName || msgText("anotherBot"), msg.text),
         });
       } else {
         const quote = resolveReplyQuote(msg, msgById, includedIds);
         const body = quote ? `${quote}\n\n${msg.text}` : msg.text;
-        const content = msg.apiRecipients?.includes(botId) ? body : `[群聊记录 · 用户发言]：\n${body}`;
+        const content = msg.apiRecipients?.includes(botId) ? body : msgText("groupChatUser", body);
         turns.push({ role: "user", content });
       }
       if (msg.id) includedIds.add(msg.id);
@@ -644,7 +648,7 @@ export function apiTurns(
     sysParts.push(opts.systemPrompt.trim());
   }
   if (opts?.projectBackground?.trim()) {
-    sysParts.push(`当前项目背景说明：\n${opts.projectBackground.trim()}`);
+    sysParts.push(msgText("projectBackground", opts.projectBackground.trim()));
   }
   if (sysParts.length > 0 && recent.length > 0) {
     recent.unshift({ role: "system", content: sysParts.join("\n\n") });

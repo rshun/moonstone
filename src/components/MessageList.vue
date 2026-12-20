@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { msgText, diagnostic, botReplyText, inlineLabel, quoteSender } from "@/i18n/messages";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n } from "@/i18n";
 import { groupMessagesForDisplay, type CompareDisplayItem } from "@/services/compare";
@@ -31,6 +32,12 @@ const emit = defineEmits<{
 
 const store = useWorkbenchStore();
 const { t } = useI18n();
+
+function senderLabel(msg: ChatMessage): string {
+  if (msg.senderType === "user" && ["你", "You"].includes(msg.senderName)) return msgText("you");
+  if (msg.senderType === "system" && ["系统", "System"].includes(msg.senderName)) return msgText("system");
+  return msg.senderName;
+}
 const containerRef = ref<HTMLElement | null>(null);
 const stickToBottom = ref(true);
 const nowTick = ref(Date.now());
@@ -745,7 +752,7 @@ onBeforeUnmount(() => {
             :title="t('msg.pinnedJumpTitle')"
             @click="jumpToPinnedMessage(pm.id)"
           >
-            <span class="mf-pinned-sender">{{ pm.senderName }}</span>
+            <span class="mf-pinned-sender">{{ senderLabel(pm) }}</span>
             <span class="mf-pinned-snippet">{{
               pm.summary?.trim() || pm.text.replace(/\s+/g, " ").slice(0, 96)
             }}</span>
@@ -899,7 +906,7 @@ onBeforeUnmount(() => {
               <div class="mf-compare-col-head">
                 <div class="mf-compare-col-title">
                   <BotAvatar :bot-id="msg.botId" :fallback="msg.senderAvatar" :color="msg.senderColor" />
-                  <span class="mf-sender-name">{{ msg.senderName }}</span>
+                  <span class="mf-sender-name">{{ senderLabel(msg) }}</span>
                   <span class="mf-msg-time">{{ formatTime(msg.createdAt) }}</span>
                 </div>
                 <div class="mf-compare-col-actions">
@@ -942,7 +949,7 @@ onBeforeUnmount(() => {
                 <div class="mf-markdown mf-reasoning-body" v-html="renderMarkdown(msg.reasoning)" />
               </details>
               <!-- eslint-disable-next-line vue/no-v-html -->
-              <div v-if="msg.text" class="mf-markdown" v-html="renderMarkdown(msg.text)" />
+              <div v-if="msg.text" class="mf-markdown" v-html="renderMarkdown(botReplyText(msg.text))" />
               <div v-if="msg.usage || msg.durationMs || msg.modelName" class="mf-usage-meta">
                 {{ formatUsageSummary(msg.usage, msg.durationMs, msg.modelName) }}
               </div>
@@ -962,7 +969,7 @@ onBeforeUnmount(() => {
           </div>
           <div v-else class="mf-bubble">
             <div class="mf-bubble-meta">
-              <span class="mf-sender-name">{{ item.message.senderName }}</span>
+              <span class="mf-sender-name">{{ senderLabel(item.message) }}</span>
               <span class="mf-msg-time">{{ formatTime(item.message.createdAt) }}</span>
             </div>
             <!-- eslint-disable-next-line vue/no-v-html -->
@@ -1001,7 +1008,7 @@ onBeforeUnmount(() => {
           <div class="mf-report-card-head">
             <div class="mf-report-card-title">
               <span>{{ msg.summaryMode === "compact" ? "🗜" : "📋" }}</span>
-              <strong>{{ msg.text || t("composer.meetingReport") }}</strong>
+              <strong>{{ msg.compactedCount != null ? msgText("messages", msg.summaryMode === "compact" ? msgText("summary") : msgText("reportLabel"), msg.compactedCount) : t("composer.meetingReport") }}</strong>
               <span v-if="msg.useAsContextAnchor" class="mf-report-anchor-badge">
                 {{ t("msg.anchorBadge") }}
               </span>
@@ -1088,7 +1095,7 @@ onBeforeUnmount(() => {
 
         <div v-else class="mf-context-divider">
           <span class="mf-context-divider-line" />
-          <span class="mf-context-divider-label">🧹 {{ msg.text }}</span>
+          <span class="mf-context-divider-label">🧹 {{ msgText("contextDivider") }}</span>
           <button
             v-if="!store.isSelectingMessages"
             type="button"
@@ -1125,7 +1132,7 @@ onBeforeUnmount(() => {
 
       <div class="mf-bubble">
         <div class="mf-bubble-meta">
-          <span class="mf-sender-name">{{ msg.senderName }}</span>
+          <span class="mf-sender-name">{{ senderLabel(msg) }}</span>
           <span class="mf-msg-time">{{ formatTime(msg.createdAt) }}</span>
           <span v-if="msg.pinned" class="mf-pinned-badge">{{ t("msg.pinnedBadge") }}</span>
           <button
@@ -1243,7 +1250,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="msg.replyTo" class="mf-quote-box">
-          <div class="mf-quote-sender">{{ msg.replyTo.senderName }}</div>
+          <div class="mf-quote-sender">{{ quoteSender(msg.replyTo.senderName) }}</div>
           <div class="mf-quote-text">{{ msg.replyTo.excerpt }}</div>
         </div>
 
@@ -1254,7 +1261,7 @@ onBeforeUnmount(() => {
         </details>
 
         <template v-if="msg.text">
-          <template v-for="(seg, segIdx) in splitAttachmentTextBlocks(msg.text)" :key="`${msg.id}_seg_${segIdx}`">
+          <template v-for="(seg, segIdx) in splitAttachmentTextBlocks(msg.senderType === 'bot' ? botReplyText(msg.text) : msg.text)" :key="`${msg.id}_seg_${segIdx}`">
             <!-- eslint-disable-next-line vue/no-v-html -->
             <div v-if="seg.kind === 'text'" class="mf-markdown" v-html="renderMarkdown(seg.content)" />
             <div v-else class="mf-doc-preview-card" @click.stop>
@@ -1341,7 +1348,7 @@ onBeforeUnmount(() => {
               :disabled="isButtonPending(msg, btn.command)"
               @click="store.clickInlineButton(msg, btn)"
             >
-              {{ isButtonPending(msg, btn.command) ? t("msg.running") : btn.label }}
+              {{ isButtonPending(msg, btn.command) ? t("msg.running") : inlineLabel(btn.command, btn.label) }}
             </button>
           </div>
         </div>
@@ -1400,7 +1407,7 @@ onBeforeUnmount(() => {
               <span v-if="prog.cancelPhase === 'cancelling'" class="mf-cancel-badge cancelling">
                 {{ t("msg.cancelling") }}
               </span>
-              <span v-else>{{ prog.text }}</span>
+              <span v-else>{{ diagnostic(prog.text, msgText("processing")) }}</span>
             </div>
             <div class="mf-progress-sub">{{ t("msg.elapsed", { sec: formatElapsed(prog.startedAt) }) }}</div>
           </div>

@@ -1,3 +1,4 @@
+import { msgText, diagnostic } from "../i18n/messages.ts";
 import type {
   AttachmentMeta,
   BotConfig,
@@ -46,6 +47,10 @@ export interface BotClientCallbacks {
   getLastSeq: (botId: string) => number;
 }
 
+function httpFailure(detail: string | undefined, fallback: string): Error {
+  return new Error(detail ? diagnostic(detail, fallback) : fallback);
+}
+
 export function buildBotBaseUrl(bot: Pick<BotConfig, "host" | "port">): string {
   const host = (bot.host || "127.0.0.1").trim();
   return `http://${host}:${bot.port}`;
@@ -86,7 +91,7 @@ export async function shutdownBot(
   });
   if (!resp.ok) {
     const err = (await resp.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || `停机请求失败 (HTTP ${resp.status})`);
+    throw httpFailure(err.error, msgText("shutdownFailedHTTP", resp.status));
   }
   return (await resp.json()) as LifecycleActionResponse;
 }
@@ -100,7 +105,7 @@ export async function restartBot(
   });
   if (!resp.ok) {
     const err = (await resp.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || `重启请求失败 (HTTP ${resp.status})`);
+    throw httpFailure(err.error, msgText("restartFailedHTTP", resp.status));
   }
   return (await resp.json()) as LifecycleActionResponse;
 }
@@ -114,7 +119,7 @@ export async function checkBotUpgrade(
   });
   if (!resp.ok) {
     const err = (await resp.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || `检查更新失败 (HTTP ${resp.status})`);
+    throw httpFailure(err.error, msgText("updateCheckFailedHTTP", resp.status));
   }
   return (await resp.json()) as BotUpgradeCheckInfo;
 }
@@ -137,7 +142,7 @@ export async function runBotUpgrade(
   });
   if (!resp.ok) {
     const err = (await resp.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || `执行在线升级失败 (HTTP ${resp.status})`);
+    throw httpFailure(err.error, msgText("upgradeFailedHTTP", resp.status));
   }
   return (await resp.json()) as BotUpgradeRunInfo;
 }
@@ -191,7 +196,7 @@ export class BotConnection {
         this.callbacks.onStatusChange(
           this.bot.id,
           "offline",
-          err instanceof Error ? err.message : "连接失败",
+          err instanceof Error ? err.message : msgText("connectionFailed"),
         );
         this.scheduleReconnect();
       });
@@ -255,7 +260,7 @@ export class BotConnection {
     });
     if (!resp.ok) {
       const err = (await resp.json().catch(() => ({}))) as { error?: string };
-      throw new Error(err.error || `HTTP ${resp.status}`);
+      throw httpFailure(err.error, `HTTP ${resp.status}`);
     }
     return (await resp.json()) as { accepted: boolean; duplicate: boolean };
   }
@@ -273,7 +278,7 @@ export class BotConnection {
       },
     );
     if (!resp.ok) {
-      throw new Error(`取消失败 (HTTP ${resp.status})`);
+      throw new Error(msgText("cancellationFailedHTTP", resp.status));
     }
   }
 
@@ -291,7 +296,7 @@ export class BotConnection {
     );
     if (!resp.ok) {
       const err = (await resp.json().catch(() => ({}))) as { error?: string };
-      throw new Error(err.error || `同步上下文失败 (HTTP ${resp.status})`);
+      throw httpFailure(err.error, msgText("contextSyncFailedHTTP", resp.status));
     }
   }
 
@@ -305,7 +310,7 @@ export class BotConnection {
     });
     if (!resp.ok) {
       const err = (await resp.json().catch(() => ({}))) as { error?: string };
-      throw new Error(err.error || `上传失败 (HTTP ${resp.status})`);
+      throw httpFailure(err.error, msgText("uploadFailedHTTP", resp.status));
     }
     const meta = (await resp.json()) as AttachmentMeta;
     meta.botId = this.bot.id;
@@ -318,7 +323,7 @@ export class BotConnection {
       { headers: { Authorization: `Bearer ${this.bot.token}` } },
     );
     if (!resp.ok) {
-      throw new Error(`下载附件失败 (HTTP ${resp.status})`);
+      throw new Error(msgText("attachmentDownloadFailedHTTP", resp.status));
     }
     return resp.blob();
   }
@@ -363,7 +368,7 @@ export class BotConnection {
 
     ws.onerror = () => {
       if (!this.closed) {
-        this.callbacks.onStatusChange(this.bot.id, "error", "WebSocket 连接中断");
+        this.callbacks.onStatusChange(this.bot.id, "error", msgText("webSocketDisconnected"));
       }
     };
 

@@ -1,3 +1,4 @@
+import { msgText, nativeError, diagnostic } from "../i18n/messages.ts";
 import type {
   ApiChatChunkEvent,
   ApiChatResult,
@@ -46,27 +47,31 @@ export function isTauriRuntime(): boolean {
 }
 
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>, isCurrent?: () => boolean): Promise<T> {
-  if (isCurrent && !isCurrent()) throw new Error("请求已取消");
+  if (isCurrent && !isCurrent()) throw new Error(msgText("requestCanceled"));
   const { invoke } = await import("@tauri-apps/api/core");
-  if (isCurrent && !isCurrent()) throw new Error("请求已取消");
-  return invoke<T>(cmd, args);
+  if (isCurrent && !isCurrent()) throw new Error(msgText("requestCanceled"));
+  try {
+    return await invoke<T>(cmd, args);
+  } catch (error) {
+    throw nativeError(error, args);
+  }
 }
 
 const LS_STATE_KEY = "moonstone:workbench_v1";
 const LEGACY_LS_STATE_KEY = "mayflower:workbench_v1";
 
 export async function checkApiProfile(profile: ApiProfile): Promise<void> {
-  if (!isTauriRuntime()) throw new Error("直连和 API Bot 需要 Moonstone 桌面版");
+  if (!isTauriRuntime()) throw new Error(msgText("directAndAPIBotsRequireMoonstoneDesktop"));
   return tauriInvoke("check_api_profile", { profile });
 }
 
 export async function listApiModels(profile: ApiProfile): Promise<string[]> {
-  if (!isTauriRuntime()) throw new Error("拉取模型列表需要 Moonstone 桌面版");
+  if (!isTauriRuntime()) throw new Error(msgText("fetchingModelsRequiresMoonstoneDesktop"));
   return tauriInvoke<string[]>("list_api_models", { profile });
 }
 
 export async function saveApiSecret(secretId: string, secret: string): Promise<void> {
-  if (!isTauriRuntime()) throw new Error("加密保存密钥需要 Moonstone 桌面版");
+  if (!isTauriRuntime()) throw new Error(msgText("encryptedKeyStorageRequiresMoonstoneDesktop"));
   return tauriInvoke("save_api_secret", { secretId, secret });
 }
 
@@ -104,7 +109,7 @@ export async function requestApiChat(
     }, isCurrent);
   }
   const { listen } = await import("@tauri-apps/api/event");
-  if (isCurrent && !isCurrent()) throw new Error("请求已取消");
+  if (isCurrent && !isCurrent()) throw new Error(msgText("requestCanceled"));
   const unlisten = await listen<ApiChatChunkEvent>("api-chat-chunk", (ev) => {
     if (ev.payload?.requestId === requestId) {
       if (isCurrent && !isCurrent()) return;
@@ -112,7 +117,7 @@ export async function requestApiChat(
     }
   });
   try {
-    if (isCurrent && !isCurrent()) throw new Error("请求已取消");
+    if (isCurrent && !isCurrent()) throw new Error(msgText("requestCanceled"));
     return await tauriInvoke<ApiChatResult>("api_chat", {
       profile,
       messages,
@@ -132,7 +137,7 @@ export function defaultExtensionsConfig(): ExtensionsConfig {
     mcpSources: [
       {
         id: "moonstone",
-        label: "Moonstone 默认",
+        label: msgText("moonstoneDefault"),
         path: "~/.moonstone/mcp_config.json",
         format: "json",
         enabled: true,
@@ -172,7 +177,7 @@ export async function listSkillsNative(workDir?: string): Promise<SkillSummary[]
 
 export async function readSkillNative(name: string, workDir?: string): Promise<SkillContent> {
   if (!isTauriRuntime()) {
-    throw new Error("读取 Skill 需要 Moonstone 桌面版");
+    throw new Error(msgText("readingSkillsRequiresMoonstoneDesktop"));
   }
   return tauriInvoke<SkillContent>("read_skill", {
     name,
@@ -187,9 +192,11 @@ export async function listMcpServersNative(): Promise<McpServerSummary[]> {
 
 export async function probeMcpServerNative(serverName: string): Promise<McpProbeResult> {
   if (!isTauriRuntime()) {
-    throw new Error("探测 MCP 服务需要 Moonstone 桌面版");
+    throw new Error(msgText("mcpDesktopRequired"));
   }
-  return tauriInvoke<McpProbeResult>("probe_mcp_server", { serverName });
+  const result = await tauriInvoke<McpProbeResult>("probe_mcp_server", { serverName });
+  if (result.error) result.error = diagnostic(result.error);
+  return result;
 }
 
 export async function openExtensionPathNative(
@@ -197,7 +204,7 @@ export async function openExtensionPathNative(
   pathOverride?: string,
 ): Promise<string> {
   if (!isTauriRuntime()) {
-    throw new Error("浏览器预览模式不支持打开本地目录或配置文件");
+    throw new Error(msgText("theBrowserPreviewCannotOpenLocalFolders"));
   }
   return tauriInvoke<string>("open_extension_path", {
     targetKind,
@@ -211,8 +218,8 @@ export async function pickMcpConfigFileNative(): Promise<string | null> {
   const selected = await open({
     directory: false,
     multiple: false,
-    title: "选择 MCP 配置文件 (JSON / TOML)",
-    filters: [{ name: "MCP 配置文件 (JSON / TOML)", extensions: ["json", "toml"] }],
+    title: msgText("selectMCPConfigurationJSONTOML"),
+    filters: [{ name: msgText("mcpConfigFilter"), extensions: ["json", "toml"] }],
   });
   return typeof selected === "string" ? selected : null;
 }
@@ -239,7 +246,7 @@ export async function readProjectFileNative(
   relPath: string,
 ): Promise<ProjectFileContent> {
   if (!isTauriRuntime()) {
-    throw new Error("读取项目本地文件需要 Moonstone 桌面版");
+    throw new Error(msgText("readingProjectFilesRequiresMoonstoneDesktop"));
   }
   return tauriInvoke<ProjectFileContent>("read_project_file", { workDir, relPath });
 }
@@ -262,7 +269,7 @@ export async function getGitContextNative(
   logLimit = 10,
 ): Promise<GitContextSnapshot> {
   if (!isTauriRuntime()) {
-    throw new Error("读取 Git 上下文需要 Moonstone 桌面版");
+    throw new Error(msgText("gitContextRequiresMoonstoneDesktop"));
   }
   return tauriInvoke<GitContextSnapshot>("get_git_context", {
     workDir,
@@ -626,21 +633,21 @@ export async function pickLocalDirectory(): Promise<string | null> {
     return null;
   }
   const { open } = await import("@tauri-apps/plugin-dialog");
-  const selected = await open({ directory: true, multiple: false, title: "选择项目工作目录" });
+  const selected = await open({ directory: true, multiple: false, title: msgText("selectProjectFolder") });
   return typeof selected === "string" ? selected : null;
 }
 
 export async function exportJsonDocument(
   defaultFileName: string,
   jsonContent: string,
-  title = "导出工作项目为 JSON",
+  title = msgText("exportProjectAsJSON"),
 ): Promise<string | null> {
   if (isTauriRuntime()) {
     const { save } = await import("@tauri-apps/plugin-dialog");
     const selected = await save({
       title,
       defaultPath: defaultFileName,
-      filters: [{ name: "JSON 文件", extensions: ["json"] }],
+      filters: [{ name: msgText("jsonFiles"), extensions: ["json"] }],
     });
     if (!selected || typeof selected !== "string") {
       return null;
@@ -666,14 +673,14 @@ export async function exportJsonDocument(
 export async function exportMarkdownDocument(
   defaultFileName: string,
   markdownContent: string,
-  title = "导出 Markdown 纪要",
+  title = msgText("exportMarkdownNotes"),
 ): Promise<string | null> {
   if (isTauriRuntime()) {
     const { save } = await import("@tauri-apps/plugin-dialog");
     const selected = await save({
       title,
       defaultPath: defaultFileName,
-      filters: [{ name: "Markdown 文件", extensions: ["md", "markdown"] }],
+      filters: [{ name: msgText("markdownFiles"), extensions: ["md", "markdown"] }],
     });
     if (!selected || typeof selected !== "string") {
       return null;
@@ -697,7 +704,7 @@ export async function exportMarkdownDocument(
 }
 
 export async function pickAndReadJsonDocument(
-  title = "选择 Moonstone JSON 导入包",
+  title = msgText("selectAMoonstoneJSONPackage"),
 ): Promise<{ path: string; content: string } | null> {
   if (isTauriRuntime()) {
     const { open } = await import("@tauri-apps/plugin-dialog");
@@ -705,7 +712,7 @@ export async function pickAndReadJsonDocument(
       directory: false,
       multiple: false,
       title,
-      filters: [{ name: "Moonstone JSON 包", extensions: ["json"] }],
+      filters: [{ name: msgText("moonstoneJSONPackage"), extensions: ["json"] }],
     });
     if (!selected || typeof selected !== "string") {
       return null;
@@ -751,7 +758,7 @@ export async function pickAndReadJsonDocument(
 
 export async function openProjectFileNative(workDir: string, relPath: string): Promise<void> {
   if (!isTauriRuntime()) {
-    throw new Error("浏览器预览模式不支持直接打开本地路径，请在 Tauri 桌面端中使用。");
+    throw new Error(msgText("useTheDesktopAppToOpenLocal"));
   }
   await tauriInvoke<void>("open_project_file", { workDir, relPath });
 }
@@ -781,7 +788,7 @@ export async function discoverLocalBots(): Promise<DiscoveredLocalBot[]> {
 
 export async function startLocalBot(exePath: string, workDir: string): Promise<void> {
   if (!isTauriRuntime()) {
-    throw new Error("浏览器预览模式不支持直接拉起本地进程，请在 Tauri 桌面端中使用。");
+    throw new Error(msgText("useTheDesktopAppToStartLocal"));
   }
   await tauriInvoke<void>("start_local_bot", { exePath, workDir });
 }
@@ -792,14 +799,14 @@ export async function setLocalBotAutostart(
   enable: boolean,
 ): Promise<boolean> {
   if (!isTauriRuntime()) {
-    throw new Error("浏览器预览模式不支持设置系统开机自启动，请在 Tauri 桌面端中使用。");
+    throw new Error(msgText("useTheDesktopAppToConfigureStartup"));
   }
   return tauriInvoke<boolean>("set_local_bot_autostart", { exePath, workDir, enable });
 }
 
 export async function readLocalBotLog(logPath: string, tailBytes = 32768): Promise<string> {
   if (!isTauriRuntime()) {
-    return "浏览器预览模式无法直接读取本地日志文件，请在 Tauri 桌面端中查看。";
+    return msgText("logsDesktopRequired");
   }
   return tauriInvoke<string>("read_local_bot_log", { logPath, tailBytes });
 }
@@ -873,7 +880,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "1.0.5"): Promise<string> {
+export async function getAppVersionNative(fallback = "1.0.6"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -885,7 +892,7 @@ export async function getAppVersionNative(fallback = "1.0.5"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "1.0.5"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "1.0.6"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }
@@ -893,7 +900,7 @@ export async function checkAppUpdateNative(currentFallback = "1.0.5"): Promise<A
     headers: { Accept: "application/vnd.github+json" },
   });
   if (!resp.ok) {
-    throw new Error(`请求 GitHub Releases 失败 (HTTP ${resp.status})`);
+    throw new Error(msgText("gitHubReleasesRequestFailedHTTP", resp.status));
   }
   const data = (await resp.json()) as {
     tag_name?: string;
@@ -934,7 +941,7 @@ export async function downloadAndInstallAppUpdateNative(
   onProgress?: (payload: AppUpdateProgressPayload) => void,
 ): Promise<void> {
   if (!isTauriRuntime()) {
-    throw new Error("浏览器预览模式不支持自动覆盖安装，请在 Tauri 桌面端中使用。");
+    throw new Error(msgText("useTheDesktopAppForAutomaticInstallation"));
   }
   const { listen } = await import("@tauri-apps/api/event");
   const unlisten = await listen<AppUpdateProgressPayload>("app-update-progress", (ev) => {
@@ -950,6 +957,10 @@ export async function downloadAndInstallAppUpdateNative(
   } finally {
     unlisten();
   }
+}
+
+export async function setNativeLanguage(english: boolean): Promise<void> {
+  if (isTauriRuntime()) await tauriInvoke<void>("set_ui_language", { english });
 }
 
 export async function setCloseToTrayNative(enabled: boolean): Promise<void> {
@@ -1098,7 +1109,7 @@ export async function syncPullRemoteChangesNative(
   if (!isTauriRuntime()) {
     return {
       ready: false,
-      warning: "仅 Tauri 桌面端支持本地网盘目录同步",
+      warning: msgText("cloudFolderSyncRequiresTheDesktopApp"),
       peerStates: [],
       remoteOps: [],
       remoteOpEntries: [],
@@ -1123,7 +1134,7 @@ export async function syncMatchLocalReposNative(
 
 export async function saveSyncPassphraseNative(passphrase: string): Promise<void> {
   if (!isTauriRuntime()) {
-    throw new Error("仅桌面端支持系统原生凭据库保存同步口令");
+    throw new Error(msgText("systemCredentialStorageForSyncRequiresThe"));
   }
   await tauriInvoke<void>("sync_save_passphrase", { passphrase });
 }

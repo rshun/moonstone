@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { quoteSender } from "@/i18n/messages";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n, type I18nKey } from "@/i18n";
@@ -1274,7 +1275,7 @@ onBeforeUnmount(() => {
     <!-- Reply Quote Bar -->
     <div v-if="store.replyDraft" class="mf-reply-bar">
       <div class="mf-reply-bar-body">
-        <span class="mf-reply-bar-label">{{ t("composer.quotePrefix", { name: store.replyDraft.senderName }) }}</span>
+        <span class="mf-reply-bar-label">{{ t("composer.quotePrefix", { name: quoteSender(store.replyDraft.senderName) }) }}</span>
         <span class="mf-reply-bar-text">{{ store.replyDraft.excerpt }}</span>
       </div>
       <label

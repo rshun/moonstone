@@ -69,7 +69,7 @@ fn known_mcp_presets() -> [(&'static str, &'static str, &'static str, &'static s
     [
         (
             "moonstone",
-            "Moonstone 默认",
+            native_text!("Moonstone default", "Moonstone 默认"),
             "~/.moonstone/mcp_config.json",
             "json",
         ),
@@ -233,7 +233,7 @@ pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
 }
 
 fn default_extensions_config_path() -> Result<PathBuf, String> {
-    let home = user_home_dir().ok_or("找不到本机用户目录")?;
+    let home = user_home_dir().ok_or(native_text!("Home directory not found", "找不到本机用户目录"))?;
     Ok(home.join(".moonstone").join("extensions.json"))
 }
 
@@ -292,8 +292,8 @@ fn source_from_legacy_path(raw_path: &str) -> McpSourceEntry {
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|s| !s.is_empty())
-        .map(|n| format!("自定义 ({n})"))
-        .unwrap_or_else(|| "自定义 MCP 配置".to_owned());
+        .map(|n| native_format!("Custom ({n})", "自定义 ({n})"))
+        .unwrap_or_else(|| native_text!("Custom MCP configuration", "自定义 MCP 配置").to_owned());
     McpSourceEntry {
         id: "custom".to_owned(),
         label,
@@ -429,11 +429,11 @@ fn save_extensions_config_to_path(
 ) -> Result<ExtensionsConfig, String> {
     let clean = sanitize_config(cfg);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建扩展配置目录失败: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| native_format!("Could not create extension configuration folder: {e}", "创建扩展配置目录失败: {e}"))?;
     }
     let json =
-        serde_json::to_string_pretty(&clean).map_err(|e| format!("序列化扩展配置失败: {e}"))?;
-    fs::write(path, format!("{json}\n")).map_err(|e| format!("保存扩展配置失败: {e}"))?;
+        serde_json::to_string_pretty(&clean).map_err(|e| native_format!("Could not serialize extension configuration: {e}", "序列化扩展配置失败: {e}"))?;
+    fs::write(path, format!("{json}\n")).map_err(|e| native_format!("Could not save extension configuration: {e}", "保存扩展配置失败: {e}"))?;
     Ok(clean)
 }
 
@@ -452,8 +452,8 @@ pub fn save_extensions_config(config: ExtensionsConfig) -> Result<ExtensionsConf
 pub fn detect_common_extension_paths() -> Result<DetectedExtensionPaths, String> {
     let cfg_path = default_extensions_config_path()?;
     let skill_candidates = [
-        ("Gemini 全局 Skills", "~/.gemini/config/skills"),
-        ("通用 Agent Skills", "~/.agents/skills"),
+        (native_text!("Global Gemini skills", "Gemini 全局 Skills"), "~/.gemini/config/skills"),
+        (native_text!("Shared agent skills", "通用 Agent Skills"), "~/.agents/skills"),
         ("Moonstone Skills", "~/.moonstone/skills"),
     ];
     let mut items: Vec<DetectedExtensionPathItem> = skill_candidates
@@ -600,7 +600,7 @@ fn fallback_description_from_body(body: &str) -> String {
         }
         return t.chars().take(180).collect();
     }
-    "自定义 Skill 指南".to_owned()
+    native_text!("Custom skill guide", "自定义 Skill 指南").to_owned()
 }
 
 fn resolve_skill_md_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -722,16 +722,16 @@ pub(crate) fn read_skill_from_config(
 ) -> Result<SkillContent, String> {
     let target = name.trim().to_ascii_lowercase();
     if target.is_empty() {
-        return Err("Skill 名称不能为空".into());
+        return Err(native_text!("Skill name cannot be empty", "Skill 名称不能为空").into());
     }
     let items = discover_skills_with_paths(cfg, work_dir);
     let Some((summary, path)) = items
         .into_iter()
         .find(|(s, _)| s.name.to_ascii_lowercase() == target)
     else {
-        return Err(format!("未找到 Skill：{name}"));
+        return Err(native_format!("Skill not found: {name}", "未找到 Skill：{name}"));
     };
-    let raw = fs::read_to_string(&path).map_err(|e| format!("读取 Skill 内容失败: {e}"))?;
+    let raw = fs::read_to_string(&path).map_err(|e| native_format!("Could not read skill: {e}", "读取 Skill 内容失败: {e}"))?;
     let (_, _, body) = parse_skill_frontmatter(&raw);
     let body_trimmed = body.trim();
     let max_chars = MAX_SKILL_READ_BYTES as usize;
@@ -742,8 +742,8 @@ pub(crate) fn read_skill_from_config(
         while end > 0 && !body_trimmed.is_char_boundary(end) {
             end -= 1;
         }
-        format!(
-            "{}\n\n…（Skill 正文过长，已截断至 64KB）",
+        native_format!(
+            "{}\n\n… (skill truncated to 64 KB)", "{}\n\n…（Skill 正文过长，已截断至 64KB）",
             &body_trimmed[..end]
         )
     } else {
@@ -765,21 +765,21 @@ pub fn read_skill(name: String, work_dir: Option<String>) -> Result<SkillContent
 }
 
 fn validate_mcp_http_url(raw: &str) -> Result<String, String> {
-    let url = tauri::Url::parse(raw.trim()).map_err(|_| "MCP URL 格式无效".to_owned())?;
+    let url = tauri::Url::parse(raw.trim()).map_err(|_| native_text!("Invalid MCP URL", "MCP URL 格式无效").to_owned())?;
     let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     if !(url.scheme() == "https" || (local && url.scheme() == "http"))
         || url.host_str().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
     {
-        return Err("MCP HTTP 地址仅支持 HTTPS（本机回环可用 HTTP），且不允许内嵌凭据".into());
+        return Err(native_text!("Use HTTPS or loopback HTTP for MCP endpoints without embedded credentials", "MCP HTTP 地址仅支持 HTTPS（本机回环可用 HTTP），且不允许内嵌凭据").into());
     }
     Ok(url.to_string())
 }
 
 fn sanitize_url_preview(raw: &str) -> String {
     let Ok(mut url) = tauri::Url::parse(raw.trim()) else {
-        return "[无效 URL]".to_owned();
+        return native_text!("[invalid URL]", "[无效 URL]").to_owned();
     };
     let _ = url.set_username("");
     let _ = url.set_password(None);
@@ -823,7 +823,7 @@ fn sanitize_command_preview(command: &str, args: &[String]) -> String {
     for arg in args.iter().take(6) {
         let lower = arg.to_ascii_lowercase();
         if prev_flag_sensitive || is_sensitive_arg_value(arg) {
-            parts.push("[已隐藏]".to_owned());
+            parts.push(native_text!("[redacted]", "[已隐藏]").to_owned());
             prev_flag_sensitive = false;
         } else {
             prev_flag_sensitive = lower.starts_with('-')
@@ -837,7 +837,7 @@ fn sanitize_command_preview(command: &str, args: &[String]) -> String {
         }
     }
     if args.len() > 6 {
-        parts.push(format!("…(+{} 参数)", args.len() - 6));
+        parts.push(native_format!("…(+{} arguments)", "…(+{} 参数)", args.len() - 6));
     }
     parts.join(" ")
 }
@@ -868,7 +868,7 @@ fn extract_mcp_servers_map(source: &McpSourceEntry, raw: &str) -> Result<serde_j
     }
     let clean_raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let val: Value =
-        serde_json::from_str(clean_raw).map_err(|e| format!("MCP 配置 JSON 格式无效: {e}"))?;
+        serde_json::from_str(clean_raw).map_err(|e| native_format!("Invalid MCP JSON: {e}", "MCP 配置 JSON 格式无效: {e}"))?;
     let servers_obj = val
         .get("mcpServers")
         .or_else(|| val.get("servers"))
@@ -883,7 +883,7 @@ fn push_source_error(out: &mut Vec<RawMcpServer>, source: &McpSourceEntry, err: 
         source_id: source.id.clone(),
         source_label: source.label.clone(),
         source_path: source.path.clone(),
-        name: "（配置文件解析失败）".to_owned(),
+        name: native_text!("(Configuration parsing failed)", "（配置文件解析失败）").to_owned(),
         transport: RawMcpTransport::Stdio {
             command: String::new(),
             args: Vec::new(),
@@ -911,14 +911,14 @@ fn parse_mcp_servers_for_source(
     };
     if meta.len() > MAX_MCP_CONFIG_BYTES {
         let mut out = Vec::new();
-        push_source_error(&mut out, source, "MCP 配置文件超过 512KB 上限".to_owned());
+        push_source_error(&mut out, source, native_text!("MCP configuration exceeds 512 KB", "MCP 配置文件超过 512KB 上限").to_owned());
         return out;
     }
     let raw = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) => {
             let mut out = Vec::new();
-            push_source_error(&mut out, source, format!("读取 MCP 配置文件失败: {e}"));
+            push_source_error(&mut out, source, native_format!("Could not read MCP configuration: {e}", "读取 MCP 配置文件失败: {e}"));
             return out;
         }
     };
@@ -1023,7 +1023,7 @@ fn parse_mcp_servers_for_source(
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let config_error = if command.is_empty() {
-            Some("缺少 command 或 url 字段".to_owned())
+            Some(native_text!("Missing command or URL", "缺少 command 或 url 字段").to_owned())
         } else {
             None
         };
@@ -1159,10 +1159,10 @@ pub async fn probe_mcp_server(server_name: String) -> Result<McpProbeResult, Str
         .find(|s| s.key == server_name)
         .or_else(|| raw_list.iter().find(|s| s.name == server_name))
         .cloned()
-        .ok_or_else(|| format!("未在 MCP 配置中找到服务：{server_name}"))?;
+        .ok_or_else(|| native_format!("MCP server not found: {server_name}", "未在 MCP 配置中找到服务：{server_name}"))?;
     tauri::async_runtime::spawn_blocking(move || mcp_client::probe_server(&target))
         .await
-        .map_err(|_| "探测 MCP 服务任务异常".to_string())
+        .map_err(|_| native_text!("MCP probe failed", "探测 MCP 服务任务异常").to_string())
 }
 
 #[tauri::command]
@@ -1196,20 +1196,20 @@ pub fn open_extension_path(
                     .iter()
                     .any(|(_, _, preset_path, _)| preset_path.eq_ignore_ascii_case(req_raw));
             if !allowed {
-                return Err("仅允许打开已配置或标准预设 MCP 配置文件".into());
+                return Err(native_text!("Only configured or standard MCP configuration files may be opened", "仅允许打开已配置或标准预设 MCP 配置文件").into());
             }
             let p = expand_tilde(req_raw);
             let default_p = expand_tilde(&default_raw);
             // Never auto-create or modify third-party Agent config files (Gemini / Codex / Claude / OpenCode).
             if !p.exists() && p == default_p {
                 if let Some(parent) = p.parent() {
-                    fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+                    fs::create_dir_all(parent).map_err(|e| native_format!("Could not create folder: {e}", "创建目录失败: {e}"))?;
                 }
                 fs::write(&p, "{\n  \"mcpServers\": {}\n}\n")
-                    .map_err(|e| format!("创建默认 MCP 配置文件失败: {e}"))?;
+                    .map_err(|e| native_format!("Could not create default MCP configuration: {e}", "创建默认 MCP 配置文件失败: {e}"))?;
             }
             if !p.exists() {
-                return Err(format!("MCP 配置文件不存在：{}", p.to_string_lossy()));
+                return Err(native_format!("MCP configuration missing: {}", "MCP 配置文件不存在：{}", p.to_string_lossy()));
             }
             p
         }
@@ -1218,7 +1218,7 @@ pub fn open_extension_path(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or("未指定 Skills 目录")?;
+                .ok_or(native_text!("Select a skills folder", "未指定 Skills 目录"))?;
             let allowed = cfg
                 .skills_dirs
                 .iter()
@@ -1228,25 +1228,25 @@ pub fn open_extension_path(
                     "~/.moonstone/skills" | "~/.mayflower/skills" | "~/.gemini/config/skills" | "~/.agents/skills"
                 );
             if !allowed {
-                return Err("仅允许打开已配置或标准通用 Skills 目录".into());
+                return Err(native_text!("Only configured or standard skills folders may be opened", "仅允许打开已配置或标准通用 Skills 目录").into());
             }
             let p = expand_tilde(req_raw);
             let moonstone_skills = expand_tilde("~/.moonstone/skills");
             if !p.exists() && p == moonstone_skills {
-                fs::create_dir_all(&p).map_err(|e| format!("创建 Skills 目录失败: {e}"))?;
+                fs::create_dir_all(&p).map_err(|e| native_format!("Could not create skills folder: {e}", "创建 Skills 目录失败: {e}"))?;
             }
             if !fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
-                return Err(format!("Skills 目录不存在：{}", p.to_string_lossy()));
+                return Err(native_format!("Skills folder missing: {}", "Skills 目录不存在：{}", p.to_string_lossy()));
             }
             p
         }
-        _ => return Err("未知的扩展路径类型".into()),
+        _ => return Err(native_text!("Unknown extension path type", "未知的扩展路径类型").into()),
     };
 
     let target_str = target.to_string_lossy().into_owned();
     app.opener()
         .open_path(target_str.clone(), None::<&str>)
-        .map_err(|e| format!("无法打开路径: {e}"))?;
+        .map_err(|e| native_format!("Could not open path: {e}", "无法打开路径: {e}"))?;
     Ok(target_str)
 }
 

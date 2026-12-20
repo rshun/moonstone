@@ -58,7 +58,7 @@ fn acquire_or_notify_with_id<F>(
 where
     F: Fn() + Send + 'static,
 {
-    std::fs::create_dir_all(data_dir).map_err(|e| format!("创建单实例数据目录失败: {e}"))?;
+    std::fs::create_dir_all(data_dir).map_err(|e| native_format!("Cannot create single-instance data directory: {e}", "创建单实例数据目录失败: {e}"))?;
     let wakeup_file = data_dir.join(WAKEUP_FILE_NAME);
 
     match PlatformLock::try_acquire(data_dir, lock_id)? {
@@ -91,12 +91,12 @@ fn generate_wakeup_nonce() -> String {
 }
 
 fn write_wakeup_descriptor(wakeup_file: &Path, desc: &WakeupDescriptor) -> Result<(), String> {
-    let bytes = serde_json::to_vec(desc).map_err(|e| format!("序列化唤醒配置失败: {e}"))?;
+    let bytes = serde_json::to_vec(desc).map_err(|e| native_format!("Cannot serialize activation settings: {e}", "序列化唤醒配置失败: {e}"))?;
     let tmp = wakeup_file.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("写入唤醒配置临时文件失败: {e}"))?;
+    std::fs::write(&tmp, &bytes).map_err(|e| native_format!("Cannot write temporary activation settings: {e}", "写入唤醒配置临时文件失败: {e}"))?;
     if let Err(err) = std::fs::rename(&tmp, wakeup_file) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("替换唤醒配置文件失败: {err}"));
+        return Err(native_format!("Cannot replace activation settings: {err}", "替换唤醒配置文件失败: {err}"));
     }
     Ok(())
 }
@@ -220,7 +220,7 @@ mod platform {
             wide_name.push(0);
             let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 1, wide_name.as_ptr()) };
             if handle.is_null() {
-                return Err(format!("创建 Windows 单实例互斥锁失败: {}", unsafe {
+                return Err(native_format!("Cannot create Windows instance mutex: {}", "创建 Windows 单实例互斥锁失败: {}", unsafe {
                     GetLastError()
                 }));
             }
@@ -283,14 +283,14 @@ mod platform {
                 .write(true)
                 .truncate(false)
                 .open(&lock_path)
-                .map_err(|e| format!("打开单实例锁文件失败: {e}"))?;
+                .map_err(|e| native_format!("Cannot open instance lock file: {e}", "打开单实例锁文件失败: {e}"))?;
             let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
             if rc != 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::WouldBlock {
                     return Ok(None);
                 }
-                return Err(format!("获取单实例文件锁失败: {err}"));
+                return Err(native_format!("Cannot acquire instance lock: {err}", "获取单实例文件锁失败: {err}"));
             }
             Ok(Some(Self { _file: file }))
         }

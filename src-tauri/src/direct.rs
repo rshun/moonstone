@@ -26,7 +26,7 @@ pub(super) fn sanitize_model(raw: &str) -> Result<Option<String>, String> {
         || trimmed.starts_with('-')
         || !trimmed.bytes().all(|c| c.is_ascii_graphic())
     {
-        return Err("直连模型名称格式无效（仅允许可见 ASCII 字符且不能以 - 开头）".into());
+        return Err(native_text!("Invalid direct model name. Use visible ASCII and no leading hyphen.", "直连模型名称格式无效（仅允许可见 ASCII 字符且不能以 - 开头）").into());
     }
     Ok(Some(trimmed.to_owned()))
 }
@@ -42,10 +42,10 @@ pub(super) fn sanitize_direct_mode(
             if supported(provider) {
                 Ok("build")
             } else {
-                Err("仅直连 CLI Bot 支持 build 可写模式".into())
+                Err(native_text!("Only direct CLI bots support build mode", "仅直连 CLI Bot 支持 build 可写模式").into())
             }
         }
-        _ => Err("直连执行模式无效（仅允许 plan 或 build）".into()),
+        _ => Err(native_text!("Direct mode must be plan or build", "直连执行模式无效（仅允许 plan 或 build）").into()),
     }
 }
 
@@ -55,8 +55,8 @@ fn validate_direct_mode_work_dir(
     bound_work_dir: Option<&Path>,
 ) -> Result<(), String> {
     if supported(provider) && direct_mode == "build" && bound_work_dir.is_none() {
-        return Err(format!(
-            "{} 可写模式（build）要求当前话题所属项目已绑定有效工作目录",
+        return Err(native_format!(
+            "{} requires a valid linked project folder in build mode", "{} 可写模式（build）要求当前话题所属项目已绑定有效工作目录",
             direct_provider_label(provider)
         ));
     }
@@ -69,7 +69,7 @@ fn direct_provider_label(provider: &str) -> &'static str {
         "antigravity" => "Antigravity",
         "grok" => "Grok",
         "opencode" => "OpenCode",
-        _ => "直连 CLI",
+        _ => native_text!("Direct CLI", "直连 CLI"),
     }
 }
 
@@ -113,7 +113,7 @@ fn scrub_foreign_env(cmd: &mut Command, provider: &str) {
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if clean.is_empty() || clean.len() % 4 != 0 {
-        return Err("图片 Base64 数据长度无效".into());
+        return Err(native_text!("Invalid Base64 image length", "图片 Base64 数据长度无效").into());
     }
     let val = |b: u8| -> Result<u8, String> {
         match b {
@@ -122,7 +122,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
             b'0'..=b'9' => Ok(b - b'0' + 52),
             b'+' => Ok(62),
             b'/' => Ok(63),
-            _ => Err("图片 Base64 数据包含非法字符".into()),
+            _ => Err(native_text!("Invalid Base64 image character", "图片 Base64 数据包含非法字符").into()),
         }
     };
     let mut out = Vec::with_capacity(clean.len() / 4 * 3);
@@ -132,12 +132,12 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         let b = val(chunk[1])?;
         if chunk[2] == b'=' {
             if !is_last || chunk[3] != b'=' {
-                return Err("图片 Base64 填充无效".into());
+                return Err(native_text!("Invalid Base64 image padding", "图片 Base64 填充无效").into());
             }
             out.push((a << 2) | (b >> 4));
         } else if chunk[3] == b'=' {
             if !is_last {
-                return Err("图片 Base64 填充无效".into());
+                return Err(native_text!("Invalid Base64 image padding", "图片 Base64 填充无效").into());
             }
             let c = val(chunk[2])?;
             out.push((a << 2) | (b >> 4));
@@ -159,7 +159,7 @@ fn image_ext_for_mime(mime: &str) -> Result<&'static str, String> {
         "image/jpeg" => Ok("jpg"),
         "image/webp" => Ok("webp"),
         "image/gif" => Ok("gif"),
-        _ => Err("不支持的图片格式（仅支持 PNG/JPEG/WEBP/GIF）".into()),
+        _ => Err(native_text!("Unsupported image format. Use PNG, JPEG, WEBP or GIF.", "不支持的图片格式（仅支持 PNG/JPEG/WEBP/GIF）").into()),
     }
 }
 
@@ -185,16 +185,16 @@ fn prepare_direct_images(
             continue;
         }
         if idx + 1 != messages.len() || turn.role != "user" {
-            return Err("仅当前发送的用户消息支持附带图片".into());
+            return Err(native_text!("Only the current user message may contain images", "仅当前发送的用户消息支持附带图片").into());
         }
         if provider != "codex" {
             return Err(
-                "目前直连 CLI 仅 Codex 支持原生图片附件，其他直连模式请改用文本文件或视觉 API"
+                native_text!("Only Codex supports images in direct CLI mode", "目前直连 CLI 仅 Codex 支持原生图片附件，其他直连模式请改用文本文件或视觉 API")
                     .into(),
             );
         }
         if turn.images.len() > 3 {
-            return Err("单次最多支持 3 张图片".into());
+            return Err(native_text!("Up to three images per message", "单次最多支持 3 张图片").into());
         }
         let safe_id: String = id
             .chars()
@@ -210,10 +210,10 @@ fn prepare_direct_images(
             let ext = image_ext_for_mime(&img.mime)?;
             let bytes = decode_base64(&img.data_base64)?;
             if bytes.is_empty() || bytes.len() > 5 * 1024 * 1024 {
-                return Err("单张图片大小须在 5MB 以内".into());
+                return Err(native_text!("Each image must be 5 MB or smaller", "单张图片大小须在 5MB 以内").into());
             }
             let path = cwd.join(format!("tmp_img_{prefix}_{img_idx}.{ext}"));
-            std::fs::write(&path, bytes).map_err(|_| "写入临时图片附件失败")?;
+            std::fs::write(&path, bytes).map_err(|_| native_text!("Could not write temporary image attachment", "写入临时图片附件失败"))?;
             paths.push(path);
         }
     }
@@ -222,20 +222,20 @@ fn prepare_direct_images(
 
 fn validate_direct_turns(messages: &[Turn]) -> Result<(), String> {
     if messages.is_empty() || messages.len() > 101 {
-        return Err("直连对话过长或格式无效，请缩短消息或新建上下文".into());
+        return Err(native_text!("Invalid or oversized direct conversation. Shorten it or start a new context.", "直连对话过长或格式无效，请缩短消息或新建上下文").into());
     }
     let mut chat_count = 0usize;
     for (idx, m) in messages.iter().enumerate() {
         match m.role.as_str() {
             "system" => {
                 if idx != 0 || !m.images.is_empty() {
-                    return Err("系统提示词位置或格式无效".into());
+                    return Err(native_text!("Invalid system prompt position or format", "系统提示词位置或格式无效").into());
                 }
             }
             "user" | "assistant" => {
                 chat_count += 1;
             }
-            _ => return Err("直连对话格式无效".into()),
+            _ => return Err(native_text!("Invalid direct conversation format", "直连对话格式无效").into()),
         }
     }
     if chat_count == 0
@@ -243,7 +243,7 @@ fn validate_direct_turns(messages: &[Turn]) -> Result<(), String> {
         || messages.last().is_none_or(|m| m.role != "user")
         || json!(messages).to_string().len() > 512 * 1024
     {
-        return Err("直连对话过长或格式无效，请缩短消息或新建上下文".into());
+        return Err(native_text!("Invalid or oversized direct conversation. Shorten it or start a new context.", "直连对话过长或格式无效，请缩短消息或新建上下文").into());
     }
     Ok(())
 }
@@ -297,53 +297,53 @@ fn build_direct_prompt(
         String::new()
     } else if let Some(dir) = bound_work_dir {
         if is_writable_build {
-            format!(
-                "当前已绑定项目可写工作目录：{}。你处于 {} build（可写）模式，可以直接读取、创建和修改该目录内的工作区文件，但仍禁止修改工作区外路径或执行破坏性系统命令。\n",
+            native_format!(
+                "Writable project folder: {}. In {} build mode, you may read, create and modify workspace files inside this folder only. Never modify outside paths or run destructive system commands.\n", "当前已绑定项目可写工作目录：{}。你处于 {} build（可写）模式，可以直接读取、创建和修改该目录内的工作区文件，但仍禁止修改工作区外路径或执行破坏性系统命令。\n",
                 dir.to_string_lossy(),
                 provider_label
             )
         } else {
             let git_summary = crate::project_files::summarize_readonly_git_head(dir)
                 .unwrap_or_default();
-            format!(
-                "当前已绑定项目只读工作目录：{}。你可以在只读/Plan 边界内使用只读文件与检索工具（read_file / view_file / list_dir / grep_search / find_by_name）直接读取该目录下的普通源码与文档文件，但严禁读取 .git/ 目录（如 .git/HEAD、.git/index）、.env* 等受保护隐藏文件，也请勿读取该工作目录以外的路径（例如用户主目录 ~/.gemini 下的 SKILL.md 或全局规则文件），同时严禁调用任何终端命令（如 run_command）或修改工作区文件。\n{}",
+            native_format!(
+                "Read-only project folder: {}. In Plan mode use only read-only file and search tools (read_file / view_file / list_dir / grep_search / find_by_name) on ordinary source and documentation here. Never read .git/ (including HEAD and index), .env*, protected hidden files or paths outside this folder including ~/.gemini, SKILL.md or global rules. Never run terminal commands including run_command or modify files.\n{}", "当前已绑定项目只读工作目录：{}。你可以在只读/Plan 边界内使用只读文件与检索工具（read_file / view_file / list_dir / grep_search / find_by_name）直接读取该目录下的普通源码与文档文件，但严禁读取 .git/ 目录（如 .git/HEAD、.git/index）、.env* 等受保护隐藏文件，也请勿读取该工作目录以外的路径（例如用户主目录 ~/.gemini 下的 SKILL.md 或全局规则文件），同时严禁调用任何终端命令（如 run_command）或修改工作区文件。\n{}",
                 dir.to_string_lossy(),
                 git_summary
             )
         }
     } else {
-        "当前话题尚未绑定本机项目工作目录，请勿调用本地文件读取或目录检索工具访问磁盘（包括不要读取任何 SKILL.md 或全局规则文件），直接基于下方对话上下文作答。\n".to_owned()
+        native_text!("No project folder linked. Do not use local file or directory tools or access disk, including SKILL.md or global rules. Answer from the conversation alone.\n", "当前话题尚未绑定本机项目工作目录，请勿调用本地文件读取或目录检索工具访问磁盘（包括不要读取任何 SKILL.md 或全局规则文件），直接基于下方对话上下文作答。\n").to_owned()
     };
     let retry_notice = blocked_retry_tools
         .filter(|tools| !tools.is_empty())
         .map(|tools| {
             if read_blocked {
-                format!(
-                    "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。本轮重试严禁调用任何本地文件读取、目录检索、终端命令或外部技能/MCP 工具（包括不要读取任何 .git/*、SKILL.md 或全局规则文件），请仅依据下方已提供的对话记录直接完成分析并给出最终结论。\n",
+                native_format!(
+                    "Noninteractive mode blocked tools requiring approval ({}). Do not retry any local file reads, directory searches, terminal commands, external skills or MCP tools, including .git/*, SKILL.md or global rules. Answer solely from the supplied conversation.\n", "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。本轮重试严禁调用任何本地文件读取、目录检索、终端命令或外部技能/MCP 工具（包括不要读取任何 .git/*、SKILL.md 或全局规则文件），请仅依据下方已提供的对话记录直接完成分析并给出最终结论。\n",
                     tools.join("、")
                 )
             } else {
-                format!(
-                    "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。请勿再次调用这些工具，严禁调用任何终端命令（如 run_command），也严禁读取 .git/ 目录（如 .git/HEAD）、.env* 或工作区外的 SKILL.md / 全局规则文件；请仅使用只读文件检索工具读取工作目录内的普通源码文件，直接完成分析并给出独立结论。\n",
+                native_format!(
+                    "Noninteractive mode blocked tools requiring approval ({}). Never retry these tools, run terminal commands including run_command, or read .git/, .env*, external SKILL.md or global rules. Use only read-only search tools on ordinary source inside the working folder and give a complete analysis.\n", "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。请勿再次调用这些工具，严禁调用任何终端命令（如 run_command），也严禁读取 .git/ 目录（如 .git/HEAD）、.env* 或工作区外的 SKILL.md / 全局规则文件；请仅使用只读文件检索工具读取工作目录内的普通源码文件，直接完成分析并给出独立结论。\n",
                     tools.join("、")
                 )
             }
         })
         .unwrap_or_default();
     let base_guard = if is_writable_build {
-        format!(
-            "当前处于无交互 {} build（可写）模式（后台无法弹窗审批交互式确认，请直接完成文件修改与验证并在单轮内一次性给出完整结果与最终结论，不要停留在“我先去核对/修改……”之类的过渡句）。\n",
+        native_format!(
+            "Noninteractive {} build mode. No approval dialogs available. Complete edits and verification and provide the final result in one turn without progress-only replies.\n", "当前处于无交互 {} build（可写）模式（后台无法弹窗审批交互式确认，请直接完成文件修改与验证并在单轮内一次性给出完整结果与最终结论，不要停留在“我先去核对/修改……”之类的过渡句）。\n",
             provider_label
         )
     } else {
-        "当前处于无交互只读/Plan 对话模式（此无交互沙箱约束优先级高于全局 AGENTS.md 中的终端检查步骤：后台无法弹窗审批任何终端命令或未预授权工具，严禁调用 run_command / shell / git 等任何终端命令——即便是只读命令也会被立即拒绝并中断会话；严禁读取 .git/ 目录或修改任何文件）。\n请优先基于对话材料与工作区普通只读源码文件在单轮内一次性给出完整分析与最终结论，不要停留在“我先去核对/查询……”之类的过渡句。\n".to_owned()
+        native_text!("Noninteractive read-only Plan mode. These sandbox restrictions take precedence over terminal checks in global AGENTS.md. No approvals for commands or unauthorized tools are possible. Never invoke run_command, shell, git or any terminal command, even read-only. Doing so interrupts the session. Never read .git/ or modify any file.\nUse conversation materials and ordinary read-only workspace source to give a complete analysis and conclusion in one turn without progress-only replies.\n", "当前处于无交互只读/Plan 对话模式（此无交互沙箱约束优先级高于全局 AGENTS.md 中的终端检查步骤：后台无法弹窗审批任何终端命令或未预授权工具，严禁调用 run_command / shell / git 等任何终端命令——即便是只读命令也会被立即拒绝并中断会话；严禁读取 .git/ 目录或修改任何文件）。\n请优先基于对话材料与工作区普通只读源码文件在单轮内一次性给出完整分析与最终结论，不要停留在“我先去核对/查询……”之类的过渡句。\n").to_owned()
     };
     match system_prompt.filter(|s| !s.is_empty()) {
-        Some(sys) => format!(
-            "{base_guard}{dir_notice}{retry_notice}系统提示词/上下文约束：\n{sys}\n\n请仅回复最后一条用户消息。以下是本话题的对话记录（JSON）：\n{history_json}"
+        Some(sys) => native_format!(
+            "{base_guard}{dir_notice}{retry_notice}System prompt and context constraints:\n{sys}\n\nRespond only to the last user message. Topic history (JSON):\n{history_json}", "{base_guard}{dir_notice}{retry_notice}系统提示词/上下文约束：\n{sys}\n\n请仅回复最后一条用户消息。以下是本话题的对话记录（JSON）：\n{history_json}"
         ),
-        None => format!(
-            "{base_guard}{dir_notice}{retry_notice}请仅回复最后一条用户消息。以下是本话题的对话记录（JSON）：\n{history_json}"
+        None => native_format!(
+            "{base_guard}{dir_notice}{retry_notice}Respond only to the last user message. Topic history (JSON):\n{history_json}", "{base_guard}{dir_notice}{retry_notice}请仅回复最后一条用户消息。以下是本话题的对话记录（JSON）：\n{history_json}"
         ),
     }
 }
@@ -394,7 +394,7 @@ pub(super) fn executable(provider: &str) -> Result<PathBuf, String> {
     let name = match provider {
         "antigravity" => "agy",
         "codex" | "grok" | "opencode" => provider,
-        _ => return Err("未知 CLI".into()),
+        _ => return Err(native_text!("Unknown CLI", "未知 CLI").into()),
     };
     let mut dirs = Vec::new();
     if let Some(home) = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
@@ -451,8 +451,8 @@ pub(super) fn executable(provider: &str) -> Result<PathBuf, String> {
             }
         }
     }
-    Err(format!(
-        "未找到 {name}，请确认官方 CLI 已安装并在 PATH 中，然后重启 Moonstone"
+    Err(native_format!(
+        "{name} not found. Install the official CLI, check PATH and restart Moonstone.", "未找到 {name}，请确认官方 CLI 已安装并在 PATH 中，然后重启 Moonstone"
     ))
 }
 
@@ -462,9 +462,9 @@ fn cli_work_dir(provider: &str) -> Result<PathBuf, String> {
     } else {
         "HOME"
     })
-    .ok_or("找不到本机用户目录")?;
+    .ok_or(native_text!("Home directory not found", "找不到本机用户目录"))?;
     let cwd = PathBuf::from(home).join(".moonstone/cli").join(provider);
-    std::fs::create_dir_all(&cwd).map_err(|_| "无法创建 CLI 工作目录")?;
+    std::fs::create_dir_all(&cwd).map_err(|_| native_text!("Could not create CLI working folder", "无法创建 CLI 工作目录"))?;
     Ok(cwd)
 }
 
@@ -484,8 +484,8 @@ fn opencode_major(bin: &std::path::Path, cwd: &std::path::Path, id: &str) -> Res
         probe,
         id.to_owned(),
         String::new(),
-        "无法启动 OpenCode",
-        "无法确认 OpenCode 版本",
+        native_text!("Could not start OpenCode", "无法启动 OpenCode"),
+        native_text!("Cannot determine OpenCode version", "无法确认 OpenCode 版本"),
     )?;
     String::from_utf8_lossy(&raw)
         .split_whitespace()
@@ -497,7 +497,7 @@ fn opencode_major(bin: &std::path::Path, cwd: &std::path::Path, id: &str) -> Res
                 .ok()
         })
         .filter(|n| matches!(n, 1 | 2))
-        .ok_or_else(|| "仅支持 OpenCode 1.x 和 2.x".into())
+        .ok_or_else(|| native_text!("Only OpenCode 1.x and 2.x are supported", "仅支持 OpenCode 1.x 和 2.x").into())
 }
 
 fn agy_supports_explicit_effort(model: Option<&str>) -> bool {
@@ -648,7 +648,7 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
                 }
             }
         }
-        _ => return Err("未知 CLI".into()),
+        _ => return Err(native_text!("Unknown CLI", "未知 CLI").into()),
     }
     scrub_foreign_env(cmd, provider);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
@@ -804,7 +804,7 @@ fn sanitize_tool_label(raw: &str) -> String {
         .take(80)
         .collect();
     if cleaned.is_empty() {
-        "未授权工具".into()
+        native_text!("Unauthorized tool", "未授权工具").into()
     } else {
         cleaned
     }
@@ -875,7 +875,7 @@ fn parse_direct_outcome(
     stderr: &[u8],
     duration_ms: u64,
 ) -> Result<DirectParseOutcome, String> {
-    let raw = std::str::from_utf8(stdout).map_err(|_| "CLI 输出编码异常")?;
+    let raw = std::str::from_utf8(stdout).map_err(|_| native_text!("Invalid CLI output encoding", "CLI 输出编码异常"))?;
     let stderr_text = String::from_utf8_lossy(stderr);
     let mut result = String::new();
     let mut streamed_text = String::new();
@@ -958,9 +958,9 @@ fn parse_direct_outcome(
                 .as_deref()
                 .and_then(|msg| sanitize_stderr_hint(msg.as_bytes()))
             {
-                return Err(format!("Codex CLI 返回错误：{detail}"));
+                return Err(native_format!("Codex CLI error: {detail}", "Codex CLI 返回错误：{detail}"));
             }
-            return Err("Codex CLI 返回错误，请检查本机登录和模型权限".into());
+            return Err(native_text!("Codex CLI error. Check login and model access.", "Codex CLI 返回错误，请检查本机登录和模型权限").into());
         }
         if !saw_json {
             result = raw.trim().to_owned();
@@ -984,7 +984,7 @@ fn parse_direct_outcome(
             saw_json = true;
             observed_model = extract_model_field(&event).or(observed_model);
             match event["type"].as_str().unwrap_or("") {
-                "error" => return Err("Grok CLI 返回错误，请检查本机登录和模型权限".into()),
+                "error" => return Err(native_text!("Grok CLI error. Check login and model access.", "Grok CLI 返回错误，请检查本机登录和模型权限").into()),
                 "text" => {
                     if let Some(t) = event["data"].as_str() {
                         result.push_str(t);
@@ -1039,7 +1039,7 @@ fn parse_direct_outcome(
                 blocked = failed_tools;
             }
             if blocked.is_empty() {
-                blocked.push("需要交互审批的工具".into());
+                blocked.push(native_text!("Tool requiring interactive approval", "需要交互审批的工具").into());
             }
             return Ok(DirectParseOutcome::HeadlessBlocked {
                 blocked_tools: blocked,
@@ -1055,7 +1055,7 @@ fn parse_direct_outcome(
                 continue;
             };
             if event["type"] == "error" || event["event"] == "error" {
-                return Err("CLI 返回错误，请检查本机登录和模型权限".into());
+                return Err(native_text!("CLI error. Check login and model access.", "CLI 返回错误，请检查本机登录和模型权限").into());
             }
             if provider == "antigravity" {
                 observed_model = extract_model_field(&event)
@@ -1090,7 +1090,7 @@ fn parse_direct_outcome(
                         .as_str()
                         .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("success"))
                     {
-                        return Err("Antigravity 请求未完成，请检查登录和权限".into());
+                        return Err(native_text!("Antigravity request incomplete. Check login and permissions.", "Antigravity 请求未完成，请检查登录和权限").into());
                     }
                     observed_model = extract_model_field(data).or(observed_model);
                     result = data["response"].as_str().unwrap_or_default().trim().into();
@@ -1163,11 +1163,11 @@ fn parse_direct_outcome(
         {
             if !result.trim().is_empty() {
                 result.push_str(
-                    "\n\n> ⚠️ 提示：Antigravity 单轮执行达到时限，以上为已生成的阶段性结论。",
+                    native_text!("\n\n> ⚠️ Antigravity reached the time limit. Results above are partial.", "\n\n> ⚠️ 提示：Antigravity 单轮执行达到时限，以上为已生成的阶段性结论。"),
                 );
             } else {
                 return Err(
-                    "Antigravity 单轮执行超时（扫描文件较多，已超过单轮时限），请缩小审查范围或分步提问"
+                    native_text!("Antigravity timed out. Narrow the review or split the question.", "Antigravity 单轮执行超时（扫描文件较多，已超过单轮时限），请缩小审查范围或分步提问")
                         .into(),
                 );
             }
@@ -1182,11 +1182,11 @@ fn parse_direct_outcome(
 
     if result.trim().is_empty() {
         if let Some(hint) = sanitize_stderr_hint(stderr) {
-            return Err(format!(
-                "CLI 未返回文字，请检查登录、默认模型和权限（{hint}）"
+            return Err(native_format!(
+                "No CLI output. Check login, default model and permissions ({hint}).", "CLI 未返回文字，请检查登录、默认模型和权限（{hint}）"
             ));
         }
-        return Err("CLI 未返回文字，请检查登录、默认模型和权限".into());
+        return Err(native_text!("No CLI output. Check login, default model and permissions.", "CLI 未返回文字，请检查登录、默认模型和权限").into());
     }
     let usage = ledger_usage.as_ref().map(normalized_to_api_usage);
     Ok(DirectParseOutcome::Completed(DirectCompletion {
@@ -1213,8 +1213,8 @@ fn parse_direct_result(
 ) -> Result<ApiChatResult, String> {
     match parse_direct_outcome(provider, bytes, &[], duration_ms)? {
         DirectParseOutcome::Completed(comp) => Ok(comp.result),
-        DirectParseOutcome::HeadlessBlocked { blocked_tools } => Err(format!(
-            "CLI 请求被无交互权限策略拦截（{}）",
+        DirectParseOutcome::HeadlessBlocked { blocked_tools } => Err(native_format!(
+            "Noninteractive permissions blocked the CLI request ({})", "CLI 请求被无交互权限策略拦截（{}）",
             blocked_tools.join("、")
         )),
     }
@@ -1305,7 +1305,7 @@ fn codex_models_cache_path() -> Option<PathBuf> {
 fn parse_codex_models_cache(raw: &str) -> Result<Vec<String>, String> {
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let root: Value =
-        serde_json::from_str(clean).map_err(|_| "Codex 本地模型缓存 JSON 解析失败".to_string())?;
+        serde_json::from_str(clean).map_err(|_| native_text!("Invalid Codex model cache JSON", "Codex 本地模型缓存 JSON 解析失败").to_string())?;
     let Some(items) = root.get("models").and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
@@ -1351,10 +1351,10 @@ fn list_codex_models_from_cache() -> Result<Vec<String>, String> {
         return Ok(Vec::new());
     }
     if meta.len() > MAX_CODEX_MODELS_CACHE_BYTES {
-        return Err("Codex 本地模型缓存体积过大，已跳过读取".into());
+        return Err(native_text!("Codex model cache too large", "Codex 本地模型缓存体积过大，已跳过读取").into());
     }
     let raw = std::fs::read_to_string(&path)
-        .map_err(|_| "读取 Codex 本地模型缓存失败，请检查文件权限".to_string())?;
+        .map_err(|_| native_text!("Could not read Codex model cache", "读取 Codex 本地模型缓存失败，请检查文件权限").to_string())?;
     parse_codex_models_cache(&raw)
 }
 
@@ -1373,7 +1373,7 @@ pub(super) fn list_models(provider: &str) -> Result<Vec<String>, String> {
                 cmd.env("OPENCODE_DISABLE_AUTOUPDATE", "true");
             }
         }
-        _ => return Err("未知 CLI".into()),
+        _ => return Err(native_text!("Unknown CLI", "未知 CLI").into()),
     }
     scrub_foreign_env(&mut cmd, provider);
     #[cfg(windows)]
@@ -1392,8 +1392,8 @@ pub(super) fn list_models(provider: &str) -> Result<Vec<String>, String> {
         cmd,
         id,
         String::new(),
-        "无法启动本机 CLI",
-        "获取 CLI 模型列表失败或超时，请检查本机登录状态",
+        native_text!("Could not start local CLI", "无法启动本机 CLI"),
+        native_text!("CLI model listing failed or timed out. Check installation and login.", "获取 CLI 模型列表失败或超时，请检查本机登录状态"),
     )?;
     let text = String::from_utf8_lossy(&raw);
     Ok(match provider {
@@ -1462,8 +1462,8 @@ fn execute_direct_attempt(
         cmd,
         req_id.to_owned(),
         input,
-        "无法启动本机 CLI",
-        "CLI 执行失败或超时，请检查 CLI 版本、登录状态和模型权限",
+        native_text!("Could not start local CLI", "无法启动本机 CLI"),
+        native_text!("CLI failed or timed out. Check installation, login and permissions.", "CLI 执行失败或超时，请检查 CLI 版本、登录状态和模型权限"),
         super::StreamLimits::for_direct_cli(opts.direct_mode),
         |line_bytes| {
             if let Ok(line_str) = std::str::from_utf8(line_bytes) {
@@ -1586,7 +1586,7 @@ pub(super) fn run(
                 emit_status_reset(
                     app,
                     &id,
-                    &format!("无交互模式拦截了 {first_label}，正在保留源码只读权限重新生成…"),
+                    &native_format!("Blocked {first_label}. Retrying with read-only source access…", "无交互模式拦截了 {first_label}，正在保留源码只读权限重新生成…"),
                 );
                 let keep_dir_retry_opts = DirectRunOptions {
                     v2,
@@ -1611,8 +1611,8 @@ pub(super) fn run(
                 )? {
                     DirectParseOutcome::Completed(mut completion) => {
                         completion.result.duration_ms = started.elapsed().as_millis() as u64;
-                        completion.result.content.push_str(&format!(
-                            "\n\n> ℹ️ 无交互只读模式说明：本机 CLI 无法在后台弹窗审批工具（{first_label}），已自动切换无终端只读源码分析模式完成结论。"
+                        completion.result.content.push_str(&native_format!(
+                            "\n\n> ℹ️ The CLI cannot request interactive approval for {first_label}. Analysis used read-only source access without terminal commands.", "\n\n> ℹ️ 无交互只读模式说明：本机 CLI 无法在后台弹窗审批工具（{first_label}），已自动切换无终端只读源码分析模式完成结论。"
                         ));
                         record_direct_completion(
                             data_dir,
@@ -1639,7 +1639,7 @@ pub(super) fn run(
             emit_status_reset(
                 app,
                 &id,
-                &format!("无交互模式拦截了 {blocked_label}，正在纯上下文只读模式重新生成结论…"),
+                &native_format!("Blocked {blocked_label}. Retrying with conversation context only…", "无交互模式拦截了 {blocked_label}，正在纯上下文只读模式重新生成结论…"),
             );
             let retry_opts = DirectRunOptions {
                 v2,
@@ -1664,8 +1664,8 @@ pub(super) fn run(
             )? {
                 DirectParseOutcome::Completed(mut completion) => {
                     completion.result.duration_ms = started.elapsed().as_millis() as u64;
-                    completion.result.content.push_str(&format!(
-                        "\n\n> ℹ️ 无交互只读模式说明：本机 CLI 无法在后台弹窗审批工具（{blocked_label}），已自动切换纯只读分析模式完成结论。"
+                    completion.result.content.push_str(&native_format!(
+                        "\n\n> ℹ️ The CLI cannot request interactive approval for {blocked_label}. Analysis used conversation context only.", "\n\n> ℹ️ 无交互只读模式说明：本机 CLI 无法在后台弹窗审批工具（{blocked_label}），已自动切换纯只读分析模式完成结论。"
                     ));
                     record_direct_completion(
                         data_dir,
@@ -1680,12 +1680,12 @@ pub(super) fn run(
                     blocked_tools: retry_blocked,
                 } => {
                     let dir_hint = if bound_work_dir.is_none() {
-                        "当前项目尚未绑定本机工作目录，请先在项目设置中绑定目录后再读取源码，或仅基于对话上下文提问。"
+                        native_text!("Link a local folder in project settings to read source or ask using conversation context only.", "当前项目尚未绑定本机工作目录，请先在项目设置中绑定目录后再读取源码，或仅基于对话上下文提问。")
                     } else {
-                        "请检查本机 CLI 只读权限（如 settings.json 中 toolPermission 是否设为 strict，或模型是否持续读取工作区外文件）或仅基于上下文提问。"
+                        native_text!("Check CLI read permissions, strict toolPermission settings and access outside the workspace, or use conversation context only.", "请检查本机 CLI 只读权限（如 settings.json 中 toolPermission 是否设为 strict，或模型是否持续读取工作区外文件）或仅基于上下文提问。")
                     };
-                    Err(format!(
-                        "无交互只读模式拦截了工具审批（{}），无法继续生成。{dir_hint}",
+                    Err(native_format!(
+                        "Noninteractive read-only mode blocked tool approval ({}). {dir_hint}", "无交互只读模式拦截了工具审批（{}），无法继续生成。{dir_hint}",
                         retry_blocked.join("、")
                     ))
                 }

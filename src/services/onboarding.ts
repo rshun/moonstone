@@ -1,3 +1,4 @@
+import { msgText } from "../i18n/messages.ts";
 import type {
   ApiProfile,
   BotConfig,
@@ -112,7 +113,7 @@ export const ONBOARDING_CLOUD_PRESETS: OnboardingCloudPreset[] = [
   {
     id: "qwen",
     provider: "compatible",
-    name: "千问 Qwen",
+    get name() { return msgText("qwen"); },
     avatar: "☁️",
     color: "#6366f1",
     handle: "qwen",

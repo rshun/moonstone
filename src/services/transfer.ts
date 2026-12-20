@@ -1,3 +1,4 @@
+import { msgText } from "../i18n/messages.ts";
 import type {
   BotConfig,
   BotRuntimeState,
@@ -262,16 +263,16 @@ export function serializeTransferBundle(
 export function parseTransferBundle(rawJson: string): ParsedTransferImport {
   const clean = (rawJson || "").replace(/^\uFEFF/, "").trim();
   if (!clean) {
-    throw new Error("导入文件内容为空");
+    throw new Error(msgText("importFileIsEmpty"));
   }
   let raw: unknown;
   try {
     raw = JSON.parse(clean);
   } catch (err) {
-    throw new Error(`JSON 解析失败：${err instanceof Error ? err.message : "格式无效"}`);
+    throw new Error(msgText("jsonParsingFailed", err instanceof Error ? err.message : msgText("invalidFormat")));
   }
   if (!raw || typeof raw !== "object") {
-    throw new Error("导入包必须是 JSON 对象");
+    throw new Error(msgText("importPackageMustBeAJSONObject"));
   }
 
   const obj = raw as Record<string, unknown>;
@@ -280,10 +281,10 @@ export function parseTransferBundle(rawJson: string): ParsedTransferImport {
   if (schema === "moonstone.topic_export.v1" || schema === "mayflower.topic_export.v1") {
     const topicRaw = obj.topic as Partial<RequirementItem> | undefined;
     if (!topicRaw || typeof topicRaw !== "object" || typeof topicRaw.title !== "string") {
-      throw new Error("话题导出包缺少有效的 topic 元信息");
+      throw new Error(msgText("missingOrInvalidTopicMetadata"));
     }
     if (!Array.isArray(obj.messages)) {
-      throw new Error("话题导出包缺少 messages 数组");
+      throw new Error(msgText("missingMessagesArrayInTopicPackage"));
     }
     const now = new Date().toISOString();
     return {
@@ -294,7 +295,7 @@ export function parseTransferBundle(rawJson: string): ParsedTransferImport {
         id: typeof topicRaw.id === "string" ? topicRaw.id : "",
         projectId: typeof topicRaw.projectId === "string" ? topicRaw.projectId : "",
         groupId: typeof topicRaw.groupId === "string" ? topicRaw.groupId : "",
-        title: topicRaw.title.trim() || "导入话题",
+        title: topicRaw.title.trim() || msgText("importedTopic"),
         icon: typeof topicRaw.icon === "string" && topicRaw.icon.trim() ? topicRaw.icon : "💬",
         status:
           topicRaw.status === "done" || topicRaw.status === "archived"
@@ -316,10 +317,10 @@ export function parseTransferBundle(rawJson: string): ParsedTransferImport {
   ) {
     const projRaw = obj.project as Partial<ProjectItem> | undefined;
     if (!projRaw || typeof projRaw !== "object" || typeof projRaw.name !== "string") {
-      throw new Error("项目导出包缺少有效的 project 元信息");
+      throw new Error(msgText("missingOrInvalidProjectMetadata"));
     }
     if (!Array.isArray(obj.topics)) {
-      throw new Error("项目导出包缺少 topics 数组");
+      throw new Error(msgText("missingTopicsArrayInProjectPackage"));
     }
     const now = new Date().toISOString();
     const repoHint =
@@ -342,7 +343,7 @@ export function parseTransferBundle(rawJson: string): ParsedTransferImport {
           id: typeof t.id === "string" ? t.id : "",
           projectId: typeof t.projectId === "string" ? t.projectId : "",
           groupId: typeof t.groupId === "string" ? t.groupId : "",
-          title: typeof t.title === "string" && t.title.trim() ? t.title.trim() : "导入话题",
+          title: typeof t.title === "string" && t.title.trim() ? t.title.trim() : msgText("importedTopic"),
           icon: typeof t.icon === "string" && t.icon.trim() ? t.icon : "💬",
           status: t.status === "done" || t.status === "archived" ? t.status : "active",
           chatId: typeof t.chatId === "string" ? t.chatId : "",
@@ -363,7 +364,7 @@ export function parseTransferBundle(rawJson: string): ParsedTransferImport {
       project: {
         id: typeof projRaw.id === "string" ? projRaw.id : "",
         groupId: typeof projRaw.groupId === "string" ? projRaw.groupId : "",
-        name: projRaw.name.trim() || "导入项目",
+        name: projRaw.name.trim() || msgText("importedProject"),
         icon: typeof projRaw.icon === "string" && projRaw.icon.trim() ? projRaw.icon : "📁",
         // Never blindly carry raw source machine paths across OS boundaries on import.
         workDir: "",
@@ -384,7 +385,7 @@ export function parseTransferBundle(rawJson: string): ParsedTransferImport {
     };
   }
 
-  throw new Error(schema ? `不支持的导出包版本：${schema}` : "缺少 Moonstone 导出包 schema 标识");
+  throw new Error(schema ? msgText("unsupportedExportVersion", schema) : msgText("missingMoonstoneExportSchema"));
 }
 
 function dedupeLabel(base: string, existing: string[], fallback: string): string {
@@ -393,23 +394,23 @@ function dedupeLabel(base: string, existing: string[], fallback: string): string
   if (!used.has(clean.toLowerCase())) {
     return clean;
   }
-  const firstCand = `${clean} (导入)`;
+  const firstCand = msgText("imported", clean);
   if (!used.has(firstCand.toLowerCase())) {
     return firstCand;
   }
   let idx = 2;
-  while (used.has(`${clean} (导入 ${idx})`.toLowerCase())) {
+  while (used.has(msgText("numberedImport", clean, idx).toLowerCase())) {
     idx += 1;
   }
-  return `${clean} (导入 ${idx})`;
+  return msgText("numberedImport", clean, idx);
 }
 
 export function dedupeTitle(baseTitle: string, existingTitles: string[]): string {
-  return dedupeLabel(baseTitle, existingTitles, "导入话题");
+  return dedupeLabel(baseTitle, existingTitles, msgText("importedTopic"));
 }
 
 export function dedupeProjectName(baseName: string, existingNames: string[]): string {
-  return dedupeLabel(baseName, existingNames, "导入项目");
+  return dedupeLabel(baseName, existingNames, msgText("importedProject"));
 }
 
 export function materializeImportedMessages(params: {
@@ -531,13 +532,13 @@ export function buildMarkdownMinutes(params: {
   } = params;
 
   const lines: string[] = [];
-  lines.push(`# ${title.trim() || "Moonstone 对话研发纪要"}`);
+  lines.push(`# ${title.trim() || msgText("moonstoneChatNotes")}`);
   lines.push("");
   if (projectName?.trim()) {
-    lines.push(`- **所属项目**：${projectName.trim()}`);
+    lines.push(msgText("exportProjectLabel", projectName.trim()));
   }
-  lines.push(`- **导出时间**：${exportedAt || new Date().toISOString()}`);
-  lines.push(`- **消息总数**：${messages.length}`);
+  lines.push(msgText("exported", exportedAt || new Date().toISOString()));
+  lines.push(msgText("exportMessageCount", messages.length));
   lines.push("");
   lines.push("---");
   lines.push("");
@@ -547,21 +548,21 @@ export function buildMarkdownMinutes(params: {
 
     if (msg.kind === "context_divider") {
       if (msg.summary?.trim()) {
-        lines.push(`## 📋 ${msg.text || "阶段会议报告"}${msg.useAsContextAnchor ? "（当前上下文锚点）" : ""}`);
+        lines.push(`## 📋 ${msg.text || msgText("stageReport")}${msg.useAsContextAnchor ? msgText("currentContextAnchor") : ""}`);
         lines.push("");
         lines.push(msg.summary.trim());
         lines.push("");
         lines.push("---");
         lines.push("");
       } else {
-        lines.push(`> 🧹 ${msg.text || "新上下文分隔线"}`);
+        lines.push(`> 🧹 ${msg.text || msgText("newContext")}`);
         lines.push("");
       }
       continue;
     }
 
     const roleTag = msg.senderType === "user" ? "👤" : "🤖";
-    const exclTag = msg.excludeFromContext ? " `已排除出上下文`" : "";
+    const exclTag = msg.excludeFromContext ? msgText("excludedFromContext") : "";
     const modelTag = msg.modelName ? ` · \`${msg.modelName}\`` : "";
     lines.push(`### ${roleTag} ${msg.senderName}${modelTag}${exclTag}`);
     lines.push(`<sub>${msg.createdAt}</sub>`);
@@ -569,13 +570,13 @@ export function buildMarkdownMinutes(params: {
 
     if (msg.replyTo?.excerpt) {
       const q = msg.replyTo.excerpt.replace(/\r?\n/g, " ");
-      lines.push(`> 引用 **${msg.replyTo.senderName}**：${q}`);
+      lines.push(msgText("quoting", msg.replyTo.senderName, q));
       lines.push("");
     }
 
     if (includeReasoning && msg.reasoning?.trim()) {
       lines.push("<details>");
-      lines.push(`<summary>💭 思考过程（${msg.reasoning.trim().length} 字）</summary>`);
+      lines.push(msgText("summaryReasoningCharactersSummary", msg.reasoning.trim().length));
       lines.push("");
       lines.push(msg.reasoning.trim());
       lines.push("");
@@ -584,13 +585,13 @@ export function buildMarkdownMinutes(params: {
     }
 
     let body = (msg.text || "").replace(/\r\n/g, "\n").trim();
-    if (foldLongAttachments && body.includes("附件文件 `")) {
+    if (foldLongAttachments && /(?:附件文件|Attachment) `/.test(body)) {
       body = body.replace(
-        /附件文件 `([^`\n]+)` 内容如下：\n(`{3,})[^\n]*\n([\s\S]*?)\n\2/g,
+        /(?:附件文件|Attachment) `([^`\n]+)`(?: 内容如下：|：|:)\n(`{3,})[^\n]*\n([\s\S]*?)\n\2/g,
         (_m, fname: string, fence: string, inner: string) => {
           const lineCount = inner.split("\n").length;
           if (lineCount <= 20) return _m;
-          return `<details>\n<summary>📄 附件 \`${fname}\`（共 ${lineCount} 行）</summary>\n\n${fence}\n${inner}\n${fence}\n\n</details>`;
+          return msgText("detailsSummaryAttachmentLinesSummaryDetails", fname, lineCount, fence, inner, fence);
         },
       );
     }
@@ -603,7 +604,7 @@ export function buildMarkdownMinutes(params: {
       const attList = msg.attachments
         .map((a) => `\`${a.name}\` (${a.size} B)`)
         .join("、");
-      lines.push(`- 📎 附件：${attList}`);
+      lines.push(msgText("attachments", attList));
       lines.push("");
     }
   }

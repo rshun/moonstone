@@ -142,17 +142,17 @@ pub fn parse_sha256_digest(digest: Option<&str>) -> Option<String> {
 pub fn validate_release_download_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
-        return Err("更新包下载地址为空".to_string());
+        return Err(native_text!("Missing update URL", "更新包下载地址为空").to_string());
     }
     if trimmed
         .chars()
         .any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\'')
     {
-        return Err("更新包下载地址包含非法字符".to_string());
+        return Err(native_text!("Invalid characters in update URL", "更新包下载地址包含非法字符").to_string());
     }
     let lower = trimmed.to_ascii_lowercase();
     if !lower.starts_with(ALLOWED_DOWNLOAD_PREFIX) {
-        return Err("出于安全保护，仅允许从官方 GitHub Release 地址下载更新包".to_string());
+        return Err(native_text!("Updates must come from official GitHub Releases", "出于安全保护，仅允许从官方 GitHub Release 地址下载更新包").to_string());
     }
     Ok(())
 }
@@ -167,7 +167,7 @@ pub fn sanitize_asset_filename(name: &str) -> Result<String, String> {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '.' | '_' | '-'))
         .collect();
     if cleaned.is_empty() || cleaned.starts_with('.') {
-        return Err("无效的更新安装包文件名".to_string());
+        return Err(native_text!("Invalid installer filename", "无效的更新安装包文件名").to_string());
     }
     Ok(cleaned)
 }
@@ -285,16 +285,16 @@ fn fetch_latest_release_json() -> Result<String, String> {
     match cmd.output() {
         Ok(out) if out.status.success() => {
             return String::from_utf8(out.stdout)
-                .map_err(|e| format!("解析 GitHub Release 响应编码失败: {e}"));
+                .map_err(|e| native_format!("Cannot decode GitHub Releases response: {e}", "解析 GitHub Release 响应编码失败: {e}"));
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             #[cfg(not(target_os = "windows"))]
             {
-                return Err(format!(
-                    "请求 GitHub Releases 失败 ({}): {}",
+                return Err(native_format!(
+                    "GitHub Releases request failed ({}): {}", "请求 GitHub Releases 失败 ({}): {}",
                     out.status,
-                    if stderr.is_empty() { "网络不可达或请求受限" } else { &stderr }
+                    if stderr.is_empty() { native_text!("Network unavailable or request blocked", "网络不可达或请求受限") } else { &stderr }
                 ));
             }
             #[cfg(target_os = "windows")]
@@ -307,7 +307,7 @@ fn fetch_latest_release_json() -> Result<String, String> {
         Err(_err) => {
             #[cfg(not(target_os = "windows"))]
             {
-                return Err(format!("无法调用系统 curl 检查更新: {_err}"));
+                return Err(native_format!("Cannot run curl to check updates: {_err}", "无法调用系统 curl 检查更新: {_err}"));
             }
         }
     }
@@ -328,16 +328,16 @@ fn fetch_latest_release_json() -> Result<String, String> {
         ]);
         let out = ps
             .output()
-            .map_err(|e| format!("请求 GitHub Releases 失败: {e}"))?;
+            .map_err(|e| native_format!("GitHub Releases request failed: {e}", "请求 GitHub Releases 失败: {e}"))?;
         if !out.status.success() {
             let err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!(
-                "检查更新失败: {}",
-                if err_msg.is_empty() { "无法连接 GitHub Releases" } else { &err_msg }
+            return Err(native_format!(
+                "Update check failed: {}", "检查更新失败: {}",
+                if err_msg.is_empty() { native_text!("Cannot connect to GitHub Releases", "无法连接 GitHub Releases") } else { &err_msg }
             ));
         }
         return String::from_utf8(out.stdout)
-            .map_err(|e| format!("解析更新响应失败: {e}"));
+            .map_err(|e| native_format!("Cannot parse update response: {e}", "解析更新响应失败: {e}"));
     }
 }
 
@@ -345,7 +345,7 @@ pub fn check_latest_update_sync() -> Result<AppUpdateCheckInfo, String> {
     let current = current_app_version();
     let raw_json = fetch_latest_release_json()?;
     let release: GithubReleaseResponse = serde_json::from_str(&raw_json)
-        .map_err(|e| format!("解析 GitHub Release JSON 失败: {e}"))?;
+        .map_err(|e| native_format!("Cannot parse GitHub Releases response: {e}", "解析 GitHub Release JSON 失败: {e}"))?;
 
     let latest = normalize_version(&release.tag_name);
     if latest.is_empty() || release.draft || release.prerelease {
@@ -443,7 +443,7 @@ fn download_file_with_progress(
     expected_size: Option<u64>,
 ) -> Result<u64, String> {
     let total = expected_size.unwrap_or(0);
-    emit_progress(app, "downloading", 0, total, 0.0, "正在连接 GitHub 下载更新包…");
+    emit_progress(app, "downloading", 0, total, 0.0, native_text!("Connecting to GitHub to download update…", "正在连接 GitHub 下载更新包…"));
 
     let user_agent = format!("Moonstone-Desktop/{}", current_app_version());
     let part_str = part_path.to_string_lossy().to_string();
@@ -476,8 +476,8 @@ fn download_file_with_progress(
                             if let Some(mut se) = child.stderr.take() {
                                 let _ = se.read_to_string(&mut err_buf);
                             }
-                            return Err(format!(
-                                "下载更新安装包失败 ({}): {}",
+                            return Err(native_format!(
+                                "Installer download failed ({}): {}", "下载更新安装包失败 ({}): {}",
                                 status,
                                 err_buf.trim()
                             ));
@@ -499,18 +499,18 @@ fn download_file_with_progress(
                             downloaded,
                             total,
                             pct,
-                            "正在下载新版本安装包…",
+                            native_text!("Downloading installer…", "正在下载新版本安装包…"),
                         );
                         std::thread::sleep(Duration::from_millis(120));
                     }
-                    Err(e) => return Err(format!("监控更新下载进程失败: {e}")),
+                    Err(e) => return Err(native_format!("Cannot monitor update download: {e}", "监控更新下载进程失败: {e}")),
                 }
             }
         }
         Err(spawn_err) => {
             #[cfg(not(target_os = "windows"))]
             {
-                return Err(format!("启动系统 curl 下载失败: {spawn_err}"));
+                return Err(native_format!("Cannot start curl download: {spawn_err}", "启动系统 curl 下载失败: {spawn_err}"));
             }
             #[cfg(target_os = "windows")]
             {
@@ -529,10 +529,10 @@ fn download_file_with_progress(
                 ]);
                 let out = ps
                     .output()
-                    .map_err(|e| format!("下载更新安装包失败: {e}"))?;
+                    .map_err(|e| native_format!("Installer download failed: {e}", "下载更新安装包失败: {e}"))?;
                 if !out.status.success() {
                     let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    return Err(format!("下载更新安装包失败: {msg}"));
+                    return Err(native_format!("Installer download failed: {msg}", "下载更新安装包失败: {msg}"));
                 }
             }
         }
@@ -540,9 +540,9 @@ fn download_file_with_progress(
 
     let final_len = fs::metadata(part_path)
         .map(|m| m.len())
-        .map_err(|e| format!("读取已下载安装包大小失败: {e}"))?;
+        .map_err(|e| native_format!("Cannot read downloaded installer size: {e}", "读取已下载安装包大小失败: {e}"))?;
     if final_len == 0 {
-        return Err("下载的更新安装包为空文件，已中止更新".to_string());
+        return Err(native_text!("Empty installer. Update stopped.", "下载的更新安装包为空文件，已中止更新").to_string());
     }
     emit_progress(
         app,
@@ -550,7 +550,7 @@ fn download_file_with_progress(
         final_len,
         total.max(final_len),
         100.0,
-        "更新包下载完成",
+        native_text!("Download complete", "更新包下载完成"),
     );
     Ok(final_len)
 }
@@ -567,7 +567,7 @@ pub fn download_verify_and_install_sync(
     let safe_name = sanitize_asset_filename(&asset_name)?;
 
     let updates_dir = cache_dir.join("updates");
-    fs::create_dir_all(&updates_dir).map_err(|e| format!("创建更新缓存目录失败: {e}"))?;
+    fs::create_dir_all(&updates_dir).map_err(|e| native_format!("Cannot create update cache: {e}", "创建更新缓存目录失败: {e}"))?;
 
     let part_path = updates_dir.join(format!("{safe_name}.part"));
     let final_path = updates_dir.join(&safe_name);
@@ -577,8 +577,8 @@ pub fn download_verify_and_install_sync(
 
     if let Some(exp_size) = expected_size.filter(|s| *s > 0) {
         if downloaded_len != exp_size {
-            return Err(format!(
-                "安装包字节数校验不一致（预期 {exp_size} 字节，实际 {downloaded_len} 字节），已中止安装"
+            return Err(native_format!(
+                "Installer size mismatch (expected {exp_size} bytes, got {downloaded_len}). Installation stopped.", "安装包字节数校验不一致（预期 {exp_size} 字节，实际 {downloaded_len} 字节），已中止安装"
             ));
         }
     }
@@ -589,21 +589,21 @@ pub fn download_verify_and_install_sync(
         downloaded_len,
         downloaded_len,
         100.0,
-        "正在执行 SHA-256 完整性校验…",
+        native_text!("Verifying SHA-256 integrity…", "正在执行 SHA-256 完整性校验…"),
     );
 
     if let Some(expected_hex) = parse_sha256_digest(expected_sha256.as_deref()) {
         let actual_hex = sha256_file(&part_path)?;
         if !actual_hex.eq_ignore_ascii_case(&expected_hex) {
-            return Err(format!(
-                "安装包 SHA-256 校验未通过（预期 {}…，实际 {}…），已中止安装",
+            return Err(native_format!(
+                "Installer SHA-256 mismatch (expected {}…, got {}…). Installation stopped.", "安装包 SHA-256 校验未通过（预期 {}…，实际 {}…），已中止安装",
                 &expected_hex[..12],
                 &actual_hex[..12]
             ));
         }
     }
 
-    fs::rename(&part_path, &final_path).map_err(|e| format!("保存验证后的更新安装包失败: {e}"))?;
+    fs::rename(&part_path, &final_path).map_err(|e| native_format!("Cannot save verified installer: {e}", "保存验证后的更新安装包失败: {e}"))?;
 
     emit_progress(
         &app,
@@ -611,7 +611,7 @@ pub fn download_verify_and_install_sync(
         downloaded_len,
         downloaded_len,
         100.0,
-        "校验通过，正在启动自动覆盖安装并重启应用…",
+        native_text!("Verified. Installing and restarting…", "校验通过，正在启动自动覆盖安装并重启应用…"),
     );
 
     launch_platform_installer(&app, &final_path, &updates_dir)
@@ -638,7 +638,7 @@ fn launch_platform_installer(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("启动 MSI 更新安装器失败: {e}"))?;
+            .map_err(|e| native_format!("Cannot start MSI installer: {e}", "启动 MSI 更新安装器失败: {e}"))?;
     } else {
         // Tauri NSIS installer flags:
         // /P = Passive progress UI (no wizard clicks), /UPDATE = Update mode, /R = Relaunch app after update
@@ -648,7 +648,7 @@ fn launch_platform_installer(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("启动 NSIS 自动更新安装程序失败: {e}"))?;
+            .map_err(|e| native_format!("Cannot start NSIS updater: {e}", "启动 NSIS 自动更新安装程序失败: {e}"))?;
     }
 
     let handle = app.clone();
@@ -710,7 +710,7 @@ fn launch_platform_installer(
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let stage_dir = updates_dir.join(format!("stage_{stamp}"));
-        fs::create_dir_all(&stage_dir).map_err(|e| format!("创建解包暂存目录失败: {e}"))?;
+        fs::create_dir_all(&stage_dir).map_err(|e| native_format!("Cannot create extraction directory: {e}", "创建解包暂存目录失败: {e}"))?;
 
         let status = Command::new("/usr/bin/tar")
             .arg("-xzf")
@@ -718,13 +718,13 @@ fn launch_platform_installer(
             .arg("-C")
             .arg(stage_dir.as_os_str())
             .status()
-            .map_err(|e| format!("解压 macOS 更新包失败: {e}"))?;
+            .map_err(|e| native_format!("Cannot extract macOS update: {e}", "解压 macOS 更新包失败: {e}"))?;
         if !status.success() {
-            return Err("解压 macOS .app.tar.gz 更新包失败".to_string());
+            return Err(native_text!("macOS .app.tar.gz extraction failed", "解压 macOS .app.tar.gz 更新包失败").to_string());
         }
 
         let extracted_app = find_extracted_app_bundle(&stage_dir)
-            .ok_or_else(|| "更新包内未找到 Moonstone.app 应用包".to_string())?;
+            .ok_or_else(|| native_text!("Moonstone app missing from update", "更新包内未找到 Moonstone.app 应用包").to_string())?;
 
         if let Some(target_app) = find_current_macos_app_bundle() {
             Command::new("/bin/sh")
@@ -737,7 +737,7 @@ fn launch_platform_installer(
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .map_err(|e| format!("启动 macOS 应用自动替换脚本失败: {e}"))?;
+                .map_err(|e| native_format!("Cannot start macOS replacement script: {e}", "启动 macOS 应用自动替换脚本失败: {e}"))?;
 
             let handle = app.clone();
             std::thread::spawn(move || {
@@ -750,14 +750,14 @@ fn launch_platform_installer(
         Command::new("/usr/bin/open")
             .arg(stage_dir.as_os_str())
             .spawn()
-            .map_err(|e| format!("打开更新目录失败: {e}"))?;
+            .map_err(|e| native_format!("Cannot open update folder: {e}", "打开更新目录失败: {e}"))?;
         return Ok(());
     }
 
     Command::new("/usr/bin/open")
         .arg(installer_path.as_os_str())
         .spawn()
-        .map_err(|e| format!("打开 macOS 安装镜像失败: {e}"))?;
+        .map_err(|e| native_format!("Cannot open macOS disk image: {e}", "打开 macOS 安装镜像失败: {e}"))?;
     Ok(())
 }
 
@@ -775,7 +775,7 @@ fn launch_platform_installer(
         .to_string();
     app.opener()
         .open_path(target, None::<&str>)
-        .map_err(|e| format!("打开更新包所在目录失败: {e}"))
+        .map_err(|e| native_format!("Cannot open installer folder: {e}", "打开更新包所在目录失败: {e}"))
 }
 
 // ============================================================================
@@ -935,13 +935,13 @@ pub(crate) fn sha256_bytes(data: &[u8]) -> String {
 }
 
 pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|e| format!("打开安装包进行校验失败: {e}"))?;
+    let mut file = File::open(path).map_err(|e| native_format!("Cannot open installer for validation: {e}", "打开安装包进行校验失败: {e}"))?;
     let mut hasher = Sha256Hasher::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = file
             .read(&mut buf)
-            .map_err(|e| format!("读取安装包进行校验失败: {e}"))?;
+            .map_err(|e| native_format!("Cannot read installer for validation: {e}", "读取安装包进行校验失败: {e}"))?;
         if n == 0 {
             break;
         }

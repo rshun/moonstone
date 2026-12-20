@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { diagnostic } from "@/i18n/messages";
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n } from "@/i18n";
@@ -161,7 +162,7 @@ async function handleRunUpgrade(target: BotUpgradeTarget): Promise<void> {
     const res = await store.triggerManagedBotUpgrade(id, target, expectedTag);
     if (generation !== panelGeneration) return;
     if (res.restarting) {
-      upgradeSummary.value = res.summary || t("botOps.msg.restarting");
+      upgradeSummary.value = diagnostic(res.summary || "", t("botOps.msg.updateExecuted")) || t("botOps.msg.restarting");
       return;
     }
     const after = await store.checkManagedBotUpgrade(id);
@@ -169,7 +170,7 @@ async function handleRunUpgrade(target: BotUpgradeTarget): Promise<void> {
     upgradeInfo.value = after;
     if (target !== "bot") {
       if (after.cli_error || !after.cli_current) {
-        upgradeError.value = after.cli_error || t("botOps.msg.cliVersionUnreadable");
+        upgradeError.value = diagnostic(after.cli_error || "") || t("botOps.msg.cliVersionUnreadable");
         return;
       }
       if (after.cli_update_available ||
@@ -185,7 +186,7 @@ async function handleRunUpgrade(target: BotUpgradeTarget): Promise<void> {
         return;
       }
     }
-    upgradeSummary.value = res.summary || t("botOps.msg.updateExecuted");
+    upgradeSummary.value = diagnostic(res.summary || "", t("botOps.msg.updateExecuted")) || t("botOps.msg.updateExecuted");
   } catch (err) {
     if (generation !== panelGeneration) return;
     upgradeError.value = err instanceof Error ? err.message : t("botOps.msg.updateFailed");
@@ -419,10 +420,10 @@ onBeforeUnmount(() => {
                   </span>
                 </div>
                 <div v-if="upgradeInfo.bot_error" class="mf-upgrade-note warn">
-                  {{ upgradeInfo.bot_error }}
+                  {{ diagnostic(upgradeInfo.bot_error, t("botOps.msg.checkUpdateFailed")) }}
                 </div>
                 <div v-else-if="upgradeInfo.bot_write_hint" class="mf-upgrade-note">
-                  {{ upgradeInfo.bot_write_hint }}
+                  {{ diagnostic(upgradeInfo.bot_write_hint, "Check installation permissions and the executable path.") }}
                 </div>
               </div>
 
@@ -447,10 +448,10 @@ onBeforeUnmount(() => {
                   </span>
                 </div>
                 <div v-if="upgradeInfo.cli_error" class="mf-upgrade-note warn">
-                  {{ upgradeInfo.cli_error }}
+                  {{ diagnostic(upgradeInfo.cli_error, t("botOps.msg.checkUpdateFailed")) }}
                 </div>
                 <div v-else-if="upgradeInfo.cli_write_hint" class="mf-upgrade-note">
-                  {{ upgradeInfo.cli_write_hint }}
+                  {{ diagnostic(upgradeInfo.cli_write_hint, "Check installation permissions and the executable path.") }}
                 </div>
               </div>
             </div>

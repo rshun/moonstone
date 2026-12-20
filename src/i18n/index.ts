@@ -1,10 +1,11 @@
-import { computed, ref } from "vue";
+import { computed } from "vue";
 import type { UiLocale } from "@/types/workbench";
 import { displayGroupName as formatGroupName, translate, type I18nKey } from "./core";
 
 export type { I18nKey };
 
-export const currentLocale = ref<UiLocale>("zh-CN");
+import { currentLocale } from "./messages";
+export { currentLocale };
 
 export function setLocale(locale: UiLocale): void {
   currentLocale.value = locale === "en" ? "en" : "zh-CN";
