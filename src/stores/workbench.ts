@@ -445,7 +445,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.0.1");
+  const appVersion = ref<string>("1.0.2");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -512,7 +512,33 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const usageUnitPrices = reactive<Record<string, UsageUnitPrice>>({});
   const meetingReportModalState = ref<{ open: boolean; chatId: string; messageIds?: string[] } | null>(null);
   const bgAppendModalState = ref<{ projectId: string; projectName: string; content: string } | null>(null);
-  const generatingMeetingReport = ref<boolean>(false);
+  const meetingReportPending = reactive<Record<string, string>>({});
+  const generatingMeetingReport = computed<boolean>(() => Object.keys(meetingReportPending).length > 0);
+  function isGeneratingMeetingReport(chatId?: string): boolean {
+    const cid = chatId || activeChatId.value;
+    return Boolean(cid && meetingReportPending[cid]);
+  }
+  function stopMeetingReport(chatId: string, silent = false): void {
+    const requestId = meetingReportPending[chatId];
+    if (!requestId) return;
+    const reportKey = `report:${chatId}`;
+    delete meetingReportPending[chatId];
+    delete progressByKey[reportKey];
+    if (!Object.values(progressByKey).some((p) => p.chatId === chatId)) {
+      cancelPhaseByChat[chatId] = "idle";
+    }
+    void cancelApiChat(requestId)
+      .then(() => {
+        if (!silent) {
+          showToast("已中断会议报告生成", 3500);
+        }
+      })
+      .catch(() => {
+        if (!silent) {
+          showToast("已停止等待会议报告生成，远端请求可能仍在运行", 4500);
+        }
+      });
+  }
   const gitContextTriggerSeq = ref<number>(0);
   const modelPickerTriggerSeq = ref<number>(0);
   const composerPrefillText = ref<{ text: string; seq: number } | null>(null);
@@ -1308,7 +1334,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("1.0.1").then((ver) => {
+    void getAppVersionNative("1.0.2").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -3367,6 +3393,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const privateChat = isPrivate.value;
     const targetBots = chatBots.value;
 
+    if (typeof stopMeetingReport === "function") {
+      stopMeetingReport(target.chatId);
+    }
     for (const b of targetBots) {
       if (b.api) stopApiTurn(b.id, target.chatId);
     }
@@ -4020,6 +4049,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   function openMeetingReportModal(opts?: { chatId?: string; messageIds?: string[] }): void {
     const cid = opts?.chatId || activeChatId.value;
     if (!cid) return;
+    if (meetingReportPending[cid]) {
+      showToast("当前话题正在生成会议报告，请在对话区查看进度或点击中断");
+      return;
+    }
     meetingReportModalState.value = {
       open: true,
       chatId: cid,
@@ -4045,6 +4078,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     confirmedExternal?: boolean;
   }): Promise<{ ok: boolean; pendingConfirm?: boolean }> {
     const spaceKey = captureSyncSpace();
+    if (meetingReportPending[params.chatId]) {
+      showToast("当前话题正在生成会议报告，请稍候或先中断当前任务");
+      return { ok: false };
+    }
     const dispatchCheck = validateChatDispatchTarget({
       botId: params.writerBotId,
       chatId: params.chatId,
@@ -4146,17 +4183,112 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       messages: targetMsgs,
     });
 
-    generatingMeetingReport.value = true;
     const requestId = createId("report");
+    const reportKey = `report:${params.chatId}`;
+    const isCompact = params.mode === "compact";
+    const taskTitle = isCompact ? "🗜 压缩摘要" : "📋 会议报告";
+    const initialStatus = `正在提炼 ${targetMsgs.length} 条消息，生成${isCompact ? "压缩摘要" : "会议报告"}…`;
+
+    if (meetingReportModalState.value?.chatId === params.chatId) {
+      meetingReportModalState.value = null;
+    }
+    meetingReportPending[params.chatId] = requestId;
+    progressByKey[reportKey] = {
+      source: "api",
+      botId: writerBot.id,
+      chatId: params.chatId,
+      progressId: requestId,
+      displayName: `${taskTitle} · ${writerBot.name}`,
+      text: initialStatus,
+      streamingText: "",
+      streamingReasoning: "",
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+      cancelPhase: "idle",
+    };
+
+    const isCurrent = () => meetingReportPending[params.chatId] === requestId;
+    let flushTimer: number | null = null;
+    let pendingDelta = "";
+    let pendingReasoning = "";
+    let flushedOnce = false;
+    const flushStream = () => {
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (!isCurrent()) return;
+      const prog = progressByKey[reportKey];
+      if (!prog || (!pendingDelta && !pendingReasoning)) return;
+      if (pendingReasoning) {
+        prog.streamingReasoning = `${prog.streamingReasoning || ""}${pendingReasoning}`;
+        pendingReasoning = "";
+        if (!prog.streamingText) {
+          prog.text = `正在整理${isCompact ? "压缩摘要" : "会议报告"}（深度思考中…）`;
+        }
+      }
+      if (pendingDelta) {
+        prog.streamingText = `${prog.streamingText || ""}${pendingDelta}`;
+        pendingDelta = "";
+        prog.text = `正在流式生成${isCompact ? "压缩摘要" : "会议报告"}…`;
+      }
+      prog.updatedAt = Date.now();
+      flushedOnce = true;
+    };
+
     try {
       const result = await requestApiChat(
         effectiveProfile,
         [{ role: "user", content: prompt }],
         requestId,
-        undefined,
+        (chunk) => {
+          if (!isCurrent()) return;
+          if (chunk.reset) {
+            if (flushTimer !== null) {
+              window.clearTimeout(flushTimer);
+              flushTimer = null;
+            }
+            pendingDelta = "";
+            pendingReasoning = "";
+            flushedOnce = false;
+            const prog = progressByKey[reportKey];
+            if (prog) {
+              prog.streamingText = "";
+              prog.streamingReasoning = "";
+              prog.text = chunk.statusText || "正在纯只读模式重新生成报告…";
+              prog.updatedAt = Date.now();
+            }
+            return;
+          }
+          if (chunk.statusText) {
+            const prog = progressByKey[reportKey];
+            if (prog) {
+              prog.text = chunk.statusText;
+              prog.updatedAt = Date.now();
+            }
+          }
+          if (chunk.reasoningDelta) pendingReasoning += chunk.reasoningDelta;
+          if (chunk.delta) pendingDelta += chunk.delta;
+          if (!flushedOnce) {
+            flushStream();
+          } else if (flushTimer === null) {
+            flushTimer = window.setTimeout(flushStream, 60);
+          }
+        },
         proj?.workDir?.trim() || undefined,
         false,
+        isCurrent,
       );
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (
+        !isCurrent() ||
+        !isChatTargetStillAlive({ chatId: params.chatId, requirements: requirements.value, bots: bots.value })
+      ) {
+        return { ok: false };
+      }
       const summary = result.content.trim();
       if (!summary) {
         showToast("生成结果为空，请重试或更换模型");
@@ -4182,13 +4314,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         chatId: params.chatId,
         senderType: "system",
         senderName: "系统",
-        text: `${params.mode === "compact" ? "压缩摘要" : "会议报告"}（涵盖 ${targetMsgs.length} 条消息）`,
+        text: `${isCompact ? "压缩摘要" : "会议报告"}（涵盖 ${targetMsgs.length} 条消息）`,
         summary,
         summaryMode: params.mode,
         useAsContextAnchor: params.useAsAnchor,
         compactedCount: targetMsgs.length,
         compactedByBotId: writerBot.id,
         compactedAt: new Date().toISOString(),
+        usage: result.usage || undefined,
+        durationMs: result.durationMs,
+        modelName: resolvedModel ? resolvedModel.displayLabel : displayBotModelLabel(writerApi),
         createdAt,
       };
 
@@ -4206,22 +4341,33 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           buildBotHandleLookup(bots.value, botRuntime).handleByBotId,
         ),
       });
-      meetingReportModalState.value = null;
       showToast(
         params.useAsAnchor
-          ? `✅ 已生成${params.mode === "compact" ? "压缩摘要" : "会议报告"}并设为新上下文锚点`
+          ? `✅ 已生成${isCompact ? "压缩摘要" : "会议报告"}并设为新上下文锚点`
           : "✅ 已生成会议报告卡片（未影响原上下文连续窗口）",
         4200,
       );
       return { ok: true };
     } catch (err) {
-      showToast(
-        `❌ 生成会议报告失败：${err instanceof Error ? err.message : typeof err === "string" ? err : "请求异常"}`,
-        5000,
-      );
+      if (isCurrent()) {
+        showToast(
+          `❌ 生成会议报告失败：${err instanceof Error ? err.message : typeof err === "string" ? err : "请求异常"}`,
+          5000,
+        );
+      }
       return { ok: false };
     } finally {
-      generatingMeetingReport.value = false;
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (meetingReportPending[params.chatId] === requestId) {
+        delete meetingReportPending[params.chatId];
+        delete progressByKey[reportKey];
+        if (!Object.values(progressByKey).some((p) => p.chatId === params.chatId)) {
+          cancelPhaseByChat[params.chatId] = "idle";
+        }
+      }
     }
   }
 
@@ -6365,6 +6511,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (pendingExternalSend.value?.chatId === req.chatId) {
       pendingExternalSend.value = null;
     }
+    stopMeetingReport(req.chatId, true);
     if (meetingReportModalState.value?.chatId === req.chatId) {
       meetingReportModalState.value = null;
     }
@@ -6932,6 +7079,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     meetingReportModalState,
     bgAppendModalState,
     generatingMeetingReport,
+    isGeneratingMeetingReport,
+    stopMeetingReport,
     gitContextTriggerSeq,
     modelPickerTriggerSeq,
     composerPrefillText,

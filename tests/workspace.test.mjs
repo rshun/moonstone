@@ -1355,6 +1355,7 @@ test("BUG-23 residual: reconnect catches up missed events and stopping an offlin
     isPrivate: { value: false },
     chatBots: { value: [{ id: "A", name: "LocalA" }] },
     stopApiTurn: () => {},
+    stopMeetingReport: () => {},
     maybeReleaseProjectLock: coord.maybeReleaseForChat,
     showToast: () => {},
   });

@@ -243,6 +243,8 @@ export const zhCN = {
   "header.compareTitle": "切换多 Bot 并排分栏对比 / 时间线视图",
   "header.reportBtn": "📋 会议报告",
   "header.reportBtnTitle": "生成当前话题阶段会议报告或压缩上下文锚点 (/report)",
+  "header.reportGeneratingBtn": "⏳ 生成报告中…",
+  "header.reportGeneratingBtnTitle": "正在生成当前话题会议报告，请在对话区查看实时进度或点击中断",
   "header.aiFilterAll": "👁 只看 AI",
   "header.aiFilterOne": "👁 {name}",
   "header.aiFilterMulti": "👁 {name} +{more}",
