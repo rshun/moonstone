@@ -1,3 +1,4 @@
+import { msgText } from "../i18n/messages.ts";
 import type {
   ActiveChatTarget,
   ActiveProgress,
@@ -22,25 +23,25 @@ export const BUILT_IN_QUICK_SNIPPETS: BuiltInQuickSnippet[] = [
     id: "snip-review",
     titleZh: "🔍 代码严谨评审",
     titleEn: "🔍 Rigorous Code Review",
-    content: "请从正确性、边界条件、性能与安全四个维度逐条评审以上改动，只列实质风险与最小修复方案。",
+    get content() { return msgText("reviewTheseChangesForCorrectnessEdgeCases"); },
   },
   {
     id: "snip-root-cause",
     titleZh: "🩺 根因定位与最小修复",
     titleEn: "🩺 Root Cause & Minimal Fix",
-    content: "请先分析根因与触发路径，再给出影响面最小的修改方案及验证步骤；不要做无关重构。",
+    get content() { return msgText("identifyTheRootCauseAndTriggerThen"); },
   },
   {
     id: "snip-concise-plan",
     titleZh: "🧭 结构化对比结论",
     titleEn: "🧭 Structured Comparison",
-    content: "请用「结论 → 方案对比表 → 风险与回滚」三段简洁输出，去掉客套与重复说明。",
+    get content() { return msgText("useThreeConciseSectionsConclusionComparisonTable"); },
   },
   {
     id: "snip-unit-tests",
     titleZh: "🧪 补充边界单元测试",
     titleEn: "🧪 Add Edge-Case Tests",
-    content: "请针对核心分支与异常边界补充最小可运行单元测试，不要引入额外依赖。",
+    get content() { return msgText("addMinimalRunnableUnitTestsForCore"); },
   },
 ];
 
@@ -59,7 +60,7 @@ export function normalizeGroupsState(
     seen.add(id);
     out.push({
       id,
-      name: (raw.name || "").trim() || "群聊",
+      name: (raw.name || "").trim() || msgText("groupChats"),
       botIds: Array.isArray(raw.botIds)
         ? raw.botIds.filter((b): b is string => typeof b === "string" && b.trim().length > 0)
         : [],
@@ -80,7 +81,7 @@ export function normalizeGroupsState(
   if (out.length === 0) {
     out.push({
       id: "default",
-      name: "群聊",
+      name: msgText("groupChats"),
       botIds: [],
       mode: "mention",
       maxTurns: 4,
@@ -94,7 +95,7 @@ export function normalizeGroupsState(
     seen.add(gid);
     out.push({
       id: gid,
-      name: gid === "default" ? "群聊" : `群聊 (${gid.slice(0, 6)})`,
+      name: gid === "default" ? msgText("groupChats") : msgText("groupWithId", gid.slice(0, 6)),
       botIds: [...(out[0]?.botIds || [])],
       mode: "mention",
       maxTurns: 4,
@@ -153,10 +154,10 @@ export function buildPinnedSummaryMarkdown(
 ): string {
   const valid = pinnedMessages.filter((m) => !m.deletedAt && (m.summary?.trim() || m.text.trim()));
   if (valid.length === 0) return "";
-  const header = `### 📌 来自「${topicTitle || "当前话题"}」的关键置顶记录（${valid.length} 条）`;
+  const header = msgText("pinnedMessagesFrom", topicTitle || msgText("currentTopic"), valid.length);
   const lines = valid.map((m, idx) => {
     const body = (m.summary?.trim() || m.text.trim()).replace(/\r\n/g, "\n");
-    const clipped = body.length > 1200 ? `${body.slice(0, 1200)}\n…（已截断）` : body;
+    const clipped = body.length > 1200 ? msgText("truncated", body.slice(0, 1200)) : body;
     return `${idx + 1}. **${m.senderName}**（${m.createdAt.slice(0, 16).replace("T", " ")}）：\n${clipped}`;
   });
   return `${header}\n\n${lines.join("\n\n")}`;

@@ -47,7 +47,7 @@ fn split_toml_statements(raw: &str) -> Result<Vec<String>, String> {
                 i += 1;
             }
             if !closed {
-                return Err("TOML 多行双引号字符串未闭合".into());
+                return Err(native_text!("Unclosed TOML multiline double-quoted string", "TOML 多行双引号字符串未闭合").into());
             }
             continue;
         }
@@ -74,7 +74,7 @@ fn split_toml_statements(raw: &str) -> Result<Vec<String>, String> {
                 i += 1;
             }
             if !closed {
-                return Err("TOML 多行单引号字符串未闭合".into());
+                return Err(native_text!("Unclosed TOML multiline single-quoted string", "TOML 多行单引号字符串未闭合").into());
             }
             continue;
         }
@@ -103,7 +103,7 @@ fn split_toml_statements(raw: &str) -> Result<Vec<String>, String> {
                 }
             }
             if !closed {
-                return Err("TOML 双引号字符串未闭合".into());
+                return Err(native_text!("Unclosed TOML double-quoted string", "TOML 双引号字符串未闭合").into());
             }
             continue;
         }
@@ -126,7 +126,7 @@ fn split_toml_statements(raw: &str) -> Result<Vec<String>, String> {
                 }
             }
             if !closed {
-                return Err("TOML 单引号字符串未闭合".into());
+                return Err(native_text!("Unclosed TOML single-quoted string", "TOML 单引号字符串未闭合").into());
             }
             continue;
         }
@@ -168,7 +168,7 @@ fn split_toml_statements(raw: &str) -> Result<Vec<String>, String> {
     }
 
     if depth > 0 {
-        return Err("TOML 括号未闭合".into());
+        return Err(native_text!("Unclosed TOML bracket", "TOML 括号未闭合").into());
     }
     let tail = current.trim();
     if !tail.is_empty() {
@@ -196,7 +196,7 @@ fn unescape_basic_string(inner: &str, multiline: bool) -> Result<String, String>
         }
         i += 1;
         if i >= len {
-            return Err("TOML 字符串结尾存在孤立反斜杠".into());
+            return Err(native_text!("Trailing TOML backslash", "TOML 字符串结尾存在孤立反斜杠").into());
         }
         match chars[i] {
             'b' => {
@@ -230,16 +230,16 @@ fn unescape_basic_string(inner: &str, multiline: bool) -> Result<String, String>
             'u' if i + 4 < len => {
                 let hex: String = chars[i + 1..i + 5].iter().collect();
                 let code = u32::from_str_radix(&hex, 16)
-                    .map_err(|_| format!("TOML \\u 转义无效: \\u{hex}"))?;
-                let c = char::from_u32(code).ok_or_else(|| format!("TOML Unicode 码点无效: {hex}"))?;
+                    .map_err(|_| native_format!("Invalid TOML \\u escape: \\u{hex}", "TOML \\u 转义无效: \\u{hex}"))?;
+                let c = char::from_u32(code).ok_or_else(|| native_format!("Invalid TOML Unicode code point: {hex}", "TOML Unicode 码点无效: {hex}"))?;
                 out.push(c);
                 i += 5;
             }
             'U' if i + 8 < len => {
                 let hex: String = chars[i + 1..i + 9].iter().collect();
                 let code = u32::from_str_radix(&hex, 16)
-                    .map_err(|_| format!("TOML \\U 转义无效: \\U{hex}"))?;
-                let c = char::from_u32(code).ok_or_else(|| format!("TOML Unicode 码点无效: {hex}"))?;
+                    .map_err(|_| native_format!("Invalid TOML \\U escape: \\U{hex}", "TOML \\U 转义无效: \\U{hex}"))?;
+                let c = char::from_u32(code).ok_or_else(|| native_format!("Invalid TOML Unicode code point: {hex}", "TOML Unicode 码点无效: {hex}"))?;
                 out.push(c);
                 i += 9;
             }
@@ -250,7 +250,7 @@ fn unescape_basic_string(inner: &str, multiline: bool) -> Result<String, String>
                 }
             }
             other => {
-                return Err(format!("TOML 不支持的转义字符: \\{other}"));
+                return Err(native_format!("Unsupported TOML escape: \\{other}", "TOML 不支持的转义字符: \\{other}"));
             }
         }
     }
@@ -290,7 +290,7 @@ fn parse_dotted_key(raw: &str) -> Result<Vec<String>, String> {
                 i += 1;
             }
             if !closed {
-                return Err("TOML 键名双引号未闭合".into());
+                return Err(native_text!("Unclosed double-quoted TOML key", "TOML 键名双引号未闭合").into());
             }
             parts.push(unescape_basic_string(&buf, false)?);
         } else if chars[i] == '\'' {
@@ -307,7 +307,7 @@ fn parse_dotted_key(raw: &str) -> Result<Vec<String>, String> {
                 i += 1;
             }
             if !closed {
-                return Err("TOML 键名单引号未闭合".into());
+                return Err(native_text!("Unclosed single-quoted TOML key", "TOML 键名单引号未闭合").into());
             }
             parts.push(buf);
         } else {
@@ -319,7 +319,7 @@ fn parse_dotted_key(raw: &str) -> Result<Vec<String>, String> {
                 i += 1;
             }
             if buf.is_empty() {
-                return Err(format!("TOML 键名格式无效: {}", raw.trim()));
+                return Err(native_format!("Invalid TOML key: {}", "TOML 键名格式无效: {}", raw.trim()));
             }
             parts.push(buf);
         }
@@ -331,13 +331,13 @@ fn parse_dotted_key(raw: &str) -> Result<Vec<String>, String> {
             break;
         }
         if chars[i] != '.' {
-            return Err(format!("TOML 键路径缺少分隔符 '.': {}", raw.trim()));
+            return Err(native_format!("Missing TOML key separator '.': {}", "TOML 键路径缺少分隔符 '.': {}", raw.trim()));
         }
         i += 1;
     }
 
     if parts.is_empty() {
-        return Err("TOML 键名不能为空".into());
+        return Err(native_text!("Empty TOML key", "TOML 键名不能为空").into());
     }
     Ok(parts)
 }
@@ -468,7 +468,7 @@ fn split_top_level_commas(inner: &str) -> Vec<&str> {
 fn parse_toml_value(raw: &str) -> Result<Value, String> {
     let s = raw.trim();
     if s.is_empty() {
-        return Err("TOML 值不能为空".into());
+        return Err(native_text!("Empty TOML value", "TOML 值不能为空").into());
     }
     if s.starts_with("\"\"\"") && s.ends_with("\"\"\"") && s.len() >= 6 {
         return Ok(Value::String(unescape_basic_string(&s[3..s.len() - 3], true)?));
@@ -504,7 +504,7 @@ fn parse_toml_value(raw: &str) -> Result<Value, String> {
         let mut obj = Map::new();
         for item in split_top_level_commas(inner) {
             let (k_raw, v_raw) = split_key_value_outside_quotes(item)
-                .ok_or_else(|| format!("TOML 内联表项格式无效: {item}"))?;
+                .ok_or_else(|| native_format!("Invalid TOML inline table entry: {item}", "TOML 内联表项格式无效: {item}"))?;
             let keys = parse_dotted_key(k_raw)?;
             let val = parse_toml_value(v_raw)?;
             insert_nested_key(&mut obj, &keys, val);

@@ -49,7 +49,7 @@ where
     for s in secrets {
         let clean = s.trim();
         if clean.len() >= 4 {
-            out = out.replace(clean, "[已隐藏]");
+            out = out.replace(clean, native_text!("[redacted]", "[已隐藏]"));
         }
     }
     out
@@ -60,7 +60,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         return text.to_owned();
     }
     let truncated: String = text.chars().take(max_chars).collect();
-    format!("{truncated}\n…（输出过长，已截断至 32KB）")
+    native_format!("{truncated}\n… (output truncated to 32 KB)", "{truncated}\n…（输出过长，已截断至 32KB）")
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -99,7 +99,7 @@ fn build_stdio_command(
 ) -> Result<Command, String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
-        return Err("MCP Stdio command 不能为空".into());
+        return Err(native_text!("MCP stdio command cannot be empty", "MCP Stdio command 不能为空").into());
     }
     let resolved = find_in_path(trimmed).unwrap_or_else(|| expand_tilde(trimmed));
 
@@ -111,7 +111,7 @@ fn build_stdio_command(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
         let mut c = if is_script {
-            let root = env::var_os("SystemRoot").ok_or("找不到 Windows 系统目录")?;
+            let root = env::var_os("SystemRoot").ok_or(native_text!("Windows system directory not found", "找不到 Windows 系统目录"))?;
             let cmd_exe = PathBuf::from(root).join("System32").join("cmd.exe");
             let mut wrap = Command::new(cmd_exe);
             wrap.arg("/C").arg(&resolved);
@@ -164,9 +164,9 @@ impl StdioMcpSession {
         let mut cmd = build_stdio_command(command, args, env_map, cwd)?;
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("无法启动 Stdio MCP 服务（{command}）：{e}"))?;
-        let stdin = child.stdin.take().ok_or("无法打开 MCP 标准输入")?;
-        let stdout = child.stdout.take().ok_or("无法打开 MCP 标准输出")?;
+            .map_err(|e| native_format!("Could not start stdio MCP server ({command}): {e}", "无法启动 Stdio MCP 服务（{command}）：{e}"))?;
+        let stdin = child.stdin.take().ok_or(native_text!("Cannot open MCP stdin", "无法打开 MCP 标准输入"))?;
+        let stdout = child.stdout.take().ok_or(native_text!("Cannot open MCP stdout", "无法打开 MCP 标准输出"))?;
         let stderr = child.stderr.take();
 
         if let Some(err_stream) = stderr {
@@ -205,7 +205,7 @@ impl StdioMcpSession {
                         }
                     }
                     Err(e) => {
-                        let _ = tx.send(Err(format!("读取 MCP 输出失败: {e}")));
+                        let _ = tx.send(Err(native_format!("Cannot read MCP output: {e}", "读取 MCP 输出失败: {e}")));
                         break;
                     }
                 }
@@ -225,12 +225,12 @@ impl StdioMcpSession {
 
     fn write_json_line(&mut self, payload: &Value) -> Result<(), String> {
         let text =
-            serde_json::to_string(payload).map_err(|e| format!("序列化 MCP 请求失败: {e}"))?;
+            serde_json::to_string(payload).map_err(|e| native_format!("Cannot serialize MCP request: {e}", "序列化 MCP 请求失败: {e}"))?;
         self.stdin
             .write_all(text.as_bytes())
             .and_then(|_| self.stdin.write_all(b"\n"))
             .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("写入 MCP 标准输入失败: {e}"))
+            .map_err(|e| native_format!("Cannot write MCP stdin: {e}", "写入 MCP 标准输入失败: {e}"))
     }
 
     fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
@@ -248,16 +248,16 @@ impl StdioMcpSession {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(format!("MCP 请求 {method} 超时"));
+                return Err(native_format!("MCP request {method} timed out", "MCP 请求 {method} 超时"));
             }
             let line = match self.rx.recv_timeout(remaining) {
                 Ok(Ok(l)) => l,
                 Ok(Err(err)) => return Err(err),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(format!("MCP 请求 {method} 超时"));
+                    return Err(native_format!("MCP request {method} timed out", "MCP 请求 {method} 超时"));
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("MCP 服务进程已退出".into());
+                    return Err(native_text!("MCP server exited", "MCP 服务进程已退出").into());
                 }
             };
             let Ok(msg) = serde_json::from_str::<Value>(&line) else {
@@ -271,7 +271,7 @@ impl StdioMcpSession {
                 continue;
             }
             if let Some(err_obj) = msg.get("error").filter(|v| !v.is_null()) {
-                let err_msg = err_obj["message"].as_str().unwrap_or("MCP 服务返回错误");
+                let err_msg = err_obj["message"].as_str().unwrap_or(native_text!("MCP server error", "MCP 服务返回错误"));
                 return Err(redact_secrets(
                     err_msg,
                     self.env_values.iter().map(String::as_str),
@@ -356,7 +356,7 @@ impl HttpMcpSession {
         #[cfg(windows)]
         let mut cmd = {
             use std::os::windows::process::CommandExt;
-            let root = env::var_os("SystemRoot").ok_or("找不到 Windows 系统目录")?;
+            let root = env::var_os("SystemRoot").ok_or(native_text!("Windows system directory not found", "找不到 Windows 系统目录"))?;
             let mut c = Command::new(PathBuf::from(root).join("System32").join("curl.exe"));
             c.creation_flags(0x08000000);
             c
@@ -365,7 +365,7 @@ impl HttpMcpSession {
         let mut cmd = Command::new("/usr/bin/curl");
 
         let body =
-            serde_json::to_string(payload).map_err(|e| format!("序列化 MCP 请求失败: {e}"))?;
+            serde_json::to_string(payload).map_err(|e| native_format!("Cannot serialize MCP request: {e}", "序列化 MCP 请求失败: {e}"))?;
         let mut config_lines = vec![
             "header = \"Content-Type: application/json\"".to_owned(),
             "header = \"Accept: application/json, text/event-stream\"".to_owned(),
@@ -414,30 +414,30 @@ impl HttpMcpSession {
 
         let mut child = cmd
             .spawn()
-            .map_err(|_| "无法启动系统 curl 请求 MCP 服务".to_owned())?;
+            .map_err(|_| native_text!("Cannot start curl for MCP", "无法启动系统 curl 请求 MCP 服务").to_owned())?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(config_str.as_bytes())
-                .map_err(|_| "写入 MCP HTTP 请求失败".to_owned())?;
+                .map_err(|_| native_text!("Cannot write MCP HTTP request", "写入 MCP HTTP 请求失败").to_owned())?;
         }
         let output = child
             .wait_with_output()
-            .map_err(|_| "等待 MCP HTTP 响应失败".to_owned())?;
+            .map_err(|_| native_text!("Failed waiting for MCP HTTP response", "等待 MCP HTTP 响应失败").to_owned())?;
         if !output.status.success() {
             let err_raw = String::from_utf8_lossy(&output.stderr);
             return Err(redact_secrets(
-                &format!("MCP HTTP 请求失败: {}", err_raw.trim()),
+                &native_format!("MCP HTTP request failed: {}", "MCP HTTP 请求失败: {}", err_raw.trim()),
                 self.secret_iter(),
             ));
         }
         if output.stdout.len() > MAX_HTTP_BODY_BYTES {
-            return Err("MCP HTTP 响应超过 4MB 上限".into());
+            return Err(native_text!("MCP HTTP response exceeds 4 MB", "MCP HTTP 响应超过 4MB 上限").into());
         }
         let raw_text = String::from_utf8_lossy(&output.stdout);
         let (headers_block, resp_body) = split_http_headers_and_body(&raw_text);
         if let Some(status_code) = parse_http_status_code(headers_block) {
             if !(200..300).contains(&status_code) {
-                return Err(format!("MCP HTTP 服务返回状态码 {status_code}"));
+                return Err(native_format!("MCP HTTP status {status_code}", "MCP HTTP 服务返回状态码 {status_code}"));
             }
         }
         if let Some(sid) = extract_header_case_insensitive(headers_block, "mcp-session-id") {
@@ -461,9 +461,9 @@ impl HttpMcpSession {
         });
         let resp = self
             .send_jsonrpc(&payload, true)?
-            .ok_or("MCP HTTP 未返回响应内容")?;
+            .ok_or(native_text!("No MCP HTTP response", "MCP HTTP 未返回响应内容"))?;
         if let Some(err_obj) = resp.get("error").filter(|v| !v.is_null()) {
-            let msg = err_obj["message"].as_str().unwrap_or("MCP 服务返回错误");
+            let msg = err_obj["message"].as_str().unwrap_or(native_text!("MCP server error", "MCP 服务返回错误"));
             return Err(redact_secrets(msg, self.secret_iter()));
         }
         Ok(resp.get("result").cloned().unwrap_or(Value::Null))
@@ -561,7 +561,7 @@ where
 {
     let trimmed = body.trim();
     if trimmed.is_empty() {
-        return Err("MCP HTTP 响应体为空".into());
+        return Err(native_text!("Empty MCP HTTP response body", "MCP HTTP 响应体为空").into());
     }
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
         return Ok(val);
@@ -588,7 +588,7 @@ where
     }
     let preview: String = trimmed.chars().take(160).collect();
     Err(redact_secrets(
-        &format!("无法解析 MCP HTTP 响应: {preview}"),
+        &native_format!("Cannot parse MCP HTTP response: {preview}", "无法解析 MCP HTTP 响应: {preview}"),
         secrets,
     ))
 }
@@ -597,7 +597,7 @@ fn parse_tools_list_value(val: &Value) -> Result<Vec<McpToolInfo>, String> {
     let items = val
         .get("tools")
         .and_then(|v| v.as_array())
-        .ok_or("MCP tools/list 响应缺少 tools 列表")?;
+        .ok_or(native_text!("Invalid MCP tools/list response", "MCP tools/list 响应缺少 tools 列表"))?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let Some(name) = item["name"]
@@ -636,7 +636,7 @@ where
             if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
                 parts.push(txt.to_owned());
             } else if let Some(data) = item.get("data").and_then(|v| v.as_str()) {
-                parts.push(format!("[二进制/数据片段，长度 {}]", data.len()));
+                parts.push(native_format!("[Binary data, length {}]", "[二进制/数据片段，长度 {}]", data.len()));
             } else {
                 parts.push(item.to_string());
             }
@@ -842,10 +842,10 @@ impl ActiveMcpHub {
 
     pub fn call_openai_tool(&mut self, fn_name: &str, raw_args: &str) -> String {
         let Some((srv_name, orig_tool)) = self.tool_routes.get(fn_name).cloned() else {
-            return format!("未找到 MCP 工具：{fn_name}");
+            return native_format!("MCP tool not found: {fn_name}", "未找到 MCP 工具：{fn_name}");
         };
         let Some(session) = self.sessions.get_mut(&srv_name) else {
-            return format!("MCP 服务 {srv_name} 未连接");
+            return native_format!("MCP server {srv_name} disconnected", "MCP 服务 {srv_name} 未连接");
         };
         let args_val: Value = if raw_args.trim().is_empty() {
             json!({})
@@ -853,20 +853,20 @@ impl ActiveMcpHub {
             match serde_json::from_str::<Value>(raw_args) {
                 Ok(v) if v.is_object() => v,
                 Ok(_) => json!({}),
-                Err(e) => return format!("工具参数 JSON 无效: {e}"),
+                Err(e) => return native_format!("Invalid tool argument JSON: {e}", "工具参数 JSON 无效: {e}"),
             }
         };
         match session.call_tool(&orig_tool, args_val) {
             Ok(res) => {
                 if res.is_error {
-                    format!("工具执行返回错误：\n{}", res.text)
+                    native_format!("Tool error:\n{}", "工具执行返回错误：\n{}", res.text)
                 } else if res.text.trim().is_empty() {
-                    "（工具执行成功，返回为空）".to_owned()
+                    native_text!("(Tool succeeded with no output)", "（工具执行成功，返回为空）").to_owned()
                 } else {
                     res.text
                 }
             }
-            Err(err) => format!("调用 MCP 工具失败：{err}"),
+            Err(err) => native_format!("MCP tool call failed: {err}", "调用 MCP 工具失败：{err}"),
         }
     }
 }

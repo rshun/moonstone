@@ -631,7 +631,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "settings.tabUsage": "📊 Usage",
   "settings.tabSync": "☁️ Cloud Sync",
   "settings.languageLabel": "🌐 Interface Language",
-  "settings.languageZh": "简体中文",
+  "settings.languageZh": "Simplified Chinese",
   "settings.languageEn": "English",
   "settings.languageHint": "Applies immediately across window title, sidebars, modals, and menus.",
   "settings.themeMode": "Theme",

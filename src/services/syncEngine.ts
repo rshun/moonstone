@@ -1,3 +1,4 @@
+import { msgText } from "../i18n/messages.ts";
 import type {
   BotConfig,
   ChatMessage,
@@ -145,7 +146,7 @@ export function resolveSyncConfigUpdate(
 }
 
 export class SyncEpochAbortedError extends Error {
-  constructor(message = "同步配置已变更，已中止旧同步任务的写入") {
+  constructor(message = msgText("syncConfigurationChangedPreviousSyncWritesStopped")) {
     super(message);
     this.name = "SyncEpochAbortedError";
   }
@@ -164,7 +165,7 @@ export async function encodeSyncPayloadForWrite(
   }
   if (opts.snapshotE2ee) {
     if (!opts.passphrase) {
-      throw new Error("已开启 E2EE 加密，但未找到有效同步口令，已禁止写入明文");
+      throw new Error(msgText("e2EEEnabledWithoutAValidPassphrasePlaintext"));
     }
     const encrypted = await encryptSyncEnvelope(plaintext, opts.passphrase);
     if (!opts.isStillValid()) {
@@ -206,7 +207,7 @@ export async function prepareSyncOutboxBatch(
 }
 
 export function syncOutboxForSpace(queues: Map<string, SyncOpRecord[]>, key: string): SyncOpRecord[] {
-  if (!key) throw new Error("同步目录不能为空");
+  if (!key) throw new Error(msgText("syncFolderCannotBeEmpty"));
   let queue = queues.get(key);
   if (!queue) {
     queue = [];
@@ -288,14 +289,14 @@ export function shouldPausePlaintextUpload(input: {
     return {
       blocked: true,
       reason:
-        "检测到同步目录已启用端到端加密（E2EE），已暂停本机明文上传并保留待发送队列；请在设置中输入相同同步口令",
+        msgText("thisFolderUsesE2EEPlaintextUploadsPaused"),
     };
   }
   if (input.pull.hasUnreadableRemote) {
     return {
       blocked: true,
       reason:
-        "远端同步状态或日志暂未读取就绪，无法确认加密策略；已暂停本机明文上传并保留待发送队列，稍后自动重试",
+        msgText("remoteEncryptionPolicyUnavailablePlaintextUploadsPaused"),
     };
   }
   return { blocked: false, reason: "" };
@@ -336,14 +337,14 @@ export async function decodeRemoteOpsWithWatermarks(input: {
       if (isEncryptedSyncEnvelope(line)) {
         if (!input.passphrase) {
           blockedSet.add(wmKey);
-          warningSet.add("检测到远端 E2EE 加密消息，请先在设置中输入同步口令（已保留同步水位，设置口令后自动恢复）");
+          warningSet.add(msgText("encryptedMessagesDetectedEnterTheSyncPassphrase"));
           continue;
         }
         try {
           line = await decryptSyncEnvelope(line, input.passphrase);
         } catch {
           blockedSet.add(wmKey);
-          warningSet.add(`同步口令错误或解密 ${wmKey} 失败，已暂停推进该日志水位，修正口令后自动重试`);
+          warningSet.add(msgText("incorrectPassphraseOrDecryptionFailedForLog", wmKey));
           continue;
         }
       }
@@ -370,14 +371,14 @@ export async function decodeRemoteOpsWithWatermarks(input: {
       if (isEncryptedSyncEnvelope(line)) {
         if (!input.passphrase) {
           hadUndecryptable = true;
-          warningSet.add("检测到远端 E2EE 加密消息，请先在设置中输入同步口令（已保留同步水位，设置口令后自动恢复）");
+          warningSet.add(msgText("encryptedMessagesDetectedEnterTheSyncPassphrase"));
           break;
         }
         try {
           line = await decryptSyncEnvelope(line, input.passphrase);
         } catch {
           hadUndecryptable = true;
-          warningSet.add("同步口令错误或解密远端消息失败，已暂停推进水位，修正口令后自动重试");
+          warningSet.add(msgText("incorrectPassphraseOrRemoteDecryptionFailedSync"));
           break;
         }
       }

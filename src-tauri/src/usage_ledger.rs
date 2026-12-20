@@ -647,7 +647,7 @@ pub fn summarize_ledger_from_dir(
     if !path.is_file() {
         return Ok(UsageLedgerSummary::default());
     }
-    let file = File::open(&path).map_err(|e| format!("读取用量账本失败: {e}"))?;
+    let file = File::open(&path).map_err(|e| native_format!("Cannot read usage ledger: {e}", "读取用量账本失败: {e}"))?;
     let mut reader = BufReader::new(file);
 
     let cutoff = range_days
@@ -664,7 +664,7 @@ pub fn summarize_ledger_from_dir(
         line.clear();
         let n = reader
             .read_line(&mut line)
-            .map_err(|e| format!("读取用量账本行失败: {e}"))?;
+            .map_err(|e| native_format!("Cannot read usage ledger entry: {e}", "读取用量账本行失败: {e}"))?;
         if n == 0 {
             break;
         }

@@ -60,13 +60,13 @@ pub fn validate_device_id(device_id: &str) -> Result<(), String> {
         || device_id.starts_with("mac-")
         || device_id.starts_with("lin-");
     if !valid_prefix || device_id.len() < 8 || device_id.len() > 48 {
-        return Err("同步设备标识格式无效".into());
+        return Err(native_text!("Invalid sync device identifier", "同步设备标识格式无效").into());
     }
     if !device_id
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        return Err("同步设备标识仅允许小写字母、数字和短横线".into());
+        return Err(native_text!("Use lowercase letters, digits and hyphens for device IDs", "同步设备标识仅允许小写字母、数字和短横线").into());
     }
     Ok(())
 }
@@ -76,7 +76,7 @@ pub fn validate_ops_file(file_name: &str) -> Result<(), String> {
         .strip_prefix("ops-")
         .and_then(|s| s.strip_suffix(".jsonl"))
     else {
-        return Err("同步操作日志文件名格式无效".into());
+        return Err(native_text!("Invalid sync log filename", "同步操作日志文件名格式无效").into());
     };
     let bytes = stem.as_bytes();
     let valid_ym = bytes.len() >= 7
@@ -93,23 +93,23 @@ pub fn validate_ops_file(file_name: &str) -> Result<(), String> {
                     && epoch.bytes().all(|b| b.is_ascii_digit())
             });
     if !valid_ym || !valid_rest {
-        return Err("同步操作日志文件名格式无效".into());
+        return Err(native_text!("Invalid sync log filename", "同步操作日志文件名格式无效").into());
     }
     Ok(())
 }
 
 pub fn validate_attachment_name(file_name: &str) -> Result<(), String> {
     let Some((hash, ext)) = file_name.split_once('.') else {
-        return Err("同步附件文件名无效".into());
+        return Err(native_text!("Invalid sync attachment filename", "同步附件文件名无效").into());
     };
     if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err("同步附件哈希无效".into());
+        return Err(native_text!("Invalid sync attachment hash", "同步附件哈希无效").into());
     }
     if ext.is_empty()
         || ext.len() > 10
         || !ext.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
     {
-        return Err("同步附件扩展名无效".into());
+        return Err(native_text!("Invalid sync attachment extension", "同步附件扩展名无效").into());
     }
     Ok(())
 }
@@ -155,7 +155,7 @@ pub fn assert_no_secrets_in_payload(raw: &str) -> Result<(), String> {
             {
                 return Ok(());
             }
-            return Err("无效的 E2EE 同步信封格式".into());
+            return Err(native_text!("Invalid E2EE envelope", "无效的 E2EE 同步信封格式").into());
         }
     }
 
@@ -171,18 +171,18 @@ pub fn assert_no_secrets_in_payload(raw: &str) -> Result<(), String> {
     ];
     for marker in FORBIDDEN_MARKERS {
         if raw.contains(marker) {
-            return Err(format!("安全拦截：同步数据包含禁止出机的字段 ({marker})"));
+            return Err(native_format!("Sync blocked. Restricted field detected ({marker}).", "安全拦截：同步数据包含禁止出机的字段 ({marker})"));
         }
     }
     if contains_api_key_pattern(raw) {
-        return Err("安全拦截：同步明文疑似包含 API Key 或访问令牌，已阻止写入".into());
+        return Err(native_text!("Sync blocked. Plaintext may contain API credentials.", "安全拦截：同步明文疑似包含 API Key 或访问令牌，已阻止写入").into());
     }
     Ok(())
 }
 
 pub fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| format!("创建同步目录失败: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| native_format!("Cannot create sync folder: {e}", "创建同步目录失败: {e}"))?;
     }
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -199,14 +199,14 @@ pub fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     );
     let tmp_path = target.with_file_name(tmp_name);
     {
-        let mut f = File::create(&tmp_path).map_err(|e| format!("创建临时同步文件失败: {e}"))?;
+        let mut f = File::create(&tmp_path).map_err(|e| native_format!("Cannot create temporary sync file: {e}", "创建临时同步文件失败: {e}"))?;
         f.write_all(bytes)
-            .map_err(|e| format!("写入临时同步文件失败: {e}"))?;
-        f.sync_all().map_err(|e| format!("刷盘临时同步文件失败: {e}"))?;
+            .map_err(|e| native_format!("Cannot write temporary sync file: {e}", "写入临时同步文件失败: {e}"))?;
+        f.sync_all().map_err(|e| native_format!("Cannot flush temporary sync file: {e}", "刷盘临时同步文件失败: {e}"))?;
     }
     fs::rename(&tmp_path, target).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
-        format!("原子替换同步文件失败: {e}")
+        native_format!("Cannot atomically replace sync file: {e}", "原子替换同步文件失败: {e}")
     })
 }
 
@@ -220,16 +220,16 @@ pub fn read_ops_since(
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], 0, 0)),
-        Err(e) => return Err(format!("读取同步日志文件信息失败: {e}")),
+        Err(e) => return Err(native_format!("Cannot read sync log metadata: {e}", "读取同步日志文件信息失败: {e}")),
     };
     let len = meta.len();
     if byte_offset >= len {
         return Ok((vec![], len, 0));
     }
 
-    let mut file = File::open(path).map_err(|e| format!("打开同步日志文件失败: {e}"))?;
+    let mut file = File::open(path).map_err(|e| native_format!("Cannot open sync log: {e}", "打开同步日志文件失败: {e}"))?;
     file.seek(SeekFrom::Start(byte_offset))
-        .map_err(|e| format!("定位同步日志偏移失败: {e}"))?;
+        .map_err(|e| native_format!("Cannot seek sync log offset: {e}", "定位同步日志偏移失败: {e}"))?;
 
     let mut reader = BufReader::new(file);
     let mut cursor = byte_offset;
@@ -241,7 +241,7 @@ pub fn read_ops_since(
         buf.clear();
         let read_bytes = reader
             .read_until(b'\n', &mut buf)
-            .map_err(|e| format!("读取同步日志增量失败: {e}"))?;
+            .map_err(|e| native_format!("Cannot read sync log changes: {e}", "读取同步日志增量失败: {e}"))?;
         if read_bytes == 0 {
             break;
         }
@@ -450,14 +450,14 @@ pub fn normalize_cloud_sync_dir(raw: &str) -> String {
 fn ensure_sync_root(sync_dir: &str) -> Result<PathBuf, String> {
     let normalized = normalize_cloud_sync_dir(sync_dir);
     if normalized.is_empty() {
-        return Err("请先选择网盘同步目录".into());
+        return Err(native_text!("Select a cloud sync folder first", "请先选择网盘同步目录").into());
     }
     let root = PathBuf::from(&normalized);
     if !root.is_absolute() {
-        return Err("同步目录必须为绝对路径".into());
+        return Err(native_text!("Sync path must be absolute", "同步目录必须为绝对路径").into());
     }
     if root.exists() && !root.is_dir() {
-        return Err("同步路径不是有效的文件夹".into());
+        return Err(native_text!("Invalid sync folder", "同步路径不是有效的文件夹").into());
     }
     Ok(root)
 }
@@ -610,7 +610,7 @@ pub fn sync_write_device_state(
     assert_no_secrets_in_payload(&state_payload)?;
     let root = ensure_sync_root(&sync_dir)?;
     fs::create_dir_all(root.join("devices").join(&device_id))
-        .map_err(|e| format!("创建设备同步目录失败: {e}"))?;
+        .map_err(|e| native_format!("Cannot create device sync folder: {e}", "创建设备同步目录失败: {e}"))?;
     update_manifest(&root, is_encrypted_envelope_str(&state_payload), false)?;
     let state_path = root.join("devices").join(&device_id).join("state.json");
     write_file_atomic(&state_path, state_payload.as_bytes())
@@ -658,19 +658,19 @@ pub fn sync_append_device_ops(
     }
     for line in &lines {
         if line.contains('\n') || line.contains('\r') {
-            return Err("单条同步操作不允许包含换行符".into());
+            return Err(native_text!("Sync operations cannot contain line breaks", "单条同步操作不允许包含换行符").into());
         }
         assert_no_secrets_in_payload(line)?;
         let parsed: Value =
-            serde_json::from_str(line).map_err(|_| "同步操作记录不是合法 JSON".to_string())?;
+            serde_json::from_str(line).map_err(|_| native_text!("Invalid sync operation JSON", "同步操作记录不是合法 JSON").to_string())?;
         if !parsed.is_object() {
-            return Err("同步操作记录必须是 JSON 对象".into());
+            return Err(native_text!("Sync operation must be a JSON object", "同步操作记录必须是 JSON 对象").into());
         }
     }
 
     let root = ensure_sync_root(&sync_dir)?;
     let dev_dir = root.join("devices").join(&device_id);
-    fs::create_dir_all(&dev_dir).map_err(|e| format!("创建设备同步目录失败: {e}"))?;
+    fs::create_dir_all(&dev_dir).map_err(|e| native_format!("Cannot create device sync folder: {e}", "创建设备同步目录失败: {e}"))?;
     let has_encrypted = lines.iter().any(|l| is_encrypted_envelope_str(l));
     update_manifest(&root, has_encrypted, ops_file.contains("-k"))?;
 
@@ -686,15 +686,15 @@ pub fn sync_append_device_ops(
         .write(true)
         .truncate(false)
         .open(&ops_path)
-        .map_err(|e| format!("打开同步日志文件失败: {e}"))?;
+        .map_err(|e| native_format!("Cannot open sync log: {e}", "打开同步日志文件失败: {e}"))?;
 
-    file.lock().map_err(|e| format!("锁定同步日志失败: {e}"))?;
-    repair_ops_tail(&mut file).map_err(|e| format!("修复同步日志尾部失败: {e}"))?;
-    file.seek(SeekFrom::End(0)).map_err(|e| format!("定位同步日志末尾失败: {e}"))?;
+    file.lock().map_err(|e| native_format!("Cannot lock sync log: {e}", "锁定同步日志失败: {e}"))?;
+    repair_ops_tail(&mut file).map_err(|e| native_format!("Cannot repair end of sync log: {e}", "修复同步日志尾部失败: {e}"))?;
+    file.seek(SeekFrom::End(0)).map_err(|e| native_format!("Cannot seek end of sync log: {e}", "定位同步日志末尾失败: {e}"))?;
     file.write_all(&payload)
-        .map_err(|e| format!("追加同步日志失败: {e}"))?;
-    file.flush().map_err(|e| format!("刷新同步日志失败: {e}"))?;
-    file.sync_data().map_err(|e| format!("持久化同步日志失败: {e}"))?;
+        .map_err(|e| native_format!("Cannot append sync log: {e}", "追加同步日志失败: {e}"))?;
+    file.flush().map_err(|e| native_format!("Cannot flush sync log: {e}", "刷新同步日志失败: {e}"))?;
+    file.sync_data().map_err(|e| native_format!("Cannot save sync log: {e}", "持久化同步日志失败: {e}"))?;
     Ok(lines.len())
 }
 
@@ -720,7 +720,7 @@ pub fn sync_pull_remote_changes(
             warning: if root.exists() {
                 None
             } else {
-                Some("等待网盘目录就绪".into())
+                Some(native_text!("Waiting for cloud folder", "等待网盘目录就绪").into())
             },
             peer_states: vec![],
             remote_ops: vec![],
@@ -745,7 +745,7 @@ pub fn sync_pull_remote_changes(
         Err(e) => {
             return Ok(SyncPullResult {
                 ready: false,
-                warning: Some(format!("等待网盘目录就绪: {e}")),
+                warning: Some(native_format!("Waiting for cloud folder: {e}", "等待网盘目录就绪: {e}")),
                 peer_states: vec![],
                 remote_ops: vec![],
                 remote_op_entries: vec![],
@@ -781,12 +781,12 @@ pub fn sync_pull_remote_changes(
                         });
                     } else {
                         has_unreadable_remote = true;
-                        warnings.push(format!("设备 {dev_id} 状态文件正在同步中，稍后重试"));
+                        warnings.push(native_format!("Device {dev_id} state is syncing. Try again later.", "设备 {dev_id} 状态文件正在同步中，稍后重试"));
                     }
                 }
                 Err(e) => {
                     has_unreadable_remote = true;
-                    warnings.push(format!("读取设备 {dev_id} 状态暂未就绪: {e}"));
+                    warnings.push(native_format!("Device {dev_id} state unavailable: {e}", "读取设备 {dev_id} 状态暂未就绪: {e}"));
                 }
             }
         }
@@ -820,7 +820,7 @@ pub fn sync_pull_remote_changes(
                 }
                 Err(e) => {
                     has_unreadable_remote = true;
-                    warnings.push(format!("读取 {dev_id}/{ops_name} 失败: {e}"));
+                    warnings.push(native_format!("Cannot read {dev_id}/{ops_name}: {e}", "读取 {dev_id}/{ops_name} 失败: {e}"));
                 }
             }
         }
@@ -850,7 +850,7 @@ pub fn sync_store_attachment(
     bytes: Vec<u8>,
 ) -> Result<String, String> {
     if bytes.is_empty() || bytes.len() > 24 * 1024 * 1024 {
-        return Err("同步附件大小超出限制（上限 24MB）".into());
+        return Err(native_text!("Sync attachment exceeds 24 MB", "同步附件大小超出限制（上限 24MB）").into());
     }
     let clean_ext: String = ext
         .trim()
@@ -871,7 +871,7 @@ pub fn sync_store_attachment(
 
     let root = ensure_sync_root(&sync_dir)?;
     let attach_dir = root.join("attachments");
-    fs::create_dir_all(&attach_dir).map_err(|e| format!("创建同步附件目录失败: {e}"))?;
+    fs::create_dir_all(&attach_dir).map_err(|e| native_format!("Cannot create sync attachment folder: {e}", "创建同步附件目录失败: {e}"))?;
     let target = attach_dir.join(&file_name);
     if !target.exists() {
         write_file_atomic(&target, &bytes)?;
@@ -884,7 +884,7 @@ pub fn sync_read_attachment(sync_dir: String, file_name: String) -> Result<Vec<u
     validate_attachment_name(&file_name)?;
     let root = ensure_sync_root(&sync_dir)?;
     let target = root.join("attachments").join(&file_name);
-    fs::read(&target).map_err(|e| format!("读取同步附件失败: {e}"))
+    fs::read(&target).map_err(|e| native_format!("Cannot read sync attachment: {e}", "读取同步附件失败: {e}"))
 }
 
 #[tauri::command]

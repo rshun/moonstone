@@ -1,3 +1,22 @@
+// Native commands, progress events and the tray share the workbench language.
+static UI_ENGLISH: AtomicBool = AtomicBool::new(false);
+
+macro_rules! native_text {
+    ($en:literal, $zh:literal) => {{
+        if crate::UI_ENGLISH.load(std::sync::atomic::Ordering::Relaxed) { $en } else { $zh }
+    }};
+}
+
+macro_rules! native_format {
+    ($en:literal, $zh:literal $($args:tt)*) => {{
+        if crate::UI_ENGLISH.load(std::sync::atomic::Ordering::Relaxed) {
+            format!($en $($args)*)
+        } else {
+            format!($zh $($args)*)
+        }
+    }};
+}
+
 mod api_chat;
 mod discovery;
 mod extensions;
@@ -63,7 +82,7 @@ fn normalize_shortcut_input(raw: Option<&str>) -> Result<Option<String>, String>
         return Ok(None);
     };
     if trimmed.len() > 80 || trimmed.chars().any(|c| c.is_control()) {
-        return Err("全局快捷键格式无效".into());
+        return Err(native_text!("Invalid global shortcut", "全局快捷键格式无效").into());
     }
     Ok(Some(trimmed.to_owned()))
 }
@@ -96,17 +115,18 @@ fn toggle_main_window(app: &AppHandle) {
 fn setup_system_tray(app: &AppHandle) {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    let Ok(show_item) = MenuItem::with_id(app, "tray_show", "显示 Moonstone", true, None::<&str>)
+    let Ok(show_item) = MenuItem::with_id(app, "tray_show", native_text!("Show Moonstone", "显示 Moonstone"), true, None::<&str>)
     else {
         return;
     };
-    let Ok(quit_item) = MenuItem::with_id(app, "tray_quit", "退出应用", true, None::<&str>)
+    let Ok(quit_item) = MenuItem::with_id(app, "tray_quit", native_text!("Quit", "退出应用"), true, None::<&str>)
     else {
         return;
     };
     let Ok(menu) = Menu::with_items(app, &[&show_item, &quit_item]) else {
         return;
     };
+    app.manage(TrayLabels(show_item, quit_item));
     let mut tray_builder = TrayIconBuilder::with_id("moonstone-tray")
         .menu(&menu)
         .tooltip("Moonstone")
@@ -134,6 +154,20 @@ fn setup_system_tray(app: &AppHandle) {
     }
 }
 
+#[cfg(desktop)]
+struct TrayLabels(tauri::menu::MenuItem<tauri::Wry>, tauri::menu::MenuItem<tauri::Wry>);
+
+#[tauri::command]
+fn set_ui_language(app: AppHandle, english: bool) -> Result<(), String> {
+    UI_ENGLISH.store(english, Ordering::Relaxed);
+    #[cfg(desktop)]
+    if let Some(labels) = app.try_state::<TrayLabels>() {
+        labels.0.set_text(native_text!("Show Moonstone", "显示 Moonstone")).map_err(|e| e.to_string())?;
+        labels.1.set_text(native_text!("Quit", "退出应用")).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn set_close_to_tray(state: State<AppState>, enabled: bool) -> Result<(), String> {
     state.close_to_tray.store(enabled, Ordering::Relaxed);
@@ -153,7 +187,7 @@ fn set_global_shortcut(
         let mut active_guard = state
             .active_global_shortcut
             .lock()
-            .map_err(|_| "快捷键状态锁异常".to_string())?;
+            .map_err(|_| native_text!("Shortcut state lock failed", "快捷键状态锁异常").to_string())?;
         if let Some(prev) = active_guard.take() {
             if let Ok(prev_parsed) = prev.parse::<Shortcut>() {
                 let _ = app.global_shortcut().unregister(prev_parsed);
@@ -162,10 +196,10 @@ fn set_global_shortcut(
         if let Some(ref clean) = normalized {
             let parsed: Shortcut = clean
                 .parse()
-                .map_err(|e| format!("快捷键格式无效（示例：Ctrl+Shift+M）：{e}"))?;
+                .map_err(|e| native_format!("Invalid shortcut (example Ctrl+Shift+M): {e}", "快捷键格式无效（示例：Ctrl+Shift+M）：{e}"))?;
             app.global_shortcut()
                 .register(parsed)
-                .map_err(|e| format!("全局快捷键注册失败（可能已被其他应用占用）：{e}"))?;
+                .map_err(|e| native_format!("Global shortcut registration failed. It may already be in use: {e}", "全局快捷键注册失败（可能已被其他应用占用）：{e}"))?;
             *active_guard = Some(clean.clone());
         }
     }
@@ -211,7 +245,7 @@ fn set_webview_zoom(window: tauri::WebviewWindow, scale: f64) -> Result<f64, Str
     };
     window
         .set_zoom(clamped)
-        .map_err(|e| format!("设置界面缩放失败: {e}"))?;
+        .map_err(|e| native_format!("Could not set zoom: {e}", "设置界面缩放失败: {e}"))?;
     Ok(clamped)
 }
 
@@ -223,7 +257,7 @@ fn set_window_title(window: tauri::WebviewWindow, title: String) -> Result<(), S
     }
     window
         .set_title(trimmed)
-        .map_err(|e| format!("设置窗口标题失败: {e}"))
+        .map_err(|e| native_format!("Could not set window title: {e}", "设置窗口标题失败: {e}"))
 }
 
 #[tauri::command]
@@ -485,16 +519,16 @@ fn read_json_file(file_path: String) -> Result<String, String> {
         .map(|ext| ext.eq_ignore_ascii_case("json"))
         .unwrap_or(false);
     if !is_json {
-        return Err("仅支持导入 .json 格式文件".to_string());
+        return Err(native_text!("Only .json imports are supported", "仅支持导入 .json 格式文件").to_string());
     }
-    let meta = std::fs::metadata(&target).map_err(|e| format!("读取导入文件信息失败: {e}"))?;
+    let meta = std::fs::metadata(&target).map_err(|e| native_format!("Could not read import file metadata: {e}", "读取导入文件信息失败: {e}"))?;
     if !meta.is_file() {
-        return Err("导入目标不是有效文件".to_string());
+        return Err(native_text!("Invalid import file", "导入目标不是有效文件").to_string());
     }
     if meta.len() > MAX_IMPORT_JSON_BYTES {
-        return Err("导入 JSON 文件超过 32MB 上限".to_string());
+        return Err(native_text!("JSON import exceeds 32 MB", "导入 JSON 文件超过 32MB 上限").to_string());
     }
-    let raw = std::fs::read_to_string(&target).map_err(|e| format!("读取 JSON 导入文件失败: {e}"))?;
+    let raw = std::fs::read_to_string(&target).map_err(|e| native_format!("Could not read JSON import: {e}", "读取 JSON 导入文件失败: {e}"))?;
     Ok(raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_owned())
 }
 
@@ -627,7 +661,7 @@ fn load_local_bot_token(state: State<AppState>, secret_id: String) -> Result<Str
 async fn check_app_update() -> Result<AppUpdateCheckInfo, String> {
     tauri::async_runtime::spawn_blocking(updater::check_latest_update_sync)
         .await
-        .map_err(|e| format!("检查更新任务异常: {e}"))?
+        .map_err(|e| native_format!("Update check task failed: {e}", "检查更新任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -651,7 +685,7 @@ async fn download_and_install_app_update(
         )
     })
     .await
-    .map_err(|e| format!("执行更新任务异常: {e}"))?
+    .map_err(|e| native_format!("Update task failed: {e}", "执行更新任务异常: {e}"))?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -725,8 +759,8 @@ pub fn run() {
             let migration_report =
                 migration::migrate_from_legacy_mayflower_if_needed(&data_dir, home_dir.as_deref());
             if let Some(fatal_err) = migration_report.fatal_db_error {
-                let msg = format!(
-                    "旧版 Mayflower 数据库迁移失败，为保护您的历史聊天与项目数据，本次已中止创建新数据库。\n\n原因：{fatal_err}\n\n请先关闭正在运行的旧版 Mayflower 并确认磁盘可写后，重新启动 Moonstone 自动重试迁移。"
+                let msg = native_format!(
+                    "Mayflower migration failed. New database creation stopped to protect chats and projects.\n\nReason: {fatal_err}\n\nClose Mayflower, verify disk write access and restart Moonstone to retry.", "旧版 Mayflower 数据库迁移失败，为保护您的历史聊天与项目数据，本次已中止创建新数据库。\n\n原因：{fatal_err}\n\n请先关闭正在运行的旧版 Mayflower 并确认磁盘可写后，重新启动 Moonstone 自动重试迁移。"
                 );
                 eprintln!("moonstone fatal migration block: {msg}");
                 #[cfg(desktop)]
@@ -735,36 +769,41 @@ pub fn run() {
                     let _ = app
                         .dialog()
                         .message(msg.clone())
-                        .title("Moonstone 数据迁移失败")
+                        .title(native_text!("Moonstone migration failed", "Moonstone 数据迁移失败"))
                         .kind(MessageDialogKind::Error)
                         .blocking_show();
                 }
                 return Err(msg.into());
+            }
+            let db_path = data_dir.join("moonstone.db");
+            let store = LocalStore::open(&db_path)?;
+            if let Ok(Some(raw)) = store.get_kv("workbench_v1") {
+                if let Ok(saved) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    UI_ENGLISH.store(saved["locale"] == "en", Ordering::Relaxed);
+                }
             }
             #[cfg(desktop)]
             if migration_report.review_ledger || migration_report.review_extensions {
                 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
                 let mut notes = Vec::new();
                 if migration_report.review_extensions {
-                    notes.push("已保留 Moonstone 中已有的扩展文件。请对照 Mayflower 核对配置和 Skills。");
+                    notes.push(native_text!("Existing Moonstone extensions retained. Compare configuration and skills with Mayflower.", "已保留 Moonstone 中已有的扩展文件。请对照 Mayflower 核对配置和 Skills。"));
                 }
                 if migration_report.review_ledger {
-                    notes.push("使用量账本迁移未完成，历史统计可能不完整。请核对两份账本和磁盘空间，重启时将重试。");
+                    notes.push(native_text!("Usage migration incomplete. Check both ledgers and disk space. Migration will retry on restart.", "使用量账本迁移未完成，历史统计可能不完整。请核对两份账本和磁盘空间，重启时将重试。"));
                 }
-                app.dialog().message(notes.join("\n")).title("Moonstone 迁移提示")
+                app.dialog().message(notes.join("\n")).title(native_text!("Moonstone migration", "Moonstone 迁移提示"))
                     .kind(MessageDialogKind::Warning).show(|_| {});
             }
             #[cfg(desktop)]
             if migration_report.review_legacy_history {
                 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
                 let _ = app.dialog()
-                    .message("Moonstone 已有设置或数据，但没有聊天记录。已保留两个数据库。若需恢复，请先备份两个应用的数据目录，再从 Mayflower 导出所需历史并导入 Moonstone。")
-                    .title("发现 Mayflower 历史消息")
+                    .message(native_text!("Moonstone has settings or data but no chat history. Both databases were preserved. Back up both data folders before exporting history from Mayflower and importing it into Moonstone.", "Moonstone 已有设置或数据，但没有聊天记录。已保留两个数据库。若需恢复，请先备份两个应用的数据目录，再从 Mayflower 导出所需历史并导入 Moonstone。"))
+                    .title(native_text!("Mayflower history found", "发现 Mayflower 历史消息"))
                     .kind(MessageDialogKind::Warning)
                     .blocking_show();
             }
-            let db_path = data_dir.join("moonstone.db");
-            let store = LocalStore::open(&db_path)?;
             app.manage(AppState {
                 store,
                 locks: Mutex::new(HashMap::new()),
@@ -821,6 +860,7 @@ pub fn run() {
             get_window_zoom_metrics,
             set_webview_zoom,
             set_window_title,
+            set_ui_language,
             set_close_to_tray,
             set_global_shortcut,
             project_files::list_project_files,

@@ -770,7 +770,7 @@ fn scan_workspace_parent_dir(parent_dir: &Path, acc: &mut HashMap<String, AiProj
             continue;
         }
         if MARKERS.iter().any(|m| p.join(m).exists()) {
-            register_ai_project_candidate(acc, &p, None, "代码目录扫描");
+            register_ai_project_candidate(acc, &p, None, native_text!("Source folder scan", "代码目录扫描"));
         }
     }
 }
@@ -801,10 +801,10 @@ pub fn discover_ai_projects_from_roots(
             let (icon, stack_tags) = inspect_project_stack(path_obj);
             let sources: Vec<String> = item.sources.into_iter().collect();
             let suggested_background = if stack_tags.is_empty() {
-                format!("从 {} 导入的本地工作项目。", sources.join(" / "))
+                native_format!("Local project imported from {}.", "从 {} 导入的本地工作项目。", sources.join(" / "))
             } else {
-                format!(
-                    "从 {} 导入的本地工作项目（检测到：{}）。",
+                native_format!(
+                    "Local project imported from {} (detected: {}).", "从 {} 导入的本地工作项目（检测到：{}）。",
                     sources.join(" / "),
                     stack_tags.join("、")
                 )

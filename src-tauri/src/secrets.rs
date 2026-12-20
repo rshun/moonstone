@@ -17,15 +17,15 @@ fn read_deleted_secret_ids(data_dir: &Path) -> BTreeSet<String> {
 
 fn write_deleted_secret_ids(data_dir: &Path, ids: &BTreeSet<String>) -> Result<(), String> {
     let dir = data_dir.join("secrets");
-    std::fs::create_dir_all(&dir).map_err(|_| "无法创建本机密钥存储目录")?;
+    std::fs::create_dir_all(&dir).map_err(|_| native_text!("Cannot create local key store", "无法创建本机密钥存储目录"))?;
     let serialized =
-        serde_json::to_string(ids).map_err(|_| "序列化密钥删除状态失败".to_string())?;
+        serde_json::to_string(ids).map_err(|_| native_text!("Cannot serialize key deletion state", "序列化密钥删除状态失败").to_string())?;
     let target = deleted_secrets_path(data_dir);
     let tmp = dir.join(format!(".deleted_secrets.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serialized.as_bytes()).map_err(|_| "写入密钥删除标记失败")?;
+    std::fs::write(&tmp, serialized.as_bytes()).map_err(|_| native_text!("Cannot write key deletion marker", "写入密钥删除标记失败"))?;
     if let Err(err) = std::fs::rename(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("更新密钥删除标记失败: {err}"));
+        return Err(native_format!("Cannot update key deletion marker: {err}", "更新密钥删除标记失败: {err}"));
     }
     Ok(())
 }
@@ -122,7 +122,7 @@ where
     if exists_primary(secret_id)? {
         let ok = delete_primary(secret_id)?;
         if !ok || exists_primary(secret_id)? {
-            return Err("删除系统凭据库中的密钥失败，请检查钥匙串权限后重试".into());
+            return Err(native_text!("Cannot delete key from system credentials. Check permissions.", "删除系统凭据库中的密钥失败，请检查钥匙串权限后重试").into());
         }
     }
     mark_secret_deleted(data_dir, secret_id)?;
@@ -131,13 +131,13 @@ where
 
 pub fn validate_secret_id(secret_id: &str) -> Result<(), String> {
     if secret_id.len() < 4 || secret_id.len() > 64 {
-        return Err("密钥标识长度须为 4–64 位".into());
+        return Err(native_text!("Key identifier must contain 4–64 characters", "密钥标识长度须为 4–64 位").into());
     }
     if !secret_id
         .bytes()
         .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
     {
-        return Err("密钥标识仅允许字母、数字、下划线或短横线".into());
+        return Err(native_text!("Key identifier may contain letters, digits, underscores and hyphens only", "密钥标识仅允许字母、数字、下划线或短横线").into());
     }
     Ok(())
 }
@@ -149,7 +149,7 @@ pub fn validate_secret_value(secret: &str) -> Result<(), String> {
             .bytes()
             .all(|c| c.is_ascii_graphic() && c != b'"' && c != b'\\')
     {
-        return Err("API 密钥为空或包含无效字符（不允许空格、引号或反斜杠）".into());
+        return Err(native_text!("Empty or invalid API key. Avoid spaces, quotes and backslashes.", "API 密钥为空或包含无效字符（不允许空格、引号或反斜杠）").into());
     }
     Ok(())
 }
@@ -183,7 +183,7 @@ pub fn delete_secret(data_dir: &Path, secret_id: &str) -> Result<(), String> {
 
 pub fn load_local_bot_token(data_dir: &Path, secret_id: &str) -> Result<String, String> {
     if !secret_id.starts_with("local_tok_") {
-        return Err("仅允许读取本地 agent-bot 令牌".into());
+        return Err(native_text!("Only local agent-bot tokens may be read", "仅允许读取本地 agent-bot 令牌").into());
     }
     load_secret(data_dir, secret_id)
 }
@@ -194,10 +194,10 @@ const LEGACY_SYNC_PASSPHRASE_SECRET_ID: &str = "mayflower_sync_e2ee_v1";
 
 pub fn validate_passphrase(passphrase: &str) -> Result<(), String> {
     if passphrase.len() < 8 || passphrase.len() > 256 {
-        return Err("同步加密口令长度须为 8–256 字节".into());
+        return Err(native_text!("Sync passphrase must contain 8–256 characters", "同步加密口令长度须为 8–256 字节").into());
     }
     if passphrase.chars().any(|c| c.is_control()) {
-        return Err("同步加密口令不允许包含控制字符或换行符".into());
+        return Err(native_text!("Sync passphrase cannot contain control characters or line breaks", "同步加密口令不允许包含控制字符或换行符").into());
     }
     Ok(())
 }
@@ -293,11 +293,11 @@ mod platform {
         let mut plain_buf = plain.to_vec();
         let mut entropy_buf = entropy.to_vec();
         let in_blob = CryptDataBlob {
-            cb_data: u32::try_from(plain_buf.len()).map_err(|_| "密钥长度超出限制")?,
+            cb_data: u32::try_from(plain_buf.len()).map_err(|_| native_text!("Key too long", "密钥长度超出限制"))?,
             pb_data: plain_buf.as_mut_ptr(),
         };
         let entropy_blob = CryptDataBlob {
-            cb_data: u32::try_from(entropy_buf.len()).map_err(|_| "熵长度超出限制")?,
+            cb_data: u32::try_from(entropy_buf.len()).map_err(|_| native_text!("Entropy too long", "熵长度超出限制"))?,
             pb_data: entropy_buf.as_mut_ptr(),
         };
         let mut out_blob = CryptDataBlob {
@@ -317,7 +317,7 @@ mod platform {
         };
         plain_buf.fill(0);
         if ok == 0 || out_blob.pb_data.is_null() {
-            return Err("Windows DPAPI 加密保存密钥失败".into());
+            return Err(native_text!("Windows DPAPI encryption failed", "Windows DPAPI 加密保存密钥失败").into());
         }
         let cipher = unsafe {
             let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
@@ -337,11 +337,11 @@ mod platform {
         let mut cipher_buf = cipher.to_vec();
         let mut entropy_buf = entropy.to_vec();
         let in_blob = CryptDataBlob {
-            cb_data: u32::try_from(cipher_buf.len()).map_err(|_| "密文长度超出限制")?,
+            cb_data: u32::try_from(cipher_buf.len()).map_err(|_| native_text!("Ciphertext too long", "密文长度超出限制"))?,
             pb_data: cipher_buf.as_mut_ptr(),
         };
         let entropy_blob = CryptDataBlob {
-            cb_data: u32::try_from(entropy_buf.len()).map_err(|_| "熵长度超出限制")?,
+            cb_data: u32::try_from(entropy_buf.len()).map_err(|_| native_text!("Entropy too long", "熵长度超出限制"))?,
             pb_data: entropy_buf.as_mut_ptr(),
         };
         let mut out_blob = CryptDataBlob {
@@ -360,7 +360,7 @@ mod platform {
             )
         };
         if ok == 0 || out_blob.pb_data.is_null() {
-            return Err("无法解密已保存的 API 密钥，请重新输入并保存".into());
+            return Err(native_text!("Cannot decrypt saved API key. Save it again.", "无法解密已保存的 API 密钥，请重新输入并保存").into());
         }
         let plain = unsafe {
             let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
@@ -387,7 +387,7 @@ mod platform {
         }
         let new_dir = new_data_dir.join("secrets");
         let entries = std::fs::read_dir(&legacy_dir)
-            .map_err(|e| format!("无法读取旧密钥目录: {e}"))?;
+            .map_err(|e| native_format!("Cannot read legacy key directory: {e}", "无法读取旧密钥目录: {e}"))?;
         let mut migrated = 0usize;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -415,19 +415,19 @@ mod platform {
                 continue;
             }
             let cipher = std::fs::read(&path)
-                .map_err(|e| format!("无法读取旧加密密钥 {stem}: {e}"))?;
+                .map_err(|e| native_format!("Cannot read legacy encrypted key {stem}: {e}", "无法读取旧加密密钥 {stem}: {e}"))?;
             let old_entropy = legacy_entropy_bytes(stem);
             let mut plain = dpapi_unprotect_with_entropy(&cipher, &old_entropy)
-                .map_err(|_| format!("无法解密旧加密密钥 {stem}"))?;
+                .map_err(|_| native_format!("Cannot decrypt legacy key {stem}", "无法解密旧加密密钥 {stem}"))?;
             let new_cipher = dpapi_protect(&plain, target_id)?;
             plain.fill(0);
 
-            std::fs::create_dir_all(&new_dir).map_err(|_| "无法创建本机密钥存储目录")?;
+            std::fs::create_dir_all(&new_dir).map_err(|_| native_text!("Cannot create local key store", "无法创建本机密钥存储目录"))?;
             let tmp = new_dir.join(format!(".{target_id}.{}.tmp", std::process::id()));
-            std::fs::write(&tmp, &new_cipher).map_err(|_| "无法写入迁移后的加密密钥文件")?;
+            std::fs::write(&tmp, &new_cipher).map_err(|_| native_text!("Cannot write migrated key file", "无法写入迁移后的加密密钥文件"))?;
             if let Err(err) = std::fs::rename(&tmp, &target_path) {
                 let _ = std::fs::remove_file(&tmp);
-                return Err(format!("保存迁移后的加密密钥失败: {err}"));
+                return Err(native_format!("Cannot save migrated key: {err}", "保存迁移后的加密密钥失败: {err}"));
             }
             migrated += 1;
         }
@@ -449,14 +449,14 @@ mod platform {
 
     pub fn save_secret(data_dir: &Path, secret_id: &str, secret: &str) -> Result<(), String> {
         let dir = data_dir.join("secrets");
-        std::fs::create_dir_all(&dir).map_err(|_| "无法创建本机密钥存储目录")?;
+        std::fs::create_dir_all(&dir).map_err(|_| native_text!("Cannot create local key store", "无法创建本机密钥存储目录"))?;
         let cipher = dpapi_protect(secret.as_bytes(), secret_id)?;
         let target = secret_path(data_dir, secret_id);
         let tmp = dir.join(format!(".{secret_id}.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, &cipher).map_err(|_| "无法写入加密密钥文件")?;
+        std::fs::write(&tmp, &cipher).map_err(|_| native_text!("Cannot write encrypted key file", "无法写入加密密钥文件"))?;
         if let Err(err) = std::fs::rename(&tmp, &target) {
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!("保存加密密钥文件失败: {err}"));
+            return Err(native_format!("Cannot save encrypted key file: {err}", "保存加密密钥文件失败: {err}"));
         }
         Ok(())
     }
@@ -464,10 +464,10 @@ mod platform {
     pub fn load_secret(data_dir: &Path, secret_id: &str) -> Result<String, String> {
         let path = secret_path(data_dir, secret_id);
         let cipher =
-            std::fs::read(&path).map_err(|_| "未找到已保存的 API 密钥，请在 Bot 设置中输入密钥")?;
+            std::fs::read(&path).map_err(|_| native_text!("Saved API key missing. Save it in bot settings.", "未找到已保存的 API 密钥，请在 Bot 设置中输入密钥"))?;
         let mut plain = dpapi_unprotect(&cipher, secret_id)?;
         let out = String::from_utf8(plain.clone())
-            .map_err(|_| "已保存的 API 密钥编码无效，请重新保存".to_string());
+            .map_err(|_| native_text!("Invalid saved API key encoding. Save it again.", "已保存的 API 密钥编码无效，请重新保存").to_string());
         plain.fill(0);
         out
     }
@@ -481,7 +481,7 @@ mod platform {
         match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err("删除已保存的 API 密钥失败".into()),
+            Err(_) => Err(native_text!("Cannot delete saved API key", "删除已保存的 API 密钥失败").into()),
         }
     }
 }
@@ -491,7 +491,7 @@ fn keychain_query_found(code: Option<i32>) -> Result<bool, String> {
     match code {
         Some(0) => Ok(true),
         Some(44) => Ok(false), // errSecItemNotFound (-25300) as an 8-bit exit status
-        _ => Err("无法确认 macOS Keychain 项目状态，请检查钥匙串权限".into()),
+        _ => Err(native_text!("Cannot verify macOS Keychain state", "无法确认 macOS Keychain 项目状态，请检查钥匙串权限").into()),
     }
 }
 
@@ -524,15 +524,15 @@ mod platform {
             return Ok(trimmed.to_owned());
         };
         if hex.len() % 2 != 0 {
-            return Err("Keychain 密钥格式无效".into());
+            return Err(native_text!("Invalid Keychain key format", "Keychain 密钥格式无效").into());
         }
         let mut bytes = Vec::with_capacity(hex.len() / 2);
         for chunk in hex.as_bytes().chunks_exact(2) {
-            let s = std::str::from_utf8(chunk).map_err(|_| "Keychain 密钥编码无效")?;
-            let b = u8::from_str_radix(s, 16).map_err(|_| "Keychain 密钥编码无效")?;
+            let s = std::str::from_utf8(chunk).map_err(|_| native_text!("Invalid Keychain key encoding", "Keychain 密钥编码无效"))?;
+            let b = u8::from_str_radix(s, 16).map_err(|_| native_text!("Invalid Keychain key encoding", "Keychain 密钥编码无效"))?;
             bytes.push(b);
         }
-        String::from_utf8(bytes).map_err(|_| "Keychain 密钥编码无效".into())
+        String::from_utf8(bytes).map_err(|_| native_text!("Invalid Keychain key encoding", "Keychain 密钥编码无效").into())
     }
 
     fn find_password(service: &str, secret_id: &str) -> Result<Option<String>, String> {
@@ -548,11 +548,11 @@ mod platform {
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
-            .map_err(|_| "无法读取 macOS Keychain")?;
+            .map_err(|_| native_text!("Cannot read macOS Keychain", "无法读取 macOS Keychain"))?;
         if !super::keychain_query_found(output.status.code())? {
             return Ok(None);
         }
-        let raw = String::from_utf8(output.stdout).map_err(|_| "Keychain 密钥编码无效")?;
+        let raw = String::from_utf8(output.stdout).map_err(|_| native_text!("Invalid Keychain key encoding", "Keychain 密钥编码无效"))?;
         decode_value(&raw).map(Some)
     }
 
@@ -563,7 +563,7 @@ mod platform {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map_err(|_| "无法查询 macOS Keychain")?;
+            .map_err(|_| native_text!("Cannot query macOS Keychain", "无法查询 macOS Keychain"))?;
         super::keychain_query_found(status.code())
     }
 
@@ -583,17 +583,17 @@ mod platform {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| "无法调用 macOS Keychain (security)")?;
+            .map_err(|_| native_text!("Cannot access macOS Keychain", "无法调用 macOS Keychain (security)"))?;
         let encoded = encode_hex(secret.as_bytes());
         let line = format!("add-generic-password -U -a {secret_id} -s {SERVICE} -w {encoded}\n");
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(line.as_bytes())
-                .map_err(|_| "无法写入 macOS Keychain")?;
+                .map_err(|_| native_text!("Cannot write macOS Keychain", "无法写入 macOS Keychain"))?;
         }
-        let status = child.wait().map_err(|_| "macOS Keychain 保存异常")?;
+        let status = child.wait().map_err(|_| native_text!("Unexpected macOS Keychain save error", "macOS Keychain 保存异常"))?;
         if !status.success() {
-            return Err("macOS Keychain 保存密钥失败".into());
+            return Err(native_text!("macOS Keychain save failed", "macOS Keychain 保存密钥失败").into());
         }
         Ok(())
     }
@@ -605,7 +605,7 @@ mod platform {
             |id| find_password(SERVICE, id),
             |legacy_id| find_password(LEGACY_SERVICE, legacy_id),
             |id, val| save_secret(data_dir, id, val),
-            "未在 macOS Keychain 找到已保存的 API 密钥，请在 Bot 设置中输入密钥",
+            native_text!("Key not found in macOS Keychain", "未在 macOS Keychain 找到已保存的 API 密钥，请在 Bot 设置中输入密钥"),
         )
     }
 
@@ -630,7 +630,7 @@ mod platform {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status()
-                    .map_err(|_| "无法删除 macOS Keychain 密钥".to_string())?;
+                    .map_err(|_| native_text!("Cannot delete macOS Keychain item", "无法删除 macOS Keychain 密钥").to_string())?;
                 Ok(status.success())
             },
         )
@@ -649,11 +649,11 @@ mod platform {
     }
 
     pub fn save_secret(_data_dir: &Path, _secret_id: &str, _secret: &str) -> Result<(), String> {
-        Err("当前系统暂不支持内置加密保存密钥，请改用环境变量模式".into())
+        Err(native_text!("Encrypted key storage unsupported on this system. Use environment variables.", "当前系统暂不支持内置加密保存密钥，请改用环境变量模式").into())
     }
 
     pub fn load_secret(_data_dir: &Path, _secret_id: &str) -> Result<String, String> {
-        Err("当前系统暂不支持内置加密保存密钥，请改用环境变量模式".into())
+        Err(native_text!("Encrypted key storage unsupported on this system. Use environment variables.", "当前系统暂不支持内置加密保存密钥，请改用环境变量模式").into())
     }
 
     pub fn has_secret(_data_dir: &Path, _secret_id: &str) -> Result<bool, String> {

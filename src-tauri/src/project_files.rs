@@ -274,13 +274,13 @@ pub fn list_project_files(
 ) -> Result<Vec<ProjectFileEntry>, String> {
     let trimmed_dir = work_dir.trim();
     if trimmed_dir.is_empty() {
-        return Err("项目未绑定工作目录".into());
+        return Err(native_text!("No linked project folder", "项目未绑定工作目录").into());
     }
     let root = PathBuf::from(trimmed_dir)
         .canonicalize()
-        .map_err(|e| format!("项目工作目录无效: {e}"))?;
+        .map_err(|e| native_format!("Invalid project folder: {e}", "项目工作目录无效: {e}"))?;
     if !root.is_dir() {
-        return Err("项目工作目录不是有效文件夹".into());
+        return Err(native_text!("Project path is not a directory", "项目工作目录不是有效文件夹").into());
     }
 
     let query_lower = query.unwrap_or_default().trim().to_ascii_lowercase();
@@ -373,37 +373,37 @@ pub fn list_project_files(
 pub fn read_project_file(work_dir: String, rel_path: String) -> Result<ProjectFileContent, String> {
     let trimmed_dir = work_dir.trim();
     if trimmed_dir.is_empty() {
-        return Err("项目未绑定工作目录".into());
+        return Err(native_text!("No linked project folder", "项目未绑定工作目录").into());
     }
     let rel_trimmed = rel_path.trim();
     if rel_trimmed.is_empty() {
-        return Err("文件路径不能为空".into());
+        return Err(native_text!("File path cannot be empty", "文件路径不能为空").into());
     }
     let rel_input = Path::new(rel_trimmed);
     if rel_input.is_absolute() {
-        return Err("仅支持读取项目工作目录内的相对路径".into());
+        return Err(native_text!("Use a relative path inside the project folder", "仅支持读取项目工作目录内的相对路径").into());
     }
 
     let root = PathBuf::from(trimmed_dir)
         .canonicalize()
-        .map_err(|e| format!("项目工作目录无效: {e}"))?;
+        .map_err(|e| native_format!("Invalid project folder: {e}", "项目工作目录无效: {e}"))?;
     let target = root
         .join(rel_input)
         .canonicalize()
-        .map_err(|_| format!("在项目目录中未找到文件：{rel_trimmed}"))?;
+        .map_err(|_| "moonstone:projectFileMissing".to_owned())?;
     if !target.starts_with(&root) {
-        return Err("目标路径超出当前项目工作目录范围".into());
+        return Err(native_text!("Path outside the project folder", "目标路径超出当前项目工作目录范围").into());
     }
-    let meta = std::fs::metadata(&target).map_err(|_| "无法读取文件信息")?;
+    let meta = std::fs::metadata(&target).map_err(|_| native_text!("Could not read file metadata", "无法读取文件信息"))?;
     if !meta.is_file() {
-        return Err("目标不是普通文件".into());
+        return Err(native_text!("Not a regular file", "目标不是普通文件").into());
     }
 
     let rel = target
         .strip_prefix(&root)
-        .map_err(|_| "目标路径超出当前项目工作目录范围")?;
+        .map_err(|_| native_text!("Path outside the project folder", "目标路径超出当前项目工作目录范围"))?;
     if is_sensitive_rel_path(rel) {
-        return Err("出于安全保护，默认禁止读取敏感凭据文件".into());
+        return Err(native_text!("Access to credentials and protected files is blocked", "出于安全保护，默认禁止读取敏感凭据文件").into());
     }
 
     let rel_norm = normalize_rel_path(rel);
@@ -415,9 +415,9 @@ pub fn read_project_file(work_dir: String, rel_path: String) -> Result<ProjectFi
 
     if let Some(mime) = image_mime_for_path(rel) {
         if size > MAX_IMAGE_BYTES {
-            return Err(format!("图片 {rel_norm} 超过 4MB 上限"));
+            return Err(native_format!("Image {rel_norm} exceeds 4 MB", "图片 {rel_norm} 超过 4MB 上限"));
         }
-        let bytes = std::fs::read(&target).map_err(|e| format!("读取图片失败: {e}"))?;
+        let bytes = std::fs::read(&target).map_err(|e| native_format!("Cannot read image: {e}", "读取图片失败: {e}"))?;
         return Ok(ProjectFileContent {
             rel_path: rel_norm,
             name,
@@ -430,15 +430,15 @@ pub fn read_project_file(work_dir: String, rel_path: String) -> Result<ProjectFi
     }
 
     if !is_supported_text_path(rel) {
-        return Err(format!("暂不支持直接读取该二进制文件类型：{rel_norm}"));
+        return Err(native_format!("Unsupported binary file: {rel_norm}", "暂不支持直接读取该二进制文件类型：{rel_norm}"));
     }
     if size > MAX_TEXT_BYTES {
-        return Err(format!("文件 {rel_norm} 超过 128KB 读取上限"));
+        return Err(native_format!("File {rel_norm} exceeds 128 KB", "文件 {rel_norm} 超过 128KB 读取上限"));
     }
-    let bytes = std::fs::read(&target).map_err(|e| format!("读取文件失败: {e}"))?;
+    let bytes = std::fs::read(&target).map_err(|e| native_format!("Cannot read file: {e}", "读取文件失败: {e}"))?;
     if bytes.contains(&0) {
-        return Err(format!(
-            "文件 {rel_norm} 包含二进制空字节，暂不支持作为文本读取"
+        return Err(native_format!(
+            "File {rel_norm} contains binary null bytes and cannot be read as text", "文件 {rel_norm} 包含二进制空字节，暂不支持作为文本读取"
         ));
     }
     let text = match String::from_utf8(bytes) {
@@ -482,7 +482,7 @@ fn truncate_git_text(text: &str, max_chars: usize) -> String {
         return text.to_owned();
     }
     let truncated: String = text.chars().take(max_chars).collect();
-    format!("{truncated}\n…（内容过长已截断）")
+    native_format!("{truncated}\n… (content truncated)", "{truncated}\n…（内容过长已截断）")
 }
 
 pub(crate) fn parse_git_diff_sections(raw_diff: &str) -> (Vec<GitContextFileItem>, usize) {
@@ -583,14 +583,14 @@ fn run_readonly_git(root: &Path, args: &[&str]) -> Result<String, String> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
-        .map_err(|e| format!("无法执行 git 命令（请确认已安装 Git）: {e}"))?;
+        .map_err(|e| native_format!("Cannot run git. Check Git installation: {e}", "无法执行 git 命令（请确认已安装 Git）: {e}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(if stderr.is_empty() {
-            "当前目录不是有效 Git 仓库或无法读取 Git 状态".to_owned()
+            native_text!("Invalid Git repository or branch unavailable", "当前目录不是有效 Git 仓库或无法读取 Git 状态").to_owned()
         } else {
-            format!("Git 只读命令执行失败: {stderr}")
+            native_format!("Read-only Git command failed: {stderr}", "Git 只读命令执行失败: {stderr}")
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -652,24 +652,24 @@ pub(crate) fn summarize_readonly_git_head(work_dir: &Path) -> Option<String> {
         Ok(raw) => {
             let (items, _) = parse_git_status_lines(&raw);
             if items.is_empty() {
-                "工作区干净（无未提交改动）".to_owned()
+                native_text!("Clean working tree", "工作区干净（无未提交改动）").to_owned()
             } else {
                 let preview: Vec<&str> = items.iter().take(40).map(|i| i.content.as_str()).collect();
                 if items.len() > 40 {
-                    format!(
-                        "共 {} 项变更（前 40 项：{} …）",
+                    native_format!(
+                        "{} changes (first 40: {} …)", "共 {} 项变更（前 40 项：{} …）",
                         items.len(),
                         preview.join("; ")
                     )
                 } else {
-                    format!("共 {} 项变更（{}）", items.len(), preview.join("; "))
+                    native_format!("{} changes ({})", "共 {} 项变更（{}）", items.len(), preview.join("; "))
                 }
             }
         }
-        Err(_) => "状态未采集".to_owned(),
+        Err(_) => native_text!("Status unavailable", "状态未采集").to_owned(),
     };
-    Some(format!(
-        "宿主已预采集只读 Git 摘要（请勿再调用终端 git 命令或读取 .git 目录）：当前分支 = {branch}；{status_summary}。\n"
+    Some(native_format!(
+        "Host-provided read-only Git summary. Never run git or read .git/. Current branch = {branch}. {status_summary}.\n", "宿主已预采集只读 Git 摘要（请勿再调用终端 git 命令或读取 .git 目录）：当前分支 = {branch}；{status_summary}。\n"
     ))
 }
 
@@ -681,18 +681,18 @@ pub fn get_git_context(
 ) -> Result<GitContextSnapshot, String> {
     let trimmed_dir = work_dir.trim();
     if trimmed_dir.is_empty() {
-        return Err("项目未绑定工作目录，无法读取 Git 上下文".into());
+        return Err(native_text!("Link a project folder to read Git context", "项目未绑定工作目录，无法读取 Git 上下文").into());
     }
     let root = PathBuf::from(trimmed_dir)
         .canonicalize()
-        .map_err(|e| format!("项目工作目录无效: {e}"))?;
+        .map_err(|e| native_format!("Invalid project folder: {e}", "项目工作目录无效: {e}"))?;
     if !root.is_dir() {
-        return Err("项目工作目录不是有效文件夹".into());
+        return Err(native_text!("Project path is not a directory", "项目工作目录不是有效文件夹").into());
     }
 
     let kind_clean = kind.trim();
     if !matches!(kind_clean, "status" | "diff" | "diff_staged" | "log") {
-        return Err("不支持的 Git 只读上下文类型".into());
+        return Err(native_text!("Unsupported read-only Git context type", "不支持的 Git 只读上下文类型").into());
     }
 
     let branch = run_readonly_git(&root, &["rev-parse", "--abbrev-ref", "HEAD"])
@@ -754,7 +754,7 @@ pub fn get_git_context(
                 Vec::new()
             } else {
                 vec![GitContextFileItem {
-                    rel_path: format!("git-log (最近 {cap} 条提交)"),
+                    rel_path: native_format!("git-log (last {cap} commits)", "git-log (最近 {cap} 条提交)"),
                     content: clipped.clone(),
                     char_count,
                 }]

@@ -76,7 +76,7 @@ pub(crate) fn sanitize_reasoning_effort(raw: Option<&str>) -> Result<Option<&'st
         "medium" => Ok(Some("medium")),
         "high" => Ok(Some("high")),
         "xhigh" => Ok(Some("xhigh")),
-        _ => Err("思考强度仅支持 none / low / medium / high / xhigh".into()),
+        _ => Err(native_text!("Reasoning effort must be none, low, medium, high or xhigh", "思考强度仅支持 none / low / medium / high / xhigh").into()),
     }
 }
 
@@ -209,7 +209,7 @@ pub(super) fn emit_status(app: Option<&AppHandle>, request_id: &str, status_text
 }
 
 fn normalize_base_url(base: &str) -> Result<tauri::Url, String> {
-    let url = tauri::Url::parse(base.trim()).map_err(|_| "API 地址无效")?;
+    let url = tauri::Url::parse(base.trim()).map_err(|_| native_text!("Invalid API URL", "API 地址无效"))?;
     let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     if !(url.scheme() == "https" || (local && url.scheme() == "http"))
         || url.host_str().is_none()
@@ -218,7 +218,7 @@ fn normalize_base_url(base: &str) -> Result<tauri::Url, String> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err("API 地址需要 HTTPS（本机可用 HTTP），不能包含凭据、查询或片段".into());
+        return Err(native_text!("Use HTTPS (HTTP allowed locally) without credentials, query or fragment", "API 地址需要 HTTPS（本机可用 HTTP），不能包含凭据、查询或片段").into());
     }
     Ok(url)
 }
@@ -265,12 +265,12 @@ fn resolve_auth_mode(profile: &ApiProfile) -> Result<&'static str, String> {
             if matches!(profile.provider.as_str(), "ollama" | "lmstudio") {
                 Ok("none")
             } else {
-                Err("仅本机模型（Ollama / LM Studio）支持免密钥模式".into())
+                Err(native_text!("Only local models (Ollama or LM Studio) support keyless access", "仅本机模型（Ollama / LM Studio）支持免密钥模式").into())
             }
         }
         Some("stored") => Ok("stored"),
         Some("env") => Ok("env"),
-        Some(_) => Err("未知密钥认证模式".into()),
+        Some(_) => Err(native_text!("Unknown key authentication mode", "未知密钥认证模式").into()),
         None => {
             if matches!(profile.provider.as_str(), "ollama" | "lmstudio") {
                 Ok("none")
@@ -290,14 +290,14 @@ fn resolve_auth_mode(profile: &ApiProfile) -> Result<&'static str, String> {
 fn validate_key_env(name: &str) -> Result<&str, String> {
     let prefix = name
         .strip_suffix("_API_KEY")
-        .ok_or("变量名须以 _API_KEY 结尾")?;
+        .ok_or(native_text!("Variable name must end in _API_KEY", "变量名须以 _API_KEY 结尾"))?;
     if prefix.is_empty()
         || name.len() > 100
         || !prefix
             .bytes()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
     {
-        return Err("环境变量名只允许大写字母、数字和下划线".into());
+        return Err(native_text!("Use uppercase letters, digits and underscores only", "环境变量名只允许大写字母、数字和下划线").into());
     }
     Ok(prefix)
 }
@@ -308,14 +308,14 @@ fn resolve_base_and_key(
     require_model: bool,
 ) -> Result<(String, String), String> {
     if require_model && (profile.model.trim().is_empty() || profile.model.len() > 200) {
-        return Err("请填写有效模型名称".into());
+        return Err(native_text!("Enter a valid model name", "请填写有效模型名称").into());
     }
 
     let auth_mode = resolve_auth_mode(profile)?;
     let (base, key) = match auth_mode {
         "none" => {
             let default_base = default_local_base_url(&profile.provider)
-                .ok_or("仅 Ollama / LM Studio 支持免密钥连接")?;
+                .ok_or(native_text!("Only Ollama and LM Studio support keyless access", "仅 Ollama / LM Studio 支持免密钥连接"))?;
             let base = profile
                 .base_url
                 .as_deref()
@@ -325,7 +325,7 @@ fn resolve_base_and_key(
                 .to_owned();
             if !is_loopback_base_url(&base) {
                 return Err(
-                    "合规与安全限制：本机免密钥模型仅允许连接 127.0.0.1 / localhost / [::1]".into(),
+                    native_text!("Keyless local models require 127.0.0.1 or localhost", "合规与安全限制：本机免密钥模型仅允许连接 127.0.0.1 / localhost / [::1]").into(),
                 );
             }
             (base, String::new())
@@ -336,8 +336,8 @@ fn resolve_base_and_key(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or("请先填写并保存 API 密钥")?;
-            let dir = data_dir.ok_or("找不到本机密钥存储目录")?;
+                .ok_or(native_text!("Enter and save the API key first", "请先填写并保存 API 密钥"))?;
+            let dir = data_dir.ok_or(native_text!("Local key storage directory unavailable", "找不到本机密钥存储目录"))?;
             let key = secrets::load_secret(dir, sid)?;
             let base = match profile.provider.as_str() {
                 "deepseek" => "https://api.deepseek.com".to_owned(),
@@ -353,7 +353,7 @@ fn resolve_base_and_key(
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or("请填写兼容接口地址 (Base URL)")?
+                    .ok_or(native_text!("Enter a compatible API base URL", "请填写兼容接口地址 (Base URL)"))?
                     .to_owned(),
                 "ollama" => profile
                     .base_url
@@ -369,7 +369,7 @@ fn resolve_base_and_key(
                     .filter(|s| !s.is_empty())
                     .unwrap_or("http://127.0.0.1:1234/v1")
                     .to_owned(),
-                _ => return Err("服务商不支持".into()),
+                _ => return Err(native_text!("Unsupported provider", "服务商不支持").into()),
             };
             (base, key)
         }
@@ -395,13 +395,13 @@ fn resolve_base_and_key(
                     .map(Ok)
                     .unwrap_or_else(|| {
                         std::env::var(format!("{prefix}_BASE_URL")).map_err(|_| {
-                            format!("未找到 {prefix}_BASE_URL，请填写接口地址或设置环境变量")
+                            native_format!("{prefix}_BASE_URL missing. Enter the endpoint or set the environment variable.", "未找到 {prefix}_BASE_URL，请填写接口地址或设置环境变量")
                         })
                     })?,
-                _ => return Err("服务商与环境变量不匹配".into()),
+                _ => return Err(native_text!("Provider and environment variable do not match", "服务商与环境变量不匹配").into()),
             };
             let key = std::env::var(name)
-                .map_err(|_| format!("未找到 {name}，请设置后重新启动 Moonstone"))?;
+                .map_err(|_| native_format!("Set {name} and restart Moonstone", "未找到 {name}，请设置后重新启动 Moonstone"))?;
             secrets::validate_secret_value(&key)?;
             (base, key)
         }
@@ -416,7 +416,7 @@ fn curl_command(url: &str, key_env: &str, stream: bool) -> Result<Command, Strin
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
-        let root = std::env::var_os("SystemRoot").ok_or("找不到 Windows 系统目录")?;
+        let root = std::env::var_os("SystemRoot").ok_or(native_text!("Windows system directory not found", "找不到 Windows 系统目录"))?;
         let mut c = Command::new(
             std::path::PathBuf::from(root)
                 .join("System32")
@@ -480,7 +480,7 @@ pub async fn list_api_models(
         let provider = profile.provider.clone();
         return tauri::async_runtime::spawn_blocking(move || direct::list_models(&provider))
             .await
-            .map_err(|_| "获取模型列表任务异常".to_string())?;
+            .map_err(|_| native_text!("Model listing task failed", "获取模型列表任务异常").to_string())?;
     }
     let (base, key) = resolve_base_and_key(&profile, Some(&state.data_dir), false)?;
     let key_env = profile.key_env.clone();
@@ -507,7 +507,7 @@ pub async fn list_api_models(
         list_models_http(&base, &key, &key_env, req_id)
     })
     .await
-    .map_err(|_| "获取模型列表任务异常".to_string())?
+    .map_err(|_| native_text!("Model listing task failed", "获取模型列表任务异常").to_string())?
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -521,10 +521,10 @@ pub struct LocalModelServiceInfo {
 }
 
 fn parse_ollama_tags_body(body: &str) -> Result<Vec<String>, String> {
-    let data: Value = serde_json::from_str(body).map_err(|_| "Ollama 模型列表不是有效的 JSON")?;
+    let data: Value = serde_json::from_str(body).map_err(|_| native_text!("Invalid JSON in Ollama model list", "Ollama 模型列表不是有效的 JSON"))?;
     let items = data["models"]
         .as_array()
-        .ok_or("Ollama 接口未返回 models 列表")?;
+        .ok_or(native_text!("Missing models array in Ollama response", "Ollama 接口未返回 models 列表"))?;
     let mut unique = BTreeSet::new();
     for item in items {
         if let Some(name) = item["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -556,8 +556,8 @@ fn list_ollama_tags(base: &str, key: &str, key_env: &str, id: String) -> Result<
         cmd,
         id,
         config,
-        "无法启动系统 curl",
-        "连接本机 Ollama 服务失败，请确认 Ollama 已启动",
+        native_text!("Could not start system curl", "无法启动系统 curl"),
+        native_text!("Cannot connect to local Ollama. Check that it is running.", "连接本机 Ollama 服务失败，请确认 Ollama 已启动"),
     )?;
     let body = check_http_status(&raw)?;
     parse_ollama_tags_body(body)
@@ -621,13 +621,13 @@ pub async fn probe_local_model_services() -> Result<Vec<LocalModelServiceInfo>, 
         results
     })
     .await
-    .map_err(|_| "探测本机模型服务异常".to_string())
+    .map_err(|_| native_text!("Local model discovery failed", "探测本机模型服务异常").to_string())
 }
 
 #[tauri::command]
 pub fn cancel_api_chat(request_id: String) -> Result<(), String> {
     let child = {
-        let mut reg = REQUESTS.lock().map_err(|_| "请求状态异常")?;
+        let mut reg = REQUESTS.lock().map_err(|_| native_text!("Invalid request state", "请求状态异常"))?;
         reg.mark_cancelled(&request_id);
         reg.active.remove(&request_id)
     };
@@ -638,20 +638,21 @@ pub fn cancel_api_chat(request_id: String) -> Result<(), String> {
     Ok(())
 }
 
+// Stable error identifiers are translated by the UI at the IPC boundary.
 fn http_code_error(code: &str) -> Result<(), String> {
     match code.trim() {
         "200" => Ok(()),
-        "401" | "403" => Err("鉴权失败，请检查密钥、环境变量和模型访问权限".into()),
-        "402" => Err("API 账户余额不足".into()),
-        "429" => Err("请求过于频繁或额度不足".into()),
-        "400" | "404" | "422" => Err("请检查模型名称、兼容接口地址和上下文长度".into()),
-        _ => Err("API 服务暂不可用".into()),
+        "401" | "403" => Err("moonstone:apiAuth".into()),
+        "402" => Err("moonstone:apiBalance".into()),
+        "429" => Err("moonstone:apiRateLimit".into()),
+        "400" | "404" | "422" => Err("moonstone:apiRequest".into()),
+        _ => Err("moonstone:apiUnavailable".into()),
     }
 }
 
 fn check_http_status(raw: &[u8]) -> Result<&str, String> {
-    let raw = std::str::from_utf8(raw).map_err(|_| "响应编码无效")?;
-    let (body, code) = raw.rsplit_once('\n').ok_or("API 未返回有效响应")?;
+    let raw = std::str::from_utf8(raw).map_err(|_| native_text!("Invalid response encoding", "响应编码无效"))?;
+    let (body, code) = raw.rsplit_once('\n').ok_or(native_text!("No valid API response", "API 未返回有效响应"))?;
     http_code_error(code)?;
     Ok(body)
 }
@@ -673,18 +674,18 @@ fn redact(text: &str, key: &str) -> String {
     if key.is_empty() {
         text.to_owned()
     } else {
-        text.replace(key, "[已隐藏]")
+        text.replace(key, native_text!("[redacted]", "[已隐藏]"))
     }
 }
 
 #[cfg(test)]
 fn parse_non_stream_json(body: &str, key: &str, duration_ms: u64) -> Result<ApiChatResult, String> {
-    let data: Value = serde_json::from_str(body).map_err(|_| "不是有效的 JSON 响应")?;
+    let data: Value = serde_json::from_str(body).map_err(|_| native_text!("Invalid JSON response", "不是有效的 JSON 响应"))?;
     let msg = &data["choices"][0]["message"];
     let answer = msg["content"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
-        .ok_or("接口未返回文字，请检查模型是否支持 Chat Completions")?;
+        .ok_or(native_text!("No text returned. Check model chat support.", "接口未返回文字，请检查模型是否支持 Chat Completions"))?;
     let reasoning = msg
         .get("reasoning_content")
         .or_else(|| msg.get("reasoning"))
@@ -728,7 +729,7 @@ fn merge_usage(
 }
 
 fn parse_non_stream_round(body: &str, key: &str, provider: &str) -> Result<RoundOutcome, String> {
-    let data: Value = serde_json::from_str(body).map_err(|_| "不是有效的 JSON 响应")?;
+    let data: Value = serde_json::from_str(body).map_err(|_| native_text!("Invalid JSON response", "不是有效的 JSON 响应"))?;
     let msg = &data["choices"][0]["message"];
     let mut tool_calls = Vec::new();
     if let Some(arr) = msg.get("tool_calls").and_then(|v| v.as_array()) {
@@ -764,7 +765,7 @@ fn parse_non_stream_round(body: &str, key: &str, provider: &str) -> Result<Round
         .map(|s| redact(s, key))
         .unwrap_or_default();
     if answer.trim().is_empty() && tool_calls.is_empty() {
-        return Err("接口未返回文字，请检查模型是否支持 Chat Completions".into());
+        return Err(native_text!("No text returned. Check model chat support.", "接口未返回文字，请检查模型是否支持 Chat Completions").into());
     }
     let reasoning = msg
         .get("reasoning_content")
@@ -782,10 +783,10 @@ fn parse_non_stream_round(body: &str, key: &str, provider: &str) -> Result<Round
 
 fn parse_models_response(raw: &[u8]) -> Result<Vec<String>, String> {
     let body = check_http_status(raw)?;
-    let data: Value = serde_json::from_str(body).map_err(|_| "模型列表响应不是有效的 JSON")?;
+    let data: Value = serde_json::from_str(body).map_err(|_| native_text!("Invalid JSON in model list", "模型列表响应不是有效的 JSON"))?;
     let items = data["data"]
         .as_array()
-        .ok_or("模型接口未返回 data 列表，请手动填写模型 ID")?;
+        .ok_or(native_text!("Missing data array. Check the models endpoint.", "模型接口未返回 data 列表，请手动填写模型 ID"))?;
     let mut unique = BTreeSet::new();
     for item in items {
         if let Some(id) = item["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -812,8 +813,8 @@ fn list_models_http(
         cmd,
         id,
         config,
-        "无法启动系统 curl",
-        "连接失败或超时，请检查网络与 API 地址",
+        native_text!("Could not start system curl", "无法启动系统 curl"),
+        native_text!("Connection failed or timed out. Check the network and API endpoint.", "连接失败或超时，请检查网络与 API 地址"),
     )?;
     parse_models_response(&raw)
 }
@@ -827,7 +828,7 @@ fn valid_image_mime(mime: &str) -> bool {
 
 fn build_api_messages_json(messages: &[Turn]) -> Result<(Vec<Value>, bool), String> {
     if messages.is_empty() || messages.len() > 101 {
-        return Err("对话格式或长度无效".into());
+        return Err(native_text!("Invalid conversation format or length", "对话格式或长度无效").into());
     }
     let mut has_images = false;
     let mut non_system_count = 0usize;
@@ -837,7 +838,7 @@ fn build_api_messages_json(messages: &[Turn]) -> Result<(Vec<Value>, bool), Stri
         match turn.role.as_str() {
             "system" => {
                 if idx != 0 || !turn.images.is_empty() {
-                    return Err("系统提示词位置或格式无效".into());
+                    return Err(native_text!("Invalid system prompt position or format", "系统提示词位置或格式无效").into());
                 }
                 out.push(json!({ "role": "system", "content": turn.content }));
             }
@@ -847,7 +848,7 @@ fn build_api_messages_json(messages: &[Turn]) -> Result<(Vec<Value>, bool), Stri
                     out.push(json!({ "role": turn.role, "content": turn.content }));
                 } else {
                     if turn.role != "user" || turn.images.len() > 3 {
-                        return Err("仅用户消息支持最多 3 张图片附件".into());
+                        return Err(native_text!("Only user messages support images (up to 3)", "仅用户消息支持最多 3 张图片附件").into());
                     }
                     has_images = true;
                     let mut parts = Vec::with_capacity(turn.images.len() + 1);
@@ -863,7 +864,7 @@ fn build_api_messages_json(messages: &[Turn]) -> Result<(Vec<Value>, bool), Stri
                                 b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
                             })
                         {
-                            return Err("图片格式无效或体积过大（仅支持 PNG/JPEG/WEBP/GIF）".into());
+                            return Err(native_text!("Invalid or oversized image. Use PNG, JPEG, WEBP or GIF.", "图片格式无效或体积过大（仅支持 PNG/JPEG/WEBP/GIF）").into());
                         }
                         parts.push(json!({
                             "type": "image_url",
@@ -873,12 +874,12 @@ fn build_api_messages_json(messages: &[Turn]) -> Result<(Vec<Value>, bool), Stri
                     out.push(json!({ "role": "user", "content": parts }));
                 }
             }
-            _ => return Err("对话格式无效".into()),
+            _ => return Err(native_text!("Invalid conversation format", "对话格式无效").into()),
         }
     }
 
     if non_system_count == 0 {
-        return Err("对话格式无效".into());
+        return Err(native_text!("Invalid conversation format", "对话格式无效").into());
     }
     Ok((out, has_images))
 }
@@ -894,10 +895,10 @@ fn complete(
 ) -> Result<ApiChatResult, String> {
     if REQUESTS
         .lock()
-        .map_err(|_| "请求状态异常")?
+        .map_err(|_| native_text!("Invalid request state", "请求状态异常"))?
         .is_cancelled(&id)
     {
-        return Err("已取消".into());
+        return Err(native_text!("Canceled", "已取消").into());
     }
     if direct::supported(&profile.provider) {
         return direct::run(&profile, &messages, id, Some(data_dir), work_dir, app);
@@ -1007,7 +1008,7 @@ fn execute_chat_round(
     };
     if body.len() > max_body {
         return Err(RoundError::simple(
-            "对话或附件过长，请新建上下文或精简内容",
+            native_text!("Conversation or attachments too long. Shorten them or start a new context.", "对话或附件过长，请新建上下文或精简内容"),
         ));
     }
     // Neither the key nor the prompt goes into process arguments, files or logs.
@@ -1035,8 +1036,8 @@ fn execute_chat_round(
         cmd,
         id.to_owned(),
         config,
-        "无法启动系统 curl",
-        "连接失败或超时，请检查网络与 API 地址",
+        native_text!("Could not start system curl", "无法启动系统 curl"),
+        native_text!("Connection failed or timed out. Check the network and API endpoint.", "连接失败或超时，请检查网络与 API 地址"),
         |line_bytes| {
             let Ok(line_str) = std::str::from_utf8(line_bytes) else {
                 return;
@@ -1097,10 +1098,10 @@ fn execute_chat_round(
     )
     .map_err(RoundError::simple)?;
 
-    let raw_str = std::str::from_utf8(&raw).map_err(|_| RoundError::simple("响应编码无效"))?;
+    let raw_str = std::str::from_utf8(&raw).map_err(|_| RoundError::simple(native_text!("Invalid response encoding", "响应编码无效")))?;
     let (resp_body, code) = raw_str
         .rsplit_once(STATUS_MARKER)
-        .ok_or_else(|| RoundError::simple("API 未返回有效响应"))?;
+        .ok_or_else(|| RoundError::simple(native_text!("No valid API response", "API 未返回有效响应")))?;
     let trimmed_code = code.trim();
     if let Err(err) = http_code_error(trimmed_code) {
         let is_400_422 = matches!(trimmed_code, "400" | "422");
@@ -1134,11 +1135,11 @@ fn execute_chat_round(
             })
             .collect();
         if stream_err && content_acc.trim().is_empty() && tool_calls.is_empty() {
-            return Err(RoundError::simple("API 流式响应返回错误，请检查模型和额度"));
+            return Err(RoundError::simple(native_text!("API stream error. Check the model and permissions.", "API 流式响应返回错误，请检查模型和额度")));
         }
         if content_acc.trim().is_empty() && tool_calls.is_empty() {
             return Err(RoundError::simple(
-                "接口未返回文字，请检查模型是否支持 Chat Completions",
+                native_text!("No text returned. Check model chat support.", "接口未返回文字，请检查模型是否支持 Chat Completions"),
             ));
         }
         return Ok(RoundOutcome {
@@ -1266,7 +1267,7 @@ fn send_with_mcp(
                     out
                 } else if current_err.retry_without_tools {
                     use_tools = false;
-                    emit_status(app, &id, "当前模型不支持工具调用，已自动切换为纯对话模式…");
+                    emit_status(app, &id, native_text!("Model does not support tools. Switching to chat only…", "当前模型不支持工具调用，已自动切换为纯对话模式…"));
                     execute_chat_round(
                         &profile,
                         &working_messages,
@@ -1306,7 +1307,7 @@ fn send_with_mcp(
 
         if outcome.tool_calls.is_empty() || round >= MAX_TOOL_ROUNDS {
             let final_content = if outcome.content.trim().is_empty() {
-                return Err("接口未返回最终文字回复".into());
+                return Err(native_text!("No final text returned", "接口未返回最终文字回复").into());
             } else {
                 outcome.content
             };
@@ -1323,7 +1324,7 @@ fn send_with_mcp(
         }
 
         let Some(ref mut hub) = mcp_hub else {
-            return Err("模型请求了未启用的 MCP 工具".into());
+            return Err(native_text!("The model requested a disabled MCP tool", "模型请求了未启用的 MCP 工具").into());
         };
         let tc_json: Vec<Value> = outcome
             .tool_calls
@@ -1356,7 +1357,7 @@ fn send_with_mcp(
                 .resolve_route(&tc.name)
                 .map(|(s, t)| format!("{s}/{t}"))
                 .unwrap_or_else(|| tc.name.clone());
-            emit_status(app, &id, &format!("🔌 正在调用 MCP 工具：{label}…"));
+            emit_status(app, &id, &native_format!("🔌 Calling MCP tool: {label}…", "🔌 正在调用 MCP 工具：{label}…"));
             let tool_output = redact(&hub.call_openai_tool(&tc.name, &tc.arguments), &key);
             working_messages.push(json!({
                 "role": "tool",
@@ -1364,10 +1365,10 @@ fn send_with_mcp(
                 "content": tool_output
             }));
         }
-        emit_status(app, &id, "正在整合 MCP 工具结果继续回复…");
+        emit_status(app, &id, native_text!("Incorporating MCP results…", "正在整合 MCP 工具结果继续回复…"));
     }
 
-    Err("MCP 工具调用轮次超出限制".into())
+    Err(native_text!("MCP tool round limit exceeded", "MCP 工具调用轮次超出限制").into())
 }
 
 pub(super) struct ExchangeOutput {
@@ -1408,9 +1409,9 @@ enum StreamReadFailure {
 fn format_output_limit_error(max_output: usize) -> String {
     let mb = max_output / (1024 * 1024);
     if mb >= 1 {
-        format!("响应或事件流输出超过上限（{mb}MB），请减少单轮终端输出后重试")
+        native_format!("Response or stream exceeds {mb} MB. Reduce terminal output and retry.", "响应或事件流输出超过上限（{mb}MB），请减少单轮终端输出后重试")
     } else {
-        format!("响应或事件流输出超过上限（{max_output} 字节），请减少单轮终端输出后重试")
+        native_format!("Response or stream exceeds {max_output} bytes. Reduce terminal output and retry.", "响应或事件流输出超过上限（{max_output} 字节），请减少单轮终端输出后重试")
     }
 }
 
@@ -1480,12 +1481,12 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let (mut input, output, err_output) = {
-        let mut requests = REQUESTS.lock().map_err(|_| "请求状态异常")?;
+        let mut requests = REQUESTS.lock().map_err(|_| native_text!("Invalid request state", "请求状态异常"))?;
         if requests.is_cancelled(&id) {
-            return Err("已取消".into());
+            return Err(native_text!("Canceled", "已取消").into());
         }
         if requests.active.contains_key(&id) {
-            return Err("请求已发送".into());
+            return Err(native_text!("Request sent", "请求已发送").into());
         }
         let mut child = cmd.spawn().map_err(|_| start_error)?;
         let pipes = (
@@ -1601,8 +1602,8 @@ where
         let idle_timed_out =
             !reader_done && std::time::Duration::from_millis(idle_ms) >= limits.idle_timeout;
 
-        let mut requests = REQUESTS.lock().map_err(|_| "请求状态异常")?;
-        let child = requests.active.get_mut(&id).ok_or("已取消")?;
+        let mut requests = REQUESTS.lock().map_err(|_| native_text!("Invalid request state", "请求状态异常"))?;
+        let child = requests.active.get_mut(&id).ok_or(native_text!("Canceled", "已取消"))?;
         let status = child.try_wait();
         if read_failure.is_some() || status.is_err() || total_timed_out || idle_timed_out {
             let _ = child.kill();
@@ -1610,24 +1611,24 @@ where
             requests.active.remove(&id);
             return Err(match read_failure {
                 Some(StreamReadFailure::TooLarge) => format_output_limit_error(limits.max_output),
-                Some(StreamReadFailure::Io) => "请求传输失败或响应过大".into(),
+                Some(StreamReadFailure::Io) => native_text!("Transfer failed or response too large", "请求传输失败或响应过大").into(),
                 None if idle_timed_out => {
                     let idle_secs = limits.idle_timeout.as_secs();
                     if idle_secs >= 1 {
-                        format!("{run_error}（长时间无新输出已超时，超过 {idle_secs} 秒无响应）")
+                        native_format!("{run_error} (no output for {idle_secs} seconds)", "{run_error}（长时间无新输出已超时，超过 {idle_secs} 秒无响应）")
                     } else {
-                        format!("{run_error}（长时间无新输出已超时）")
+                        native_format!("{run_error} (idle timeout)", "{run_error}（长时间无新输出已超时）")
                     }
                 }
                 None if total_timed_out => {
                     let total_secs = limits.total_timeout.as_secs();
                     if total_secs >= 60 {
-                        format!(
-                            "{run_error}（总执行时长超出 {} 分钟上限，建议拆分任务后重试）",
+                        native_format!(
+                            "{run_error} (exceeded {} minutes, split the task and retry)", "{run_error}（总执行时长超出 {} 分钟上限，建议拆分任务后重试）",
                             total_secs / 60
                         )
                     } else {
-                        format!("{run_error}（总执行时长超出上限，建议拆分任务后重试）")
+                        native_format!("{run_error} (time limit exceeded, split the task and retry)", "{run_error}（总执行时长超出上限，建议拆分任务后重试）")
                     }
                 }
                 None => run_error.into(),
@@ -1658,7 +1659,7 @@ where
                     Ok(Err(StreamReadFailure::TooLarge)) => {
                         return Err(format_output_limit_error(limits.max_output));
                     }
-                    Ok(Err(StreamReadFailure::Io)) => return Err("请求传输失败或响应过大".into()),
+                    Ok(Err(StreamReadFailure::Io)) => return Err(native_text!("Transfer failed or response too large", "请求传输失败或响应过大").into()),
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                         reader_done = true;
                     }
@@ -1699,11 +1700,20 @@ pub async fn api_chat(
         )
     })
     .await
-    .map_err(|_| "请求任务异常".to_string())?
+    .map_err(|_| native_text!("Request task failed", "请求任务异常").to_string())?
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn http_errors_use_locale_independent_codes() {
+        for (status, code) in [("401", "apiAuth"), ("403", "apiAuth"), ("402", "apiBalance"),
+            ("429", "apiRateLimit"), ("422", "apiRequest"), ("503", "apiUnavailable")] {
+            assert_eq!(super::http_code_error(status).unwrap_err(), format!("moonstone:{code}"));
+        }
+        assert!(super::http_code_error("200").is_ok());
+    }
+
     use super::*;
 
     #[test]
