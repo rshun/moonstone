@@ -12,7 +12,7 @@ import {
 } from "@/services/apiChat";
 
 const store = useWorkbenchStore();
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const pending = computed(() => store.pendingExternalSend);
 const rememberBots = ref(true);
 
@@ -26,7 +26,7 @@ function destinationSummary(bot: BotConfig): string {
   const api = bot.api;
   if (!api) return "";
   if (isDirect(api.provider)) {
-    return `${displayBotModeLabel(api)} · ${displayBotModelLabel(api)}`;
+    return `${displayBotModeLabel(api, locale.value)} · ${displayBotModelLabel(api, locale.value)}`;
   }
   const host =
     api.provider === "deepseek"
@@ -35,7 +35,7 @@ function destinationSummary(bot: BotConfig): string {
         (effectiveAuthMode(api) === "env" && api.keyEnv
           ? `${api.keyEnv.replace(/_API_KEY$/, "")}_BASE_URL`
           : t("bot.providerCompatible"));
-  return `${host} · ${displayBotModelLabel(api)}`;
+  return `${host} · ${displayBotModelLabel(api, locale.value)}`;
 }
 
 async function handleConfirm(): Promise<void> {
@@ -93,7 +93,7 @@ async function handleConfirm(): Promise<void> {
                 </span>
                 <BotAvatar :bot-id="bot.id" />
                 <strong>{{ bot.name }}</strong>
-                <span class="mf-pill-subtle">{{ bot.api ? displayBotModeLabel(bot.api) : "" }}</span>
+                <span class="mf-pill-subtle">{{ bot.api ? displayBotModeLabel(bot.api, locale) : "" }}</span>
               </div>
               <div class="mf-muted">{{ destinationSummary(bot) }}</div>
             </div>

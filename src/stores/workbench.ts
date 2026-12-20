@@ -2463,7 +2463,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         reasoning: result.reasoning || undefined,
         usage: result.usage || undefined,
         durationMs: result.durationMs,
-        modelName: resolvedModel ? resolvedModel.displayLabel : displayBotModelLabel(bot.api),
+        modelName: resolvedModel ? resolvedModel.displayLabel : displayBotModelLabel(bot.api, uiLocale.value),
         ...(resolvedTriggerId ? { triggerMessageId: resolvedTriggerId } : {}),
         ...(opts?.allowCutoffTargetWithoutRecipient ? { regenerateRecipientId: bot.id } : {}),
         createdAt: new Date().toISOString(),
@@ -4335,7 +4335,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         compactedAt: new Date().toISOString(),
         usage: result.usage || undefined,
         durationMs: result.durationMs,
-        modelName: resolvedModel ? resolvedModel.displayLabel : displayBotModelLabel(writerApi),
+        modelName: resolvedModel ? resolvedModel.displayLabel : displayBotModelLabel(writerApi, uiLocale.value),
         createdAt,
       };
 
@@ -4928,6 +4928,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         projectId: resolvedProjectId,
         topicOverrides: topicModelOverrides,
         projectOverrides: projectModelOverrides,
+        locale: uiLocale.value,
       },
     );
   }

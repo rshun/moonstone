@@ -29,7 +29,7 @@ const ICON_CAT_KEY: Record<string, I18nKey> = {
 };
 
 const store = useWorkbenchStore();
-const { t } = useI18n();
+const { t, locale, displayGroupName } = useI18n();
 
 const name = ref("");
 const nameInput = ref<HTMLInputElement | null>(null);
@@ -221,7 +221,7 @@ async function handleSave(): Promise<void> {
       <div class="mf-modal-header">
         <h3>
           {{ editingProject ? t("projectModal.titleEdit") : t("projectModal.titleNew") }} ·
-          {{ store.isPrivate ? (store.activeBot?.name || "Bot") : store.group.name }}
+          {{ store.isPrivate ? (store.activeBot?.name || "Bot") : displayGroupName(store.group) }}
         </h3>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
       </div>
@@ -341,7 +341,7 @@ async function handleSave(): Promise<void> {
                       "
                     >
                       <option :value="MODEL_INHERIT">
-                        {{ t("projectModal.followBotDefault", { label: displayBotModelLabel(bot.api!) }) }}
+                        {{ t("projectModal.followBotDefault", { label: displayBotModelLabel(bot.api!, locale) }) }}
                       </option>
                       <option v-if="isDirect(bot.api!.provider)" value="">{{ t("header.cliDefaultModel") }}</option>
                       <option

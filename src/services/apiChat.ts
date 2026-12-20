@@ -4,6 +4,7 @@ import type {
   ApiProfile,
   ChatMessage,
   SystemPromptPreset,
+  UiLocale,
   WindowZoomMetrics,
 } from "@/types/workbench";
 
@@ -259,20 +260,24 @@ export function validateBaseUrl(raw?: string): string {
   return "";
 }
 
-export function displayBotModeLabel(profile: ApiProfile): string {
+export function displayBotModeLabel(profile: ApiProfile, locale: UiLocale = "zh-CN"): string {
+  const isEn = locale === "en";
   if (isDirect(profile.provider) && profile.directMode === "build") {
-    return "直连 · 可写(build)";
+    return isEn ? "Direct · Build" : "直连 · 可写(build)";
   }
-  if (isLocalModelProvider(profile.provider)) return "本机模型";
+  if (isLocalModelProvider(profile.provider)) return isEn ? "Local" : "本机模型";
   if (profile.provider === "anthropic") return "Anthropic";
-  return isDirect(profile.provider) ? "直连" : "API";
+  return isDirect(profile.provider) ? (isEn ? "Direct" : "直连") : "API";
 }
 
-export function displayBotModelLabel(profile: ApiProfile): string {
+export function displayBotModelLabel(profile: ApiProfile, locale: UiLocale = "zh-CN"): string {
+  const isEn = locale === "en";
   if (isDirect(profile.provider)) {
-    return isDirectModelDefault(profile.model) ? "CLI 默认模型" : profile.model.trim();
+    return isDirectModelDefault(profile.model)
+      ? (isEn ? "CLI Default" : "CLI 默认模型")
+      : profile.model.trim();
   }
-  return profile.model.trim() || "未指定模型";
+  return profile.model.trim() || (isEn ? "Unspecified" : "未指定模型");
 }
 
 export type ModelOverrideSource = "topic" | "project" | "bot";
@@ -290,15 +295,17 @@ export function resolveEffectiveBotModel(
     projectId?: string;
     topicOverrides?: Record<string, Record<string, string>>;
     projectOverrides?: Record<string, Record<string, string>>;
+    locale?: UiLocale;
   },
 ): ResolvedBotModel {
+  const locale = ctx?.locale ?? "zh-CN";
   const chatMap = ctx?.chatId ? ctx.topicOverrides?.[ctx.chatId] : undefined;
   if (chatMap && Object.prototype.hasOwnProperty.call(chatMap, bot.id)) {
     const raw = chatMap[bot.id] ?? "";
     const model = isDirect(bot.api.provider) && isDirectModelDefault(raw) ? "" : raw.trim();
     return {
       model,
-      displayLabel: displayBotModelLabel({ ...bot.api, model }),
+      displayLabel: displayBotModelLabel({ ...bot.api, model }, locale),
       source: "topic",
     };
   }
@@ -309,7 +316,7 @@ export function resolveEffectiveBotModel(
     const model = isDirect(bot.api.provider) && isDirectModelDefault(raw) ? "" : raw.trim();
     return {
       model,
-      displayLabel: displayBotModelLabel({ ...bot.api, model }),
+      displayLabel: displayBotModelLabel({ ...bot.api, model }, locale),
       source: "project",
     };
   }
@@ -318,7 +325,7 @@ export function resolveEffectiveBotModel(
     isDirect(bot.api.provider) && isDirectModelDefault(bot.api.model) ? "" : bot.api.model.trim();
   return {
     model: fallbackModel,
-    displayLabel: displayBotModelLabel({ ...bot.api, model: fallbackModel }),
+    displayLabel: displayBotModelLabel({ ...bot.api, model: fallbackModel }, locale),
     source: "bot",
   };
 }

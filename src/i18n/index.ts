@@ -1,6 +1,6 @@
 import { computed, ref } from "vue";
 import type { UiLocale } from "@/types/workbench";
-import { translate, type I18nKey } from "./core";
+import { displayGroupName as formatGroupName, translate, type I18nKey } from "./core";
 
 export type { I18nKey };
 
@@ -17,10 +17,15 @@ export function t(key: I18nKey, params?: Record<string, string | number>): strin
   return translate(currentLocale.value, key, params);
 }
 
+export function displayGroupName(group: { id?: string; name?: string } | null | undefined): string {
+  return formatGroupName(group, currentLocale.value);
+}
+
 export function useI18n() {
   return {
     locale: computed(() => currentLocale.value),
     t,
+    displayGroupName,
     setLocale,
   };
 }

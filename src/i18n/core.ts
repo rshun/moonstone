@@ -23,3 +23,17 @@ export function translate(
   }
   return text;
 }
+
+const DEFAULT_GROUP_BUILTIN_NAMES = new Set(["", "群聊", "默认群组", "Group Chats"]);
+
+export function displayGroupName(
+  group: { id?: string; name?: string } | null | undefined,
+  locale: UiLocale = "zh-CN",
+): string {
+  const raw = (group?.name || "").trim();
+  if (!group) return translate(locale, "sidebar.groupChats");
+  if (group.id === "default" && DEFAULT_GROUP_BUILTIN_NAMES.has(raw)) {
+    return translate(locale, "sidebar.groupChats");
+  }
+  return raw || translate(locale, "sidebar.groupChats");
+}

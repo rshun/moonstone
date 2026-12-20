@@ -10,7 +10,7 @@ const props = defineProps<{ open: boolean; editingGroup?: DefaultGroupConfig | n
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const store = useWorkbenchStore();
-const { t } = useI18n();
+const { t, locale, displayGroupName } = useI18n();
 const groupName = ref("");
 const selectedBotIds = ref<string[]>([]);
 const confirmingDelete = ref(false);
@@ -25,7 +25,7 @@ watch(
     confirmingDelete.value = false;
     const validIds = new Set(store.bots.map((b) => b.id));
     if (props.editingGroup) {
-      groupName.value = props.editingGroup.name;
+      groupName.value = displayGroupName(props.editingGroup);
       selectedBotIds.value = props.editingGroup.botIds.filter((id) => validIds.has(id));
     } else {
       groupName.value = "";
@@ -85,7 +85,7 @@ async function handleDeleteGroup(): Promise<void> {
           {{
             isCreating
               ? t("groupModal.createTitle")
-              : t("groupModal.title", { name: targetGroup.name })
+              : t("groupModal.title", { name: displayGroupName(targetGroup) })
           }}
         </h3>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
@@ -114,7 +114,7 @@ async function handleDeleteGroup(): Promise<void> {
                 @change="toggleBot(bot.id)"
               />
               <span><BotAvatar :bot-id="bot.id" /> {{ bot.name }}</span>
-              <span v-if="bot.api" class="mf-muted">{{ displayBotModeLabel(bot.api) }} · @{{ bot.api.handle }}</span>
+              <span v-if="bot.api" class="mf-muted">{{ displayBotModeLabel(bot.api, locale) }} · @{{ bot.api.handle }}</span>
               <span v-else class="mf-muted">
                 (:{{ bot.port }} · {{ store.botRuntime[bot.id]?.status === "online" ? t("sidebar.botOnline") : t("sidebar.botOffline") }})
               </span>

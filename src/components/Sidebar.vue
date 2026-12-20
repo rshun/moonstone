@@ -28,7 +28,7 @@ const emit = defineEmits<{
 }>();
 
 const store = useWorkbenchStore();
-const { t } = useI18n();
+const { t, locale, displayGroupName } = useI18n();
 const scanningBots = ref(false);
 const showArchivedProjects = ref<Record<string, boolean>>({});
 const foldedBots = ref<Record<string, boolean>>({});
@@ -498,7 +498,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
           <div class="mf-bot-info">
             <div class="mf-bot-name-row">
               <span class="mf-bot-name">{{ bot.name }}</span>
-              <span class="mf-bot-port">{{ bot.api ? displayBotModeLabel(bot.api) : ":" + bot.port }}</span>
+              <span class="mf-bot-port">{{ bot.api ? displayBotModeLabel(bot.api, locale) : ":" + bot.port }}</span>
             </div>
             <div class="mf-bot-sub" :title="botStatusLabel(bot.id)">{{ botStatusLabel(bot.id) }}</div>
           </div>
@@ -551,7 +551,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
         <span v-if="bot" class="mf-group-name">{{ t("sidebar.privateProjects") }}</span>
         <span v-else-if="grp" class="mf-group-title">
           <span class="mf-section-chevron">{{ store.isGroupFolded(grp.id) ? "▸" : "▾" }}</span>
-          <span class="mf-group-name" :title="grp.name">👥 {{ grp.name }}</span>
+          <span class="mf-group-name" :title="displayGroupName(grp)">👥 {{ displayGroupName(grp) }}</span>
           <span v-if="store.isGroupFolded(grp.id) && groupUnreadCount(grp.id) > 0" class="mf-unread-pill">
             {{ groupUnreadCount(grp.id) }}
           </span>
@@ -1136,7 +1136,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
         </template>
 
         <template v-else-if="contextMenu.kind === 'group'">
-          <div class="mf-context-menu-head">👥 {{ contextMenu.group.name }}</div>
+          <div class="mf-context-menu-head">👥 {{ displayGroupName(contextMenu.group) }}</div>
           <button
             type="button"
             class="mf-context-menu-item"
@@ -1144,7 +1144,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               emit('open-preset-modal', {
                 scope: 'group',
                 groupId: contextMenu.group.id,
-                title: contextMenu.group.name,
+                title: displayGroupName(contextMenu.group),
               });
               closeContextMenu();
             "
@@ -1259,7 +1259,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
             <span>
               {{
                 confirmingDeleteGroupId === contextMenu.group.id
-                  ? t("sidebar.menu.groupDeleteConfirm", { name: contextMenu.group.name })
+                  ? t("sidebar.menu.groupDeleteConfirm", { name: displayGroupName(contextMenu.group) })
                   : t("sidebar.menu.groupDelete")
               }}
             </span>
