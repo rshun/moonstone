@@ -5,20 +5,27 @@ import { stripTypeScriptTypes } from "node:module";
 import {
   acknowledgeSyncOutbox,
   applySyncPatch,
+  buildSyncOpsFileName,
   syncOutboxForSpace,
   buildSyncStateSnapshot,
   computeSyncSpaceKey,
   decodeRemoteOpsWithWatermarks,
   decryptSyncEnvelope,
+  detectRemoteEncryptionRequirement,
   encodeSyncPayloadForWrite,
   encryptSyncEnvelope,
   isEncryptedSyncEnvelope,
+  isSuppressedByDeletionTombstone,
   mergeSyncMessages,
   mergeSyncStates,
+  nextE2eeKeyEpochOnPassphraseSave,
   normalizeCloudSyncDir,
+  normalizeE2eeKeyEpoch,
   prepareSyncOutboxBatch,
+  reconcileConcurrentMessageUpdate,
   resolveSyncConfigUpdate,
   sanitizeMessageForSync,
+  shouldPausePlaintextUpload,
   SyncEpochAbortedError,
 } from "../src/services/syncEngine.ts";
 
@@ -748,4 +755,233 @@ test("journal owns new operations and stale snapshots cannot redirect them", asy
   journal.length = 0;
   await restore(snapshot);
   assert.deepEqual(env.syncOutboxes.get("/A"), [old]);
+});
+
+test("P1-01: detectRemoteEncryptionRequirement identifies encrypted spaces and blocks plaintext upload", async () => {
+  const plainPull = {
+    peerStates: [{ deviceId: "mac-a", payload: JSON.stringify({ projects: [], requirements: [] }) }],
+    remoteOps: [],
+    remoteOpEntries: [],
+  };
+  assert.equal(detectRemoteEncryptionRequirement(plainPull), false);
+
+  const encState = await encryptSyncEnvelope(JSON.stringify({ projects: [], requirements: [] }), "pw-a");
+  assert.equal(
+    detectRemoteEncryptionRequirement({
+      peerStates: [{ deviceId: "mac-a", payload: encState }],
+      remoteOps: [],
+      remoteOpEntries: [],
+    }),
+    true,
+  );
+
+  const encOp = await encryptSyncEnvelope(JSON.stringify({ schema: "moonstone.sync_op.v1", op: "delete_message" }), "pw-a");
+  assert.equal(
+    detectRemoteEncryptionRequirement({
+      peerStates: [],
+      remoteOps: [],
+      remoteOpEntries: [{ watermarkKey: "mac-a/ops-2026-12.jsonl", nextOffset: 100, rawLine: encOp }],
+    }),
+    true,
+  );
+
+  const wbSrc = fs.readFileSync(new URL("../src/stores/workbench.ts", import.meta.url), "utf8");
+  assert.match(wbSrc, /const uploadGuard = shouldPausePlaintextUpload\(/);
+  assert.match(wbSrc, /if \(uploadGuard\.blocked\)/);
+
+  // Round-5 P1-03: fail-closed on manifest e2eeRequired, unreadable remote, and remembered space E2EE
+  assert.equal(
+    shouldPausePlaintextUpload({
+      pull: { peerStates: [], remoteOps: [], remoteOpEntries: [], e2eeRequired: true },
+      snapshotE2ee: false,
+      passphrase: "",
+      spaceE2eeRequired: false,
+    }).blocked,
+    true,
+  );
+  assert.equal(
+    shouldPausePlaintextUpload({
+      pull: { peerStates: [], remoteOps: [], remoteOpEntries: [], hasUnreadableRemote: true },
+      snapshotE2ee: false,
+      passphrase: "",
+      spaceE2eeRequired: false,
+    }).blocked,
+    true,
+  );
+  assert.equal(
+    shouldPausePlaintextUpload({
+      pull: plainPull,
+      snapshotE2ee: false,
+      passphrase: "",
+      spaceE2eeRequired: true,
+    }).blocked,
+    true,
+  );
+  assert.equal(
+    shouldPausePlaintextUpload({
+      pull: plainPull,
+      snapshotE2ee: false,
+      passphrase: "",
+      spaceE2eeRequired: false,
+    }).blocked,
+    false,
+  );
+});
+
+test("P1-02: cross-device clock skew never drops deferred patches when base message arrives", () => {
+  const msg = {
+    id: "m_skew",
+    chatId: "chat_skew",
+    sender: "user",
+    senderName: "Me",
+    text: "hello",
+    createdAt: "2026-12-20T10:02:00.000Z",
+    seqId: 1,
+  };
+  // Patch created on a peer whose clock is 1 minute behind (10:01 < 10:02)
+  const skewedPatch = {
+    schema: "moonstone.sync_op.v1",
+    opId: "op_patch_skew",
+    deviceId: "mac-b",
+    createdAt: "2026-12-20T10:01:00.000Z",
+    op: "patch_message",
+    chatId: "chat_skew",
+    targetId: "m_skew",
+    patch: { updatedAt: "2026-12-20T10:01:00.000Z", excludeFromContext: true },
+  };
+  const baseUpsert = {
+    schema: "moonstone.sync_op.v1",
+    opId: "op_upsert_skew",
+    deviceId: "win-a",
+    createdAt: "2026-12-20T10:02:00.000Z",
+    op: "upsert_message",
+    chatId: "chat_skew",
+    targetId: "m_skew",
+    message: msg,
+  };
+
+  // Sync 1: only patch arrives -> stays deferred
+  const first = mergeSyncMessages({
+    messagesByChat: {},
+    remoteOps: [skewedPatch],
+    deletedMessageTombstones: {},
+    bots: [],
+  });
+  assert.equal(first.deferredPatches.length, 1);
+
+  // Sync 2: base message arrives alongside deferred patch -> patch MUST be applied, NOT dropped
+  const second = mergeSyncMessages({
+    messagesByChat: first.messagesByChat,
+    remoteOps: [...first.deferredPatches, baseUpsert],
+    deletedMessageTombstones: first.deletedMessageTombstones,
+    bots: [],
+  });
+  assert.equal(second.deferredPatches.length, 0);
+  assert.equal(second.messagesByChat.chat_skew[0].excludeFromContext, true);
+  assert.equal(second.upsertedMessages[0].excludeFromContext, true);
+});
+
+test("P1-03: reconcileConcurrentMessageUpdate preserves local edits made during async SQLite persistence", () => {
+  const base = {
+    id: "m_conc",
+    chatId: "chat_conc",
+    sender: "bot",
+    senderName: "Bot",
+    text: "answer",
+    createdAt: "2026-12-20T10:00:00.000Z",
+    seqId: 1,
+  };
+  // Remote merge computed at T2 (pinned=true)
+  const remoteMerged = applySyncPatch(base, { updatedAt: "2026-12-20T10:01:00.000Z", pinned: true }, "op_remote_pin");
+  // Local user edit applied at T4 while SQLite write was awaiting (excludeFromContext=true)
+  const liveLocal = applySyncPatch(base, { updatedAt: "2026-12-20T10:02:00.000Z", excludeFromContext: true }, "op_local_excl");
+
+  const reconciled = reconcileConcurrentMessageUpdate(liveLocal, remoteMerged);
+  assert.equal(reconciled.pinned, true);
+  assert.equal(reconciled.excludeFromContext, true);
+  assert.equal(reconciled.updatedAt, "2026-12-20T10:02:00.000Z");
+
+  // Round-5 P1-02: concurrent local deletion tombstone suppresses stale merged row resurrection
+  const deletedTombstones = { m_conc: "2026-12-20T10:03:00.000Z" };
+  assert.equal(isSuppressedByDeletionTombstone(remoteMerged, deletedTombstones), true);
+  assert.equal(isSuppressedByDeletionTombstone(reconciled, deletedTombstones), true);
+  assert.equal(isSuppressedByDeletionTombstone(remoteMerged, { m_conc: "2026-12-20T09:59:00.000Z" }), false);
+
+  const wbSrc = fs.readFileSync(new URL("../src/stores/workbench.ts", import.meta.url), "utf8");
+  assert.match(wbSrc, /if \(isSuppressedByDeletionTombstone\(candidate, deletedMessageTombstones\)\) \{\s*await deletePersistedMessagesByIds/);
+  assert.match(wbSrc, /!isSuppressedByDeletionTombstone\(nextRow, deletedMessageTombstones\)/);
+});
+
+test("P2-01: rotated E2EE key epoch writes separate ops file so new devices are not blocked by old passphrase logs", async () => {
+  assert.equal(buildSyncOpsFileName("2026-12"), "ops-2026-12.jsonl");
+  assert.equal(buildSyncOpsFileName("2026-12", 0), "ops-2026-12.jsonl");
+  assert.equal(buildSyncOpsFileName("2026-12", 1), "ops-2026-12-k1.jsonl");
+  assert.equal(buildSyncOpsFileName("2026-12", 3), "ops-2026-12-k3.jsonl");
+
+  const oldOp = {
+    schema: "moonstone.sync_op.v1",
+    opId: "op_old_key",
+    deviceId: "mac-a",
+    createdAt: "2026-12-20T09:00:00.000Z",
+    op: "delete_message",
+    targetId: "m_old",
+  };
+  const newOp = {
+    schema: "moonstone.sync_op.v1",
+    opId: "op_new_key",
+    deviceId: "mac-a",
+    createdAt: "2026-12-20T10:00:00.000Z",
+    op: "delete_message",
+    targetId: "m_new",
+  };
+  const oldLine = await encryptSyncEnvelope(JSON.stringify(oldOp), "old-passphrase");
+  const newLine = await encryptSyncEnvelope(JSON.stringify(newOp), "new-passphrase");
+
+  const oldFileKey = `mac-a/${buildSyncOpsFileName("2026-12", 0)}`;
+  const newFileKey = `mac-a/${buildSyncOpsFileName("2026-12", 1)}`;
+
+  const decoded = await decodeRemoteOpsWithWatermarks({
+    initialWatermarks: {},
+    passphrase: "new-passphrase",
+    pull: {
+      remoteOps: [oldLine, newLine],
+      remoteOpEntries: [
+        { watermarkKey: oldFileKey, nextOffset: oldLine.length + 1, rawLine: oldLine },
+        { watermarkKey: newFileKey, nextOffset: newLine.length + 1, rawLine: newLine },
+      ],
+      newWatermarks: {
+        [oldFileKey]: oldLine.length + 1,
+        [newFileKey]: newLine.length + 1,
+      },
+    },
+  });
+
+  // Old passphrase file is blocked without losing its watermark, while new key-epoch file succeeds!
+  assert.deepEqual(decoded.blockedFiles, [oldFileKey]);
+  assert.equal(decoded.confirmedWatermarks[oldFileKey], undefined);
+  assert.equal(decoded.confirmedWatermarks[newFileKey], newLine.length + 1);
+  assert.equal(decoded.decodedOps.length, 1);
+  assert.equal(decoded.decodedOps[0].opId, "op_new_key");
+
+  // Round-5 P1-01 & P2-01: first-time E2EE keeps epoch 0 (v0.9.9 compatible), rotation increments,
+  // and restart restore preserves e2eeKeyEpoch without falling back or reusing old segments.
+  const epochFirst = nextE2eeKeyEpochOnPassphraseSave(undefined, false);
+  assert.equal(epochFirst, 0);
+  assert.equal(buildSyncOpsFileName("2026-12", epochFirst), "ops-2026-12.jsonl");
+
+  const epochRotated1 = nextE2eeKeyEpochOnPassphraseSave(epochFirst, true);
+  assert.equal(epochRotated1, 1);
+  assert.equal(buildSyncOpsFileName("2026-12", epochRotated1), "ops-2026-12-k1.jsonl");
+
+  // Simulated restart restore preserves epoch=1, and rotating again moves to k2 (never reuses k1)
+  const restoredEpoch = normalizeE2eeKeyEpoch(epochRotated1);
+  assert.equal(restoredEpoch, 1);
+  assert.equal(buildSyncOpsFileName("2026-12", restoredEpoch), "ops-2026-12-k1.jsonl");
+  const epochRotated2 = nextE2eeKeyEpochOnPassphraseSave(restoredEpoch, true);
+  assert.equal(epochRotated2, 2);
+  assert.equal(buildSyncOpsFileName("2026-12", epochRotated2), "ops-2026-12-k2.jsonl");
+
+  const wbSrc = fs.readFileSync(new URL("../src/stores/workbench.ts", import.meta.url), "utf8");
+  assert.match(wbSrc, /e2eeKeyEpoch:\s*normalizeE2eeKeyEpoch\(loaded\.syncConfig\.e2eeKeyEpoch\)/);
+  assert.match(wbSrc, /e2eeRequiredByDir:/);
 });
