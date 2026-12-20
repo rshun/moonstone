@@ -263,8 +263,12 @@ watch(
 );
 
 watch(() => store.activeChatId, (id, previous) => {
+  const prevExists =
+    Boolean(previous) &&
+    (previous.startsWith("dm:") || store.requirements.some((r) => r.chatId === previous));
   if (
     previous &&
+    prevExists &&
     (inputText.value ||
       stagedFiles.value.length ||
       stagedProjectFiles.value.length ||
@@ -276,6 +280,8 @@ watch(() => store.activeChatId, (id, previous) => {
       projectFiles: stagedProjectFiles.value,
       skillNames: selectedSkillNames.value,
     });
+  } else if (previous) {
+    drafts.delete(previous);
   }
   const draft = drafts.get(id);
   drafts.delete(id);

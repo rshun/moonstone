@@ -95,7 +95,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "sidebar.hasUpdateTooltip": "New version v{ver} available. Click to review and update",
   "sidebar.reconnectAll": "Reconnect all Bots",
   "sidebar.privateChats": "Direct Bots",
-  "sidebar.foldPrivateTitle": "Click to expand or collapse all direct Bots",
+  "sidebar.foldPrivateTitle": "Click to toggle direct Bots; right-click for wizard & local scan menu",
   "sidebar.scanLocalBots": "Scan Local",
   "sidebar.scanning": "Scanning…",
   "sidebar.scanLocalBotsTitle": "Scan local AgentBot instances (sync ports and tokens)",

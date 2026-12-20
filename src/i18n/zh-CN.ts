@@ -93,7 +93,7 @@ export const zhCN = {
   "sidebar.hasUpdateTooltip": "发现新版本 v{ver}，点击查看详情并一键自动更新",
   "sidebar.reconnectAll": "手动同步重连所有 Bot",
   "sidebar.privateChats": "私聊 Bots",
-  "sidebar.foldPrivateTitle": "点击折叠或展开所有 Bot 私聊",
+  "sidebar.foldPrivateTitle": "左击展开/收起私聊 Bots，右击打开向导与扫描本机菜单",
   "sidebar.scanLocalBots": "扫描本机",
   "sidebar.scanning": "扫描中…",
   "sidebar.scanLocalBotsTitle": "扫描本机 AgentBot 实例清单（自动同步端口与 Token）",

@@ -6,6 +6,7 @@ mod mcp_toml;
 mod migration;
 mod project_files;
 mod secrets;
+mod single_instance;
 mod storage;
 mod sync;
 mod updater;
@@ -54,6 +55,7 @@ pub(crate) struct AppState {
     pub(crate) data_dir: PathBuf,
     close_to_tray: AtomicBool,
     active_global_shortcut: Mutex<Option<String>>,
+    _single_instance: single_instance::SingleInstanceGuard,
 }
 
 fn normalize_shortcut_input(raw: Option<&str>) -> Result<Option<String>, String> {
@@ -693,6 +695,26 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .map_err(|e| format!("resolve app_data_dir: {e}"))?;
+            let wakeup_handle = app.handle().clone();
+            let single_instance_guard = match single_instance::acquire_or_notify(&data_dir, move || {
+                #[cfg(desktop)]
+                show_main_window(&wakeup_handle);
+            }) {
+                Ok(single_instance::SingleInstanceOutcome::Primary(guard)) => guard,
+                Ok(single_instance::SingleInstanceOutcome::AlreadyRunning { notified_existing }) => {
+                    if !notified_existing {
+                        eprintln!("moonstone: another instance is already running (wakeup listener unreachable)");
+                    }
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.hide();
+                    }
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    eprintln!("moonstone single-instance lock error: {err}");
+                    return Err(err.into());
+                }
+            };
             let cache_dir = app
                 .path()
                 .app_cache_dir()
@@ -750,6 +772,7 @@ pub fn run() {
                 data_dir,
                 close_to_tray: AtomicBool::new(false),
                 active_global_shortcut: Mutex::new(None),
+                _single_instance: single_instance_guard,
             });
             #[cfg(desktop)]
             setup_system_tray(app.handle());

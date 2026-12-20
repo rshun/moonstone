@@ -445,7 +445,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.0.0");
+  const appVersion = ref<string>("1.0.1");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1308,7 +1308,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("1.0.0").then((ver) => {
+    void getAppVersionNative("1.0.1").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -6362,13 +6362,29 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     await deletePersistedMessagesForChat(req.chatId);
 
+    if (pendingExternalSend.value?.chatId === req.chatId) {
+      pendingExternalSend.value = null;
+    }
+    if (meetingReportModalState.value?.chatId === req.chatId) {
+      meetingReportModalState.value = null;
+    }
+    if (judgeModalState.value?.chatId === req.chatId) {
+      judgeModalState.value = null;
+    }
+
     if (
       activeTarget.value?.kind === "requirement" &&
       activeTarget.value.requirementId === requirementId
     ) {
-      const sibling = requirements.value.find((r) => r.projectId === req.projectId);
-      if (sibling) await selectRequirement(sibling.id);
-      else await selectProjectHome(req.groupId);
+      if (!req.groupId.startsWith("dm:") && groups.value.some((g) => g.id === req.groupId)) {
+        activeGroupScope.value = req.groupId;
+      }
+      resetAiFilter();
+      exitMessageSelectMode();
+      activeTarget.value = null;
+      replyDraft.value = null;
+      lockConflictNotice.value = null;
+      highlightedMessageId.value = null;
     }
 
     await saveState();
