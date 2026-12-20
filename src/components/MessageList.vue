@@ -149,12 +149,18 @@ async function copyDocContent(key: string, content: string): Promise<void> {
   }
 }
 
-const isFilterActive = computed(() => store.aiFilterBotIds.length > 0);
+const isFilterActive = computed(
+  () => store.aiFilterOnlyReports || store.aiFilterBotIds.length > 0,
+);
 const isGroupView = computed(
   () => !store.isPrivate && store.activeTarget?.kind === "requirement",
 );
 const isCompareGridMode = computed(
-  () => isGroupView.value && store.isCompareViewActive(store.activeChatId) && !store.isSelectingMessages,
+  () =>
+    isGroupView.value &&
+    store.isCompareViewActive(store.activeChatId) &&
+    !store.isSelectingMessages &&
+    !store.aiFilterOnlyReports,
 );
 const groupBotColorMap = computed(() => resolveGroupBotColors(store.bots));
 
@@ -173,6 +179,7 @@ function groupTintStyle(
 const filteredMessages = computed(() =>
   filterChatMessagesByBots(store.activeMessages, store.aiFilterBotIds, {
     includeUser: store.aiFilterIncludeUser,
+    onlyReports: store.aiFilterOnlyReports,
   }),
 );
 const totalMessages = computed(() => filteredMessages.value.length);
@@ -509,7 +516,8 @@ watch(
 );
 
 watch(
-  () => [store.aiFilterBotIds.join(","), store.aiFilterIncludeUser] as const,
+  () =>
+    [store.aiFilterBotIds.join(","), store.aiFilterIncludeUser, store.aiFilterOnlyReports] as const,
   async () => {
     pruneHiddenSelection();
     syncWindowToBottom();
@@ -814,8 +822,12 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-else-if="renderedMessages.length === 0 && store.activeProgressList.length === 0 && isFilterActive" class="mf-empty-chat">
-      <div class="mf-empty-title">{{ t("msg.filterEmptyTitle") }}</div>
-      <div class="mf-empty-sub">{{ t("msg.filterEmptySub") }}</div>
+      <div class="mf-empty-title">
+        {{ store.aiFilterOnlyReports ? t("msg.filterReportsEmptyTitle") : t("msg.filterEmptyTitle") }}
+      </div>
+      <div class="mf-empty-sub">
+        {{ store.aiFilterOnlyReports ? t("msg.filterReportsEmptySub") : t("msg.filterEmptySub") }}
+      </div>
       <button type="button" class="mf-btn primary" @click="resetAiFilter">{{ t("msg.showAllMessages") }}</button>
     </div>
 

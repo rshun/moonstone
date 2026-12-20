@@ -669,11 +669,18 @@ export function resolveOrderedTargetBots<T extends { id: string }>(
   return ordered;
 }
 
+export function isMeetingReportMessage(msg: ChatMessage): boolean {
+  return msg.kind === "context_divider" && Boolean(msg.summary?.trim());
+}
+
 export function filterChatMessagesByBots(
   messages: readonly ChatMessage[],
   selectedBotIds: readonly string[],
-  opts?: { includeUser?: boolean },
+  opts?: { includeUser?: boolean; onlyReports?: boolean },
 ): ChatMessage[] {
+  if (opts?.onlyReports) {
+    return messages.filter((msg) => isMeetingReportMessage(msg));
+  }
   if (selectedBotIds.length === 0) {
     return [...messages];
   }

@@ -46,7 +46,7 @@ async function handleConfirm(): Promise<void> {
 <template>
   <div
     v-if="pending"
-    class="mf-modal-backdrop"
+    class="mf-modal-backdrop mf-modal-backdrop-confirm"
     @click.self="store.cancelPendingExternalSend()"
   >
     <div class="mf-modal">

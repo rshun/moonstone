@@ -2825,6 +2825,10 @@ select {
   z-index: 50;
 }
 
+.mf-modal-backdrop-confirm {
+  z-index: 70;
+}
+
 .mf-modal {
   width: 470px;
   max-width: 92vw;
