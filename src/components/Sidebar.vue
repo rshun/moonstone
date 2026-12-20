@@ -52,7 +52,8 @@ const renameReqTitle = ref("");
 
 type SidebarContextMenuState =
   | { kind: "topic"; x: number; y: number; req: RequirementItem; isPrivate: boolean }
-  | { kind: "group"; x: number; y: number; group: DefaultGroupConfig };
+  | { kind: "group"; x: number; y: number; group: DefaultGroupConfig }
+  | { kind: "private-bots"; x: number; y: number };
 
 const contextMenu = ref<SidebarContextMenuState | null>(null);
 const contextMenuRef = ref<HTMLElement | null>(null);
@@ -76,6 +77,12 @@ function openGroupContextMenu(ev: MouseEvent, grp: DefaultGroupConfig): void {
   const pos = clampMenuCoords(ev.clientX, ev.clientY);
   confirmingDeleteGroupId.value = null;
   contextMenu.value = { kind: "group", x: pos.x, y: pos.y, group: grp };
+}
+
+function openPrivateBotsContextMenu(ev: MouseEvent): void {
+  const pos = clampMenuCoords(ev.clientX, ev.clientY);
+  confirmingDeleteGroupId.value = null;
+  contextMenu.value = { kind: "private-bots", x: pos.x, y: pos.y };
 }
 
 function closeContextMenu(): void {
@@ -445,7 +452,11 @@ function statusBadgeLabel(status: RequirementStatus): string {
 
     <!-- Section 1: Direct Bot Instances (1-on-1 isolated DM & Auto-Discovery) -->
     <div class="mf-section mf-section-grow">
-      <div class="mf-section-header">
+      <div
+        class="mf-section-header"
+        :title="t('sidebar.foldPrivateTitle')"
+        @contextmenu.prevent="openPrivateBotsContextMenu($event)"
+      >
         <button
           type="button"
           class="mf-section-collapse-toggle"
@@ -461,23 +472,6 @@ function statusBadgeLabel(status: RequirementStatus): string {
           </span>
         </button>
         <div class="mf-header-actions">
-          <button
-            type="button"
-            class="mf-mini-btn"
-            :title="t('onboard.sidebarBtnTitle')"
-            @click="store.openOnboardingWizard()"
-          >
-            {{ t("onboard.sidebarBtn") }}
-          </button>
-          <button
-            type="button"
-            class="mf-mini-btn"
-            :disabled="scanningBots"
-            :title="t('sidebar.scanLocalBotsTitle')"
-            @click="handleScanLocalBots"
-          >
-            {{ scanningBots ? t("sidebar.scanning") : `🔍 ${t("sidebar.scanLocalBots")}` }}
-          </button>
           <button type="button" class="mf-mini-btn" @click="emit('open-bot-modal')">{{ t("sidebar.addBtn") }}</button>
         </div>
       </div>
@@ -593,24 +587,6 @@ function statusBadgeLabel(status: RequirementStatus): string {
       </div>
 
       <div v-if="bot || (grp && !store.isGroupFolded(grp.id))" class="mf-tree">
-        <div v-if="!bot" class="mf-project-import-bar">
-          <button
-            type="button"
-            class="mf-mini-btn"
-            :title="t('sidebar.scanProjectsTitle')"
-            @click="openInScope(scope, 'import', undefined, 'scan')"
-          >
-            {{ t("sidebar.scanProjectsBtn") }}
-          </button>
-          <button
-            type="button"
-            class="mf-mini-btn"
-            :title="t('sidebar.importBundleTitle')"
-            @click="openInScope(scope, 'import', undefined, 'bundle')"
-          >
-            {{ t("sidebar.importBundleBtn") }}
-          </button>
-        </div>
         <div v-for="proj in projects" :key="proj.id" class="mf-project-node">
           <div
             class="mf-project-header"
@@ -1132,7 +1108,34 @@ function statusBadgeLabel(status: RequirementStatus): string {
           </button>
         </template>
 
-        <template v-else>
+        <template v-else-if="contextMenu.kind === 'private-bots'">
+          <div class="mf-context-menu-head">{{ t("sidebar.privateChats") }}</div>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            :title="t('onboard.sidebarBtnTitle')"
+            @click="
+              store.openOnboardingWizard();
+              closeContextMenu();
+            "
+          >
+            <span>{{ t("onboard.sidebarBtn") }}</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            :disabled="scanningBots"
+            :title="t('sidebar.scanLocalBotsTitle')"
+            @click="
+              void handleScanLocalBots();
+              closeContextMenu();
+            "
+          >
+            <span>{{ scanningBots ? t("sidebar.scanning") : `🔍 ${t("sidebar.scanLocalBots")}` }}</span>
+          </button>
+        </template>
+
+        <template v-else-if="contextMenu.kind === 'group'">
           <div class="mf-context-menu-head">👥 {{ contextMenu.group.name }}</div>
           <button
             type="button"
