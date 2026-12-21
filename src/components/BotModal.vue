@@ -617,13 +617,6 @@ async function handleDelete(): Promise<void> {
                 <span>{{ avatar.trim() || "🤖" }}</span>
                 <span class="mf-avatar-pick-caret">▾</span>
               </button>
-              <input
-                v-model="avatar"
-                type="text"
-                class="mf-input mf-avatar-input"
-                maxlength="4"
-                placeholder="🤖"
-              />
             </div>
           </div>
           <div class="mf-field">

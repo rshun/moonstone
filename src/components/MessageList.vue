@@ -62,6 +62,44 @@ const collapsedReports = ref<Record<string, boolean>>({});
 const editingReportId = ref<string | null>(null);
 const editingReportDraft = ref("");
 const pinnedBarExpanded = ref(false);
+const reportContextMenu = ref<{ x: number; y: number; msg: ChatMessage } | null>(null);
+const reportContextMenuRef = ref<HTMLElement | null>(null);
+
+function clampReportMenuCoords(x: number, y: number): { x: number; y: number } {
+  if (typeof window === "undefined") return { x, y };
+  return {
+    x: Math.max(8, Math.min(x, window.innerWidth - 220)),
+    y: Math.max(8, Math.min(y, window.innerHeight - 280)),
+  };
+}
+
+function openReportContextMenu(ev: MouseEvent, msg: ChatMessage): void {
+  const target = ev.target as HTMLElement | null;
+  if (editingReportId.value === msg.id && target?.closest("textarea, input")) {
+    return;
+  }
+  ev.preventDefault();
+  ev.stopPropagation();
+  const pos = clampReportMenuCoords(ev.clientX, ev.clientY);
+  reportContextMenu.value = { x: pos.x, y: pos.y, msg };
+}
+
+function closeReportContextMenu(): void {
+  reportContextMenu.value = null;
+}
+
+function handleGlobalReportMenuMouseDown(ev: MouseEvent): void {
+  if (!reportContextMenu.value) return;
+  const el = reportContextMenuRef.value;
+  if (el && ev.target instanceof Node && el.contains(ev.target)) return;
+  closeReportContextMenu();
+}
+
+function handleGlobalReportMenuKeydown(ev: KeyboardEvent): void {
+  if (ev.key === "Escape" && reportContextMenu.value) {
+    closeReportContextMenu();
+  }
+}
 
 const pinnedMessages = computed(() =>
   store.activeMessages.filter((m) => Boolean(m.pinned) && m.kind !== "context_divider"),
@@ -381,6 +419,9 @@ function scheduleRichHydrate(): void {
 }
 
 function handleScroll(): void {
+  if (reportContextMenu.value) {
+    closeReportContextMenu();
+  }
   const el = containerRef.value;
   if (!el) return;
   updateScrollIndicators();
@@ -510,6 +551,7 @@ function handleSwitchBotRegenerate(msgId: string, ev: Event): void {
 watch(
   () => store.activeChatId,
   async () => {
+    closeReportContextMenu();
     batchConfirmKind.value = null;
     singleDeleteConfirmId.value = null;
     lastSelectedAnchorId.value = null;
@@ -608,6 +650,8 @@ watch(
 );
 
 onMounted(() => {
+  document.addEventListener("mousedown", handleGlobalReportMenuMouseDown);
+  document.addEventListener("keydown", handleGlobalReportMenuKeydown);
   syncWindowToBottom();
   void nextTick(() => {
     scrollToBottom(true);
@@ -631,6 +675,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  document.removeEventListener("mousedown", handleGlobalReportMenuMouseDown);
+  document.removeEventListener("keydown", handleGlobalReportMenuKeydown);
   if (tickTimer !== null) window.clearInterval(tickTimer);
   if (scrollRafId !== null) window.cancelAnimationFrame(scrollRafId);
   if (hydrateRafId !== null) window.cancelAnimationFrame(hydrateRafId);
@@ -1004,7 +1050,12 @@ onBeforeUnmount(() => {
       @click="handleMessageRowClick($event, msg)"
     >
       <template v-if="msg.kind === 'context_divider'">
-        <div v-if="msg.summary?.trim()" class="mf-report-card" @click.stop>
+        <div
+          v-if="msg.summary?.trim()"
+          class="mf-report-card"
+          @click.stop
+          @contextmenu="openReportContextMenu($event, msg)"
+        >
           <div class="mf-report-card-head">
             <div class="mf-report-card-title">
               <span>{{ msg.summaryMode === "compact" ? "🗜" : "📋" }}</span>
@@ -1481,4 +1532,101 @@ onBeforeUnmount(() => {
     </button>
   </div>
   </div>
+
+  <Teleport to="body">
+    <div
+      v-if="reportContextMenu"
+      ref="reportContextMenuRef"
+      class="mf-context-menu"
+      :style="{ left: `${reportContextMenu.x}px`, top: `${reportContextMenu.y}px` }"
+      @click.stop
+      @contextmenu.prevent
+    >
+      <div class="mf-context-menu-head">
+        {{ reportContextMenu.msg.summaryMode === "compact" ? "🗜" : "📋" }}
+        {{ reportContextMenu.msg.text || t("composer.meetingReport") }}
+      </div>
+      <button
+        type="button"
+        class="mf-context-menu-item"
+        @click="
+          toggleReportCollapsed(reportContextMenu.msg.id);
+          closeReportContextMenu();
+        "
+      >
+        <span>{{ isReportCollapsed(reportContextMenu.msg.id) ? t("msg.expand") : t("msg.collapse") }}</span>
+      </button>
+      <button
+        type="button"
+        class="mf-context-menu-item"
+        :title="t('msg.toggleAnchorTitle')"
+        @click="
+          void store.toggleReportAnchor(reportContextMenu.msg.chatId, reportContextMenu.msg.id);
+          closeReportContextMenu();
+        "
+      >
+        <span>
+          {{ reportContextMenu.msg.useAsContextAnchor ? t("msg.unsetAnchor") : t("msg.setAnchor") }}
+        </span>
+      </button>
+      <div class="mf-context-menu-sep" />
+      <button
+        type="button"
+        class="mf-context-menu-item"
+        @click="
+          void copyReportSummary(reportContextMenu.msg.summary || '');
+          closeReportContextMenu();
+        "
+      >
+        <span>{{ t("msg.copyBtn") }}</span>
+      </button>
+      <button
+        type="button"
+        class="mf-context-menu-item"
+        @click="
+          void store.exportReportToMarkdown(reportContextMenu.msg);
+          closeReportContextMenu();
+        "
+      >
+        <span>📤 .md</span>
+      </button>
+      <button
+        type="button"
+        class="mf-context-menu-item"
+        :title="t('msg.appendToBgTitle')"
+        @click="
+          store.openAppendToProjectBg(reportContextMenu.msg.chatId, reportContextMenu.msg.summary || '');
+          closeReportContextMenu();
+        "
+      >
+        <span>{{ t("msg.appendToBg") }}</span>
+      </button>
+      <div class="mf-context-menu-sep" />
+      <button
+        type="button"
+        class="mf-context-menu-item"
+        :title="t('msg.editReportTitle')"
+        @click="
+          if (isReportCollapsed(reportContextMenu.msg.id)) {
+            toggleReportCollapsed(reportContextMenu.msg.id);
+          }
+          startEditReport(reportContextMenu.msg);
+          closeReportContextMenu();
+        "
+      >
+        <span>✏️ {{ t("common.edit") }}</span>
+      </button>
+      <button
+        type="button"
+        class="mf-context-menu-item danger"
+        :title="t('msg.deleteReportTitle')"
+        @click="
+          void confirmSingleDelete(reportContextMenu.msg.id);
+          closeReportContextMenu();
+        "
+      >
+        <span>🗑 {{ t("common.delete") }}</span>
+      </button>
+    </div>
+  </Teleport>
 </template>

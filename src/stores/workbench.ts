@@ -448,7 +448,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.0.6");
+  const appVersion = ref<string>("1.1.0");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1338,7 +1338,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("1.0.6").then((ver) => {
+    void getAppVersionNative("1.1.0").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1638,6 +1638,20 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     void syncRequirementContext(req.id);
     const proj = projects.value.find((p) => p.id === req.projectId);
     void refreshExtensions(proj?.workDir);
+  }
+
+  async function clearActiveTarget(scope?: string): Promise<void> {
+    if (scope && !scope.startsWith("dm:") && groups.value.some((g) => g.id === scope)) {
+      activeGroupScope.value = scope;
+    }
+    if (!activeTarget.value) return;
+    resetAiFilter();
+    exitMessageSelectMode();
+    activeTarget.value = null;
+    replyDraft.value = null;
+    lockConflictNotice.value = null;
+    highlightedMessageId.value = null;
+    await saveState();
   }
 
   async function selectProjectHome(scope: string): Promise<void> {
@@ -7038,6 +7052,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     projectScope,
     scopedProjects,
     isPrivate,
+    clearActiveTarget,
     selectProjectHome,
     projectLocks,
     activeProjectForeignLock,
