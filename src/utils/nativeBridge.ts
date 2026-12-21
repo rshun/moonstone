@@ -880,7 +880,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "1.0.6"): Promise<string> {
+export async function getAppVersionNative(fallback = "1.1.0"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -892,7 +892,7 @@ export async function getAppVersionNative(fallback = "1.0.6"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "1.0.6"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "1.1.0"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }

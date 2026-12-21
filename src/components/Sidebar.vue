@@ -206,11 +206,12 @@ function privateUnread(botId: string): number {
   );
 }
 
-function handleProjectHeaderClick(projectId: string): void {
+function handleProjectHeaderClick(projectId: string, scope: string): void {
   toggleProjectCollapse(projectId);
   openProjectMenuId.value = null;
   confirmingDeleteProjId.value = null;
   iconPickerTarget.value = null;
+  void store.clearActiveTarget(scope);
 }
 
 function toggleProjectCollapse(projectId: string): void {
@@ -593,13 +594,12 @@ function statusBadgeLabel(status: RequirementStatus): string {
             class="mf-project-header"
             :class="{ 'menu-open': openProjectMenuId === proj.id }"
             :title="t('sidebar.projectHeaderTitle')"
-            @click="handleProjectHeaderClick(proj.id)"
+            @click="handleProjectHeaderClick(proj.id, scope)"
             @contextmenu.prevent="toggleProjectMenu(proj.id)"
           >
             <span
               class="mf-chevron"
               :title="t('sidebar.collapseTopics')"
-              @click.stop="toggleProjectCollapse(proj.id)"
             >
               {{ collapsedProjects[proj.id] ? "▸" : "▾" }}
             </span>
