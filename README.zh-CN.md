@@ -10,11 +10,11 @@
 
 > **[下载最新版本（Windows / macOS）](https://github.com/rshun/moonstone/releases/latest)** — 免注册账号、无第三方云端中转、无遥测上报。
 
-<!--
-### 界面预览与演示（补充截图/视频后取消注释即可）
+### 界面预览
 
 ![Moonstone 工作台总览](./docs/images/overview-zh.png)
 
+<!--
 演示视频（将 .mp4 直接拖入 GitHub 任意 Issue/PR 评论框上传后，把生成的链接贴在下方即可自动渲染播放器）：
 https://github.com/user-attachments/assets/your-demo-video-id
 -->

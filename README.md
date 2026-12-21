@@ -10,11 +10,11 @@
 
 > **[Download Latest Release (Windows & macOS)](https://github.com/rshun/moonstone/releases/latest)** — No account registration, no cloud relay, no telemetry.
 
-<!--
-### Preview & Demo (uncomment after adding media)
+### Preview
 
 ![Moonstone Workbench Overview](./docs/images/overview-en.png)
 
+<!--
 Demo video (drag-and-drop an .mp4 into a GitHub Issue/PR editor and paste the generated URL below):
 https://github.com/user-attachments/assets/your-demo-video-id
 -->
