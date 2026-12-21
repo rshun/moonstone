@@ -1,49 +1,124 @@
-# Moonstone — 跨平台多 Bot 桌面工作台
+# Moonstone — 本地优先的多 AI 桌面工作台
 
 [English](./README.md) | **简体中文**
 
-基于 **Tauri 2 + Vue 3 + TypeScript** 构建的跨平台桌面客户端（原名 *Mayflower*，支持 **Windows / macOS**），免注册第三方 IM，本机直连多个 `agent-bot` 实例，提供现代化轻 3D 界面、类 Telegram / Discord 交互体验，以及「默认群组 → 工作项目 → 话题」三级结构化研发工作流。
+[![Latest Release](https://img.shields.io/github/v/release/rshun/moonstone?style=flat-square&label=下载最新版)](https://github.com/rshun/moonstone/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
+[![Built with Tauri 2](https://img.shields.io/badge/Tauri%202-Rust%20%2B%20Vue%203-24C8DB?style=flat-square)](https://v2.tauri.app/)
 
-> **旧版 Mayflower 无损自动迁移**：首次启动 Moonstone 时，会自动以**只复制、不删除旧文件**的方式迁移历史 SQLite 数据库（`dev.mayflower.workbench/mayflower.db` → `dev.moonstone.workbench/moonstone.db`，通过 `VACUUM INTO` 合并 WAL）、加密密钥（Windows DPAPI 重加密；macOS Keychain 按需懒回退）、用量账本与 `~/.mayflower` 扩展目录至 `~/.moonstone`，同时向下兼容历史 `mayflower.*` 导出包与同步数据。
+**Moonstone**（原名 *Mayflower*）是一款基于 **Tauri 2 + Vue 3 + Rust** 构建的轻量级、本地优先跨平台桌面工作台（支持 **Windows / macOS**）。它把你本机的**官方 AI CLI**（`Codex`、`OpenCode`、`Grok`、`Antigravity`）、**OpenAI 兼容 / DeepSeek API**，以及可选的本地 `agent-bot` 实例整合到同一个「群组 → 工作项目 → 话题」结构化研发空间里——支持多 AI 顺序接力讨论、交叉裁决、会议纪要与严格的本地安全边界。
+
+> **[下载最新版本（Windows / macOS）](https://github.com/rshun/moonstone/releases/latest)** — 免注册账号、无第三方云端中转、无遥测上报。
+
+### 界面预览
+
+![Moonstone 工作台总览](./docs/images/overview-zh.png)
+
+<!--
+演示视频（将 .mp4 直接拖入 GitHub 任意 Issue/PR 评论框上传后，把生成的链接贴在下方即可自动渲染播放器）：
+https://github.com/user-attachments/assets/your-demo-video-id
+-->
+
+---
+
+## 为什么做 Moonstone？
+
+市面上大多数桌面 AI 客户端只围绕「单个 HTTP API 一对一聊天」设计。Moonstone 面向在真实代码仓库里同时协同**多个模型与本机 CLI** 的开发者：
+
+- **多 AI 群聊、顺序接力讨论、裁决与会议纪要**：在同一个话题里勾选多个 AI，按**顺序模式**（`1 → 2 → 3`，通过「共享群上下文」开关严格控制后续 AI 是否可见前序回复）或**并发模式**输出对比；一键发起 **快速裁决（Quick Judge）** 交叉点评，或流式生成结构化 **会议报告（Meeting Report）**（支持随时中断与「只看会议报告」筛选）。
+- **本机官方 CLI 直连（无需额外 API 费用）**：由 Rust 后端直接调用你本机已登录的官方 CLI（`Codex`、`OpenCode`、`Grok`、`Antigravity`），支持流式输出、思考过程折叠、耗时与 Token 统计、模型切换。默认运行在只读 `plan` 沙箱模式，并支持在绑定项目目录后显式切换为受原子写锁保护的 `build` 写入模式。
+- **开箱即用的 OpenAI 兼容 & DeepSeek API**：内置主流厂商预设与自定义 Base URL，支持 SSE 流式输出、`/models` 拉取、推理思考折叠、图片附件（Vision），以及接入 MCP 服务的完整工具调用闭环。
+- **系统原生密钥安全与本地优先**：轻量 Tauri 2 原生壳（非 Electron）；API 密钥与本地令牌统一通过 **Windows DPAPI** 或 **macOS Keychain** 加密存储，绝不以明文落入 `localStorage`、SQLite、日志或导出包；支持可选的**端到端加密（E2EE）跨设备云目录同步**。
+
+---
+
+## 30 秒快速上手
+
+使用 Moonstone **不需要** 预先部署任何后端或 `agent-bot`。
+
+### 1. 下载安装
+
+前往 **[GitHub Releases](https://github.com/rshun/moonstone/releases/latest)** 下载对应平台安装包（Windows `.msi` / `.exe`，macOS Apple Silicon & Intel `.dmg`）。
+
+> **macOS 提示**：当前版本安装包尚未做 Apple 签名/公证。拖入 `/Applications` 后若系统提示“已损坏”或“无法验证开发者”，在终端执行以下命令清除隔离属性即可打开：
+>
+> ```bash
+> xattr -cr /Applications/Moonstone.app
+> ```
+>
+> **Linux 提示**：CI 暂未发布 Linux 预编译包，但可直接按文末说明从源码本地构建。
+
+### 2. 接入你的第一个 AI（任选其一）
+
+- **方式 A — 本机官方 CLI 直连（免额外买 API Key）**
+  1. 确认本机已安装并登录至少一个受支持的官方 CLI（`codex`、`opencode`、`grok` 或 `agy`）。
+  2. 打开 Moonstone，通过引导向导或点击 **添加 Bot → 本机直连 CLI** 选择对应引擎保存即可。
+  3. 默认以安全只读的 `plan` 模式运行。
+- **方式 B — OpenAI 兼容 / DeepSeek API**
+  1. 点击 **添加 Bot → API**，选择内置厂商预设（或填写自定义 Base URL）并填入 API Key（立即通过 Windows DPAPI 或 macOS Keychain 加密保存）。
+  2. 点击拉取模型列表，选定默认模型即可开聊。
+
+### 3. 在工程话题里协同多个 AI
+
+1. 新建 **工作项目**（或一键批量导入 `~/.claude/projects`、`~/.codex` 及任意本地开发目录下的既有项目）并绑定本地代码目录。
+2. 进入 **话题**，在输入框上方勾选 2 个以上 AI（或 `@点名`）发起提问。
+3. 支持顺序/并发对比、按指定 AI 或「只看会议报告」筛选视图，以及随时触发 **快速裁决** 与 **会议报告**。
 
 ---
 
 ## 核心特性
 
-- **现代轻 3D 视觉、6 套主题配色与明/暗/自动三态模式**
-  - 顶部栏一键切换 **明亮**、**柔和暗色（久看不压抑）** 与 **跟随系统（自动）** 三态亮度，并内置 **6 套精选配色主题**（月光石蓝、松林翡翠、琥珀暖砂、樱雾玫瑰、星云紫晶、极简石墨）。
-  - 采用克制柔和的立体浮雕层次、微高光内描边与自适应明暗主题的代码块语法高亮。
-- **本地 `agent-bot` 按需发现与实例运维控制台**
-  - 启动时不自动读取本地实例；点击侧边栏 `🔍 扫描本机` 时才手动读取 `%LOCALAPPDATA%\AgentBot\instances.json`（Windows）或 `~/.local/share/agent-bot-instances/instances.json`（macOS / Linux），并由 Rust 后端在本地安全读取各实例 `.env` 中的 `DESKTOP_TOKEN` 与端口，免手动填口令即可接入。
-  - **界面一键运维**：支持离线实例后台无黑框拉起（`CREATE_NO_WINDOW`）、在线优雅停机与平滑重启、免管理员权限切换开机自启动、一键触发 `/mcp` 列表与握手诊断、弹窗实时查看 `bot.log` 尾部日志，以及在线检查并一键原子升级 `agent-bot` 核心与底层引擎 CLI。
-- **本地多 Bot 直连与隔离私聊**
-  - 支持添加/编辑/删除本地 `127.0.0.1` `agent-bot` 实例（名称、Emoji 头像、主题色、端口、认证 Token），支持一键测速与在线状态实时展示。
-  - 单 Bot 1v1 私聊与群组话题上下文完全隔离。
-- **「默认群组 → 工作项目 → 话题」三级工作区**
-  - **读取并批量导入本机 AI 项目**：点击侧边栏 `📥 导入` 可自动扫描本机 **Claude Code**（`~/.claude/projects`）、**Codex**（`~/.codex`）及任意指定开发总目录下的既有项目，自动识别技术栈与 AI 规则文件并支持勾选批量导入。
-  - **72+ 分类图标库**：工作项目与下属话题均支持 4 大分类共 72 个精选图标 + 任意 Emoji 自定义输入，6 列自适应面板不越界。
-  - **项目归档、删除与导出 JSON**：支持一键归档/恢复、带二次确认的项目与话题移除（仅清理工作台记录，绝不触碰本机磁盘代码目录），或将整个工作项目及脱敏历史会话导出为 `.json` 文件。
-- **多 Bot 协同与接入方式**：
-  - 支持接入本地 `127.0.0.1` `agent-bot` 实例，群聊支持 `@点名` 以及输入框上方多选排序对比（默认按勾选顺序 `1 → 2 → 3` 依次回复，也可切换为并发对比）。
-  - **可折叠「Bot 私聊」分组**：侧边栏支持一键折叠/展开所有 Bot 私聊列表并汇总未读角标，直达默认群组与工作项目。
-  - **本机官方 CLI 直连**：支持调用本机已登录的官方 CLI（`Codex`、`Antigravity`、`Grok`、`OpenCode`），支持流式输出、思考过程折叠、耗时与 Token 统计、模型切换与枚举；当无交互只读模式拦截未预授权的 Skill/MCP 工具审批时，不跳过权限，而是自动切换纯只读降级重试并透明说明。
-  - **OpenAI 兼容 & DeepSeek API**：支持界面输入 API 密钥（系统原生加密保存，不落明文）及自定义 Base URL、SSE 流式逐字渲染、推理思考折叠、`/models` 拉取与切换，同时兼容环境变量模式。
-  - **项目与话题级模型覆盖、群聊气泡配色**：支持按「话题 > 项目 > Bot 默认」三级优先级为私聊与群聊项目/话题独立指定模型；群聊中自动为不同 Bot 的消息气泡与进度卡片叠加柔和区分底色（自适应明/暗主题与 6 套配色）。
-  - **通用目录 Skill & MCP 扩展**：通过 `~/.moonstone/extensions.json` 指针配置通用 `skills/` 目录列表（预设关联 `~/.gemini/config/skills`、`~/.agents/skills`、`~/.moonstone/skills` 并自动扫描项目 `.agents/skills`）与标准 `mcp_config.json`（支持一键指向 `~/.gemini/config/mcp_config.json`），支持输入框按需挂载 Skill、Stdio / Streamable HTTP MCP 服务探测及 HTTP API Bot 自动工具调用闭环（敏感 `env`/`headers` 仅保留在 Rust 后端，前端脱敏）。
-  - **效率与工作流增强**：支持消息区按一个或多个 AI 筛选回复、「回到顶部 / 回到底部」快捷悬浮按钮、双栏宽屏项目背景编辑器、「🧹 新上下文」分隔线、会话/Bot 级 System Prompt 角色预设、项目话题按需带入项目背景、文本/代码/日志与图片附件（Vision + Codex `-i`）、一键重答/换 Bot 重答/编辑重发，以及 `Ctrl+K` / `Cmd+K` 全局快速跳转。
-  - **目录边界与并发写锁**：项目级绑定本机工作目录、共享背景说明及可写目录白名单，并提供同项目多话题并发写文件互斥锁与冲突接管提醒。
-- **Telegram / Discord 风格输入框菜单与高可靠性**
-  - **`/` 斜杠命令菜单与 `＋` 快捷动作菜单**：输入 `/` 或点击输入框左下角 `/ 菜单` 即可呼出 `agent-bot` 完整指令面板（支持关键词过滤、`↑`/`↓`/`Tab`/`Enter`/`Esc` 键盘导航及 `↵ 发送` 一键执行）；点击 `＋` 可快捷上传图片/文件、插入 Markdown 代码块、`@点名` 群内 Bot 或发起 `/discuss` 圆桌讨论。
-  - 支持 Markdown 渲染、代码一键复制、引用回复、本地 SQLite WAL 持久化与历史消息关键词搜索。
-  - 桌面端零限流实时进度卡片（明确区分 `正在取消` 与 `已取消`）、Inline Buttons 幂等防抖回调、拖拽/粘贴发送附件、休眠唤醒 `seq_id` 自动增量补拉与中文输入法（IME）组字稳定保护。
+- **「群组 → 工作项目 → 话题」三级工程化工作区**
+  - **批量导入本机 AI 项目**：扫描并批量导入 **Claude Code**（`~/.claude/projects`）、**Codex**（`~/.codex`）及任意指定开发总目录下的既有项目，自动识别技术栈与 AI 规则文件。
+  - **目录边界、Git 分支指示与并发写锁**：项目级绑定本机工作目录、共享背景说明及可写目录白名单，输入框上方实时展示当前绑定仓库的 Git 分支，并提供同项目多话题并发写文件的原子互斥锁与接管提醒。
+  - **72+ 分类图标库、归档与脱敏 JSON 导出**：工作项目与话题均支持 4 大分类 72 个精选图标 + 任意 Emoji；归档与移除仅清理工作台记录，绝不触碰本机磁盘代码目录；支持将整项目及脱敏历史会话导出为 `.json`。
+- **多 AI 协同、裁决与报告**
+  - **顺序（`1 → 2 → 3`）与并发对比**：顺序模式下后续 AI 是否可见前序回复严格受顶部「共享群上下文」开关控制；点击中断立即取消排队队列并中止当前等待。
+  - **快速裁决（Quick Judge）与会议报告（Meeting Report）**：支持指定评判模型对多 AI 回答做横向裁决，或将长对话流式汇总为结构化会议报告（支持中断与「只看会议报告」一键筛选）。
+  - **三级模型覆盖与群聊气泡配色**：支持按「话题 > 项目 > Bot 默认」优先级独立覆盖模型；群聊中自动为不同 Bot 叠加自适应明/暗主题的柔和区分底色。
+  - **隔离 1v1 Bot 私聊**：侧边栏可一键折叠/展开所有 Bot 私聊列表并汇总未读角标，与群组话题上下文完全隔离。
+- **通用目录 Skill & MCP 扩展**
+  - 通过 `~/.moonstone/extensions.json` 指针管理通用 `skills/` 目录列表（预设关联 `~/.gemini/config/skills`、`~/.agents/skills`、`~/.moonstone/skills` 及项目 `.agents/skills`）与标准 `mcp_config.json`。
+  - 支持输入框按需挂载 Skill、Stdio / Streamable HTTP MCP 服务探测及 HTTP API Bot 自动工具调用闭环（敏感 `env`/`headers` 仅保留在 Rust 后端，前端与日志脱敏）。
+- **现代轻 3D 视觉与高频效率体验**
+  - 支持 **明亮 / 柔和暗色 / 跟随系统** 三态亮度与 **6 套精选配色主题**（月光石蓝、松林翡翠、琥珀暖砂、樱雾玫瑰、星云紫晶、极简石墨），支持代码高亮、KaTeX 公式与 Mermaid 图表渲染。
+  - **交互与导航增强**：`Ctrl+K` / `Cmd+K` 全局快速跳转、右侧滚动轨（回顶 / 上一条 AI / 下一条 AI / 回底）、按 AI 或会议报告筛选、新上下文分隔线、System Prompt 预设、拖拽/粘贴文件与图片附件、一键重答/换 Bot 重答/编辑重发、本地 SQLite WAL 全文搜索与单实例唤醒。
+  - **可选 E2EE 云目录同步**：基于任意本地云盘同步目录实现跨设备端到端加密同步。
+- **旧版 Mayflower 无损自动迁移**
+  - 首次启动 Moonstone 时，自动以**只复制、不删除旧文件**的方式迁移历史 SQLite 数据库（`dev.mayflower.workbench/mayflower.db` → `dev.moonstone.workbench/moonstone.db`，通过 `VACUUM INTO` 合并 WAL）、加密密钥、用量账本与 `~/.mayflower` 扩展目录至 `~/.moonstone`，并向下兼容历史 `mayflower.*` 导出包与同步数据。
 
 ---
 
-## 生成 `DESKTOP_TOKEN` 与配对 `agent-bot`
+## 隐私、安全与合规披露
 
-`DESKTOP_TOKEN` 无需向任何第三方平台申请，由你在本机生成一串高强度随机密钥，用于保护本地 `127.0.0.1` 上的 `agent-bot` 桌面接口。
+1. **纯本机直连、无第三方中转**：API 模式由本机直接向你填写的 HTTPS 接口（或本机回环 `http://127.0.0.1` / `localhost`）发起请求；本机 CLI 直连模式由 Rust 后端直接以子进程方式调用你本机已安装的官方 CLI，绝不经过任何 Moonstone 中转服务器。
+2. **API 密钥保护与最小隔离**：
+   - 界面输入的 API 密钥与本地 `agent-bot` 的 `DESKTOP_TOKEN` 均通过操作系统原生凭据能力保护（Windows 使用 DPAPI `CryptProtectData` 加密后存放于应用数据目录 `secrets/`，外部密钥与本地令牌采用独立命名空间隔离；macOS 通过 `/usr/bin/security -i` 写入系统 Keychain），绝不以明文写入 `localStorage`、SQLite、JSON 导出或日志；删除 Bot 时同步清理对应密钥。
+   - 兼容保留环境变量模式（`*_API_KEY` / `*_BASE_URL`）。发起请求时密钥仅通过系统 `curl` 标准输入传递，不出现在命令行参数中；启动本机直连 CLI 子进程时自动清理无关的 `*_API_KEY` / `*_BASE_URL` 环境变量，防止跨 Bot 密钥泄露。
+   - 修改兼容接口 Base URL 时若已存在加密密钥，界面会强制二次确认，防止密钥误发至未受信任地址。
+   - 侧边栏底部提供「自动查更新: 开/关」与手动「检查更新」按钮；关闭自动查更新后仅在手动点击时访问 GitHub Releases。
+3. **外发内容、首次确认与计费风险**：
+   - 外部 API 与直连 CLI 模式下，Moonstone 仅发送当前用户文字、显式引用以及本话题中与该 Bot 相关的近期对话，不会主动扫描无关项目文件，也不会将无关群聊历史外发给未被点名的 Bot。
+   - 首次向外部 API / 直连 Bot 发送消息前会弹窗确认（可按 Bot 记住），群聊中引用其他 Bot 回复后再发给外部/直连模型时每次都会再次显式提醒。
+   - 外部模型调用可能产生费用或被服务商留存日志；点击「中断」仅立即终止本机等待并杀死本地子进程，**无法保证远端服务立即停止生成或停费**。
+4. **本机直连 CLI 权限边界**：
+   - 直连 CLI 默认在项目绑定目录（未绑定时为 Moonstone 独立临时目录）中以只读 / `plan` 模式运行（`codex --sandbox read-only`、`agy --mode plan --sandbox`、`grok --permission-mode plan`、`opencode --agent plan`），不绕过权限审批。
+   - 切换至 `build` 写入模式需显式开启、绑定项目目录并受项目级原子写锁保护。
+   - 直连 CLI 允许按本机全局配置复用已安装的 Skill 与 MCP 工具；当无交互后台模式遇到未预授权审批拦截时，Moonstone 不绕过权限，而是自动以更收敛的纯只读参数重试一次并在回复末尾透明标注被跳过的工具名称。
+5. **第三方品牌与条款声明**：`Codex`、`Antigravity`、`Grok`、`OpenCode`、`DeepSeek` 等名称与服务归各自权利人所有，Moonstone 与其无隶属或背书关系。请仅使用本人合法获授权的账号、密钥、模型与扩展，并遵守对应服务商的使用条款。
 
-### 1. 生成 64 位随机十六进制 Token（任选其一）
+---
+
+## 进阶：接入本地 `agent-bot` 实例（可选）
+
+如果你在本机 `127.0.0.1` 运行了 `agent-bot` 常驻实例，Moonstone 同时提供按需发现与可视化运维控制台：
+
+- **按需扫描本机实例**：启动时不自动扫描；点击侧边栏 `🔍 扫描本机` 后才读取 `%LOCALAPPDATA%\AgentBot\instances.json`（Windows）或 `~/.local/share/agent-bot-instances/instances.json`（macOS / Linux），并由 Rust 后端安全加载各实例 `.env` 中的端口与 `DESKTOP_TOKEN`。
+- **界面一键运维与 `/` 斜杠菜单**：支持离线实例后台无黑框拉起（`CREATE_NO_WINDOW`）、在线优雅停机与平滑重启、免管理员权限切换开机自启、实时查看 `bot.log`、一键 `/mcp` 诊断，以及通过输入框 `/ 菜单` 与 `＋` 快捷动作菜单调用完整 `agent-bot` 指令。
+
+### 1. 生成 64 位随机 `DESKTOP_TOKEN`（任选其一）
+
+`DESKTOP_TOKEN` 由你在本机生成，用于保护本地 `127.0.0.1` 上的 `agent-bot` 桌面接口。
 
 ```powershell
 # Windows PowerShell（系统密码学安全随机数）
@@ -93,42 +168,25 @@ GROUP_BUS_DIR=./shared-group-bus
 
 ---
 
-## 隐私、安全与合规披露
-
-1. **纯本机直连、无第三方中转**：Moonstone 是纯本地桌面客户端。API 模式由本机直接向你填写的 HTTPS 接口（或本机回环 `http://127.0.0.1` / `localhost`）发起请求；本机 CLI 直连模式由 Rust 后端直接以子进程方式调用你本机已安装的官方 CLI，绝不经过任何 Moonstone 中转服务器。
-2. **API 密钥保护与最小隔离**：
-   - 界面输入的 API 密钥与本地 `agent-bot` 的 `DESKTOP_TOKEN` 均通过操作系统原生凭据能力保护（Windows 使用 DPAPI `CryptProtectData` 加密后存放于应用数据目录 `secrets/`，其中外部密钥与本地令牌采用独立命名空间隔离；macOS 通过 `/usr/bin/security -i` 写入系统 Keychain），绝不以明文写入 `localStorage`、SQLite、JSON 导出或日志；删除 Bot 时同步清理对应密钥。
-   - 侧边栏底部提供「自动查更新: 开/关」与手动「检查更新」按钮；关闭自动查更新后仅在手动点击时访问 GitHub Releases。
-   - 兼容保留环境变量模式（`*_API_KEY` / `*_BASE_URL`）。发起请求时密钥仅通过系统 `curl` 的标准输入传递，不出现在命令行参数中；启动本机直连 CLI 子进程时会自动清理与当前 CLI 无关的 `*_API_KEY` / `*_BASE_URL` 环境变量，防止跨 Bot 密钥泄露。
-   - 修改兼容接口 Base URL 时若已存在加密密钥，界面会强制二次确认，防止密钥误发至未受信任地址。
-3. **外发内容、首次确认与计费风险**：
-   - 外部 API 与直连 CLI 模式下，Moonstone 仅发送当前用户文字、显式引用以及**本话题中与该 Bot 相关的近期对话**，不会发送附件、不会主动扫描项目目录，也不会将无关群聊历史外发给未被 `@点名` 的 Bot。
-   - 首次向外部 API / 直连 Bot 发送消息前会弹窗确认（可按 Bot 记住），群聊中引用其他 Bot 回复后再发给外部/直连模型时每次都会再次显式提醒。
-   - 外部模型调用可能产生费用或被服务商留存日志；点击「中断」仅立即终止本机等待并杀死本地子进程，**无法保证远端服务立即停止生成或停费**。
-4. **本机直连 CLI 权限边界**：
-   - 直连 CLI 在项目绑定的只读工作目录（未绑定时为 Moonstone 独立临时目录）中以只读 / `plan` 模式运行（`codex --sandbox read-only`、`agy --mode plan --sandbox`、`grok --permission-mode plan`、`opencode --agent plan`），**不绕过权限审批，也不开放项目写入权限**。
-   - 为兼顾可用性，直连 CLI **允许按你本机 CLI 的全局配置复用已安装的只读 Skill 与 MCP 工具**，实际联网、工具能力及记录留存仍受本机 CLI 自身配置与服务商策略约束。当无交互后台模式无法弹窗审批某工具时，Moonstone 会自动以更收敛的纯只读参数（如屏蔽会触发审批的斜杠 Skill/扩展工具）重试一次并在回复末尾标注被跳过的工具名称。
-   - **顺序/并发多选对比与上下文边界**：群聊顺序对比模式下，后续 AI 是否可见前序 AI 的回复严格受顶部「🔗 共享群上下文」开关控制；点击「⏹ 中断」会立即取消尚未开始的排队队列，并中止当前等待。
-5. **第三方品牌与条款声明**：`Codex`、`Antigravity`、`Grok`、`OpenCode`、`DeepSeek` 等名称与服务归各自权利人所有，Moonstone 与其无隶属或背书关系。请仅使用本人合法获授权的账号、密钥、模型与扩展，并遵守对应服务商的使用条款。
-
----
-
 ## 本地开发与打包
 
 ```bash
-# 1. 安装前端依赖（需用户确认后执行）
+# 1. 安装前端依赖
 npm install
 
 # 2. 启动桌面端开发模式（Tauri 2 + Vite）
 npm run tauri:dev
 
-# 3. 仅运行 TypeScript 类型检查与前端构建
+# 3. 运行 TypeScript 类型检查与前端构建
 npm run build
 
-# 4. 运行 Rust / SQLite 后端单元测试
+# 4. 运行前端单元测试
+node --experimental-strip-types --test tests/*.test.mjs
+
+# 5. 运行 Rust / SQLite 后端单元测试
 cargo test --manifest-path src-tauri/Cargo.toml
 
-# 5. 打包 Windows / macOS 原生安装包
+# 6. 打包 Windows / macOS 原生安装包
 npm run tauri:build
 ```
 
