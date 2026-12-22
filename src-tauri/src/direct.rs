@@ -569,11 +569,8 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
             } else {
                 "plan"
             };
-            let print_timeout = if opts.strict_readonly_fallback {
-                "240s"
-            } else {
-                "390s"
-            };
+            // Pass `--print-timeout 0s` so Antigravity keeps running while actively streaming;
+            // outer `StreamLimits::for_direct_cli` enforces the 5-minute idle timeout.
             cmd.args([
                 "--input-format",
                 "stream-json",
@@ -584,7 +581,7 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
                 "--sandbox",
                 "--disable-slash-commands",
                 "--print-timeout",
-                print_timeout,
+                "0s",
             ]);
             if !opts.strict_readonly_fallback {
                 if let Some(dir) = opts.bound_work_dir {
@@ -1732,8 +1729,7 @@ mod tests {
                 if name == "antigravity" {
                     assert!(args.contains(&"--disable-slash-commands"));
                     assert_eq!(args.contains(&"--add-dir"), !fallback);
-                    let expected_timeout = if fallback { "240s" } else { "390s" };
-                    assert!(args.windows(2).any(|w| w == ["--print-timeout", expected_timeout]));
+                    assert!(args.windows(2).any(|w| w == ["--print-timeout", "0s"]));
                 }
                 if name == "grok" {
                     assert!(args.contains(&"streaming-json"));
