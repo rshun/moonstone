@@ -24,6 +24,12 @@ pub struct SearchHit {
     pub sender_name: String,
     pub text: String,
     pub created_at: String,
+    #[serde(default)]
+    pub bot_id: String,
+    #[serde(default)]
+    pub is_report: bool,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 pub struct LocalStore {
@@ -244,53 +250,80 @@ impl LocalStore {
         let conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
 
         let mut out = Vec::new();
+        let build_hit = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SearchHit> {
+            let id: String = row.get(0)?;
+            let chat_id: String = row.get(1)?;
+            let bot_id: String = row.get(2)?;
+            let sender_name: String = row.get(3)?;
+            let text: String = row.get(4)?;
+            let payload_json: String = row.get(5)?;
+            let created_at: String = row.get(6)?;
+
+            let mut is_report = false;
+            let mut pinned = false;
+            let mut preview_text = text;
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload_json) {
+                pinned = val.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+                let kind = val.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                let summary = val
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if kind == "context_divider" && !summary.is_empty() {
+                    is_report = true;
+                    preview_text = summary.to_string();
+                }
+            }
+            Ok(SearchHit {
+                id,
+                chat_id,
+                sender_name,
+                text: preview_text,
+                created_at,
+                bot_id,
+                is_report,
+                pinned,
+            })
+        };
+
         if let Some(cid) = chat_id.filter(|s| !s.trim().is_empty()) {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, chat_id, sender_name, text, created_at
+                    "SELECT id, chat_id, bot_id, sender_name, text, payload_json, created_at
                      FROM messages
-                     WHERE chat_id = ?1 AND text LIKE ?2
+                     WHERE chat_id = ?1 AND (text LIKE ?2 OR payload_json LIKE ?2)
                      ORDER BY created_at DESC, rowid DESC
                      LIMIT ?3",
                 )
                 .map_err(|e| format!("prepare search: {e}"))?;
             let rows = stmt
-                .query_map(params![cid, pattern, lim], |row| {
-                    Ok(SearchHit {
-                        id: row.get(0)?,
-                        chat_id: row.get(1)?,
-                        sender_name: row.get(2)?,
-                        text: row.get(3)?,
-                        created_at: row.get(4)?,
-                    })
-                })
+                .query_map(params![cid, pattern, lim], build_hit)
                 .map_err(|e| format!("query search: {e}"))?;
             for item in rows {
-                out.push(item.map_err(|e| format!("scan hit: {e}"))?);
+                let hit = item.map_err(|e| format!("scan hit: {e}"))?;
+                if hit.text.to_lowercase().contains(&q.to_lowercase()) {
+                    out.push(hit);
+                }
             }
         } else {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, chat_id, sender_name, text, created_at
+                    "SELECT id, chat_id, bot_id, sender_name, text, payload_json, created_at
                      FROM messages
-                     WHERE text LIKE ?1
+                     WHERE text LIKE ?1 OR payload_json LIKE ?1
                      ORDER BY created_at DESC, rowid DESC
                      LIMIT ?2",
                 )
                 .map_err(|e| format!("prepare global search: {e}"))?;
             let rows = stmt
-                .query_map(params![pattern, lim], |row| {
-                    Ok(SearchHit {
-                        id: row.get(0)?,
-                        chat_id: row.get(1)?,
-                        sender_name: row.get(2)?,
-                        text: row.get(3)?,
-                        created_at: row.get(4)?,
-                    })
-                })
+                .query_map(params![pattern, lim], build_hit)
                 .map_err(|e| format!("query global search: {e}"))?;
             for item in rows {
-                out.push(item.map_err(|e| format!("scan hit: {e}"))?);
+                let hit = item.map_err(|e| format!("scan hit: {e}"))?;
+                if hit.text.to_lowercase().contains(&q.to_lowercase()) {
+                    out.push(hit);
+                }
             }
         }
         Ok(out)

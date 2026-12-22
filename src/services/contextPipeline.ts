@@ -213,6 +213,19 @@ function resolveQuoteText(opts: {
 
   const quoted = rq.messageId ? msgById.get(rq.messageId) : undefined;
   const sender = rq.senderName || quoted?.senderName || msgText("message");
+  const selectedText = rq.selectedText?.trim() || "";
+
+  if (selectedText) {
+    if (!isCurrentTurn) {
+      const shortSel = singleLineExcerpt(selectedText, 200);
+      return shortSel ? msgText("inlineQuote", sender, shortSel) : "";
+    }
+    const body =
+      selectedText.length > MAX_QUOTED_MESSAGE_CHARS
+        ? msgText("quoteTruncated", selectedText.slice(0, MAX_QUOTED_MESSAGE_CHARS))
+        : selectedText;
+    return msgText("quoteExcerpt", sender, body);
+  }
 
   if (quoted && keptFullIds.has(quoted.id)) {
     const anchorSnippet = singleLineExcerpt(quoted.text || rq.excerpt || "", 80);

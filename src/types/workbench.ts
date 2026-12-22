@@ -452,6 +452,17 @@ export interface ReplyQuote {
   senderName: string;
   excerpt: string;
   quoteOnly?: boolean;
+  selectedText?: string;
+}
+
+export interface BuildDiffSummary {
+  branch: string;
+  workDir: string;
+  kind: "diff" | "status";
+  files: Array<{ relPath: string; content: string; charCount: number }>;
+  totalChars: number;
+  filteredSensitiveCount: number;
+  capturedAt: string;
 }
 
 export type SyncField = Exclude<keyof NonNullable<SyncOpRecord["patch"]>, "updatedAt">;
@@ -490,6 +501,7 @@ export interface ChatMessage {
   compactedByBotId?: string;
   compactedAt?: string;
   pinned?: boolean;
+  buildDiffSummary?: BuildDiffSummary;
   createdAt: string;
   updatedAt?: string;
   deletedAt?: string | null;
@@ -523,6 +535,9 @@ export interface SearchHit {
   sender_name: string;
   text: string;
   created_at: string;
+  bot_id?: string;
+  is_report?: boolean;
+  pinned?: boolean;
 }
 
 export type ActiveChatTarget =

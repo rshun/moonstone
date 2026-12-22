@@ -515,13 +515,18 @@ export async function searchPersistedMessages(
     if (chatId && cid !== chatId) continue;
     const msgs: ChatMessage[] = JSON.parse(localStorage.getItem(key) || "[]");
     for (const m of msgs) {
-      if (m.text.toLowerCase().includes(lower)) {
+      const isReport = m.kind === "context_divider" && Boolean(m.summary?.trim());
+      const searchableText = isReport ? m.summary!.trim() : m.text;
+      if (searchableText.toLowerCase().includes(lower)) {
         hits.push({
           id: m.id,
           chat_id: m.chatId,
           sender_name: m.senderName,
-          text: m.text,
+          text: searchableText,
           created_at: m.createdAt,
+          bot_id: m.botId || "",
+          is_report: isReport,
+          pinned: Boolean(m.pinned),
         });
       }
     }
@@ -880,7 +885,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "1.1.0"): Promise<string> {
+export async function getAppVersionNative(fallback = "1.1.1"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -892,7 +897,7 @@ export async function getAppVersionNative(fallback = "1.1.0"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "1.1.0"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "1.1.1"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }

@@ -19,6 +19,8 @@ function escapeHtml(raw: string): string {
 const markdownCache = new Map<string, string>();
 const MAX_MARKDOWN_CACHE = 400;
 
+const CODE_FOLD_LINE_THRESHOLD = 40;
+
 function createMarked(autoHighlight: boolean): Marked {
   return new Marked({
     gfm: true,
@@ -28,7 +30,7 @@ function createMarked(autoHighlight: boolean): Marked {
         const normalizedLang = (lang || "").trim().toLowerCase();
         const encoded = encodeURIComponent(text);
         if (autoHighlight && normalizedLang === "mermaid") {
-          return `<div class="mf-code-block mf-mermaid-block" data-mermaid="${encoded}"><div class="mf-code-header"><span class="mf-code-lang">mermaid</span><div class="mf-mermaid-header-actions"><button type="button" class="mf-copy-btn mf-mermaid-toggle-btn" data-mermaid-toggle="1">${msgText("sourceCode")}</button><button type="button" class="mf-copy-btn" data-code="${encoded}">${msgText("copyCode")}</button></div></div><div class="mf-mermaid-canvas"><div class="mf-mermaid-loading">${msgText("drawing")}</div></div><pre class="mf-mermaid-source" hidden><code class="hljs language-mermaid">${escapeHtml(text)}</code></pre></div>`;
+          return `<div class="mf-code-block mf-mermaid-block" data-mermaid="${encoded}"><div class="mf-code-header"><span class="mf-code-lang">mermaid</span><div class="mf-mermaid-header-actions"><button type="button" class="mf-copy-btn mf-mermaid-zoom-btn" data-mermaid-zoom="1">${msgText("zoomDiagram")}</button><button type="button" class="mf-copy-btn mf-mermaid-export-btn" data-mermaid-export="1">SVG</button><button type="button" class="mf-copy-btn mf-mermaid-toggle-btn" data-mermaid-toggle="1">${msgText("sourceCode")}</button><button type="button" class="mf-copy-btn" data-code="${encoded}">${msgText("copyCode")}</button></div></div><div class="mf-mermaid-canvas"><div class="mf-mermaid-loading">${msgText("drawing")}</div></div><pre class="mf-mermaid-source" hidden><code class="hljs language-mermaid">${escapeHtml(text)}</code></pre></div>`;
         }
         let highlighted = "";
         let displayLang = normalizedLang || "text";
@@ -43,7 +45,15 @@ function createMarked(autoHighlight: boolean): Marked {
         } else {
           highlighted = escapeHtml(text);
         }
-        return `<div class="mf-code-block"><div class="mf-code-header"><span class="mf-code-lang">${escapeHtml(displayLang)}</span><button type="button" class="mf-copy-btn" data-code="${encoded}">${msgText("copyCode")}</button></div><pre><code class="hljs language-${escapeHtml(displayLang)}">${highlighted}</code></pre></div>`;
+        const lineCount = text ? text.split("\n").length : 0;
+        const collapsible = autoHighlight && lineCount > CODE_FOLD_LINE_THRESHOLD;
+        const foldBtn = collapsible
+          ? `<button type="button" class="mf-copy-btn mf-code-fold-btn" data-code-lines="${lineCount}">${msgText("expandCodeLines", lineCount)}</button>`
+          : "";
+        const foldFade = collapsible
+          ? `<button type="button" class="mf-code-fold-fade" data-code-lines="${lineCount}">${msgText("expandCodeLines", lineCount)}</button>`
+          : "";
+        return `<div class="mf-code-block${collapsible ? " mf-code-collapsible mf-code-collapsed" : ""}"><div class="mf-code-header"><span class="mf-code-lang">${escapeHtml(displayLang)}</span><div class="mf-code-header-actions">${foldBtn}<button type="button" class="mf-copy-btn" data-code="${encoded}">${msgText("copyCode")}</button></div></div><pre><code class="hljs language-${escapeHtml(displayLang)}">${highlighted}</code></pre>${foldFade}</div>`;
       },
       link({ href, title, text }: { href: string; title?: string | null; text: string }) {
         const safeHref = escapeHtml(href || "");
@@ -71,8 +81,11 @@ export function renderMarkdown(source: string): string {
       "target",
       "rel",
       "data-code",
+      "data-code-lines",
       "data-mermaid",
       "data-mermaid-toggle",
+      "data-mermaid-zoom",
+      "data-mermaid-export",
       "data-math",
       "data-display",
       "hidden",
@@ -288,6 +301,42 @@ export function toggleMermaidSource(btn: HTMLElement): void {
   sourcePre.hidden = showingSource;
   canvas.hidden = !showingSource;
   btn.textContent = showingSource ? msgText("sourceCode") : msgText("diagram");
+}
+
+export function toggleCodeBlockFold(trigger: HTMLElement): void {
+  const block = trigger.closest(".mf-code-collapsible");
+  if (!block) return;
+  const collapsed = block.classList.toggle("mf-code-collapsed");
+  const lines = Number(trigger.getAttribute("data-code-lines") || "0");
+  const headerBtn = block.querySelector<HTMLElement>(".mf-code-fold-btn");
+  if (headerBtn) {
+    headerBtn.textContent = collapsed ? msgText("expandCodeLines", lines) : msgText("collapseCode");
+  }
+}
+
+export function extractMermaidSvgFromElement(el: HTMLElement): string | null {
+  const block = el.closest(".mf-mermaid-block");
+  if (!block) return null;
+  const svg = block.querySelector<SVGSVGElement>(".mf-mermaid-canvas svg");
+  if (!svg) return null;
+  const clone = svg.cloneNode(true) as SVGSVGElement;
+  if (!clone.getAttribute("xmlns")) {
+    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  }
+  return clone.outerHTML;
+}
+
+export function downloadSvgMarkup(svgMarkup: string, fileName = "moonstone-diagram.svg"): void {
+  if (typeof document === "undefined" || !svgMarkup.trim()) return;
+  const blob = new Blob([svgMarkup], { type: "image/svg+xml;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName.endsWith(".svg") ? fileName : `${fileName}.svg`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export async function copyCodeFromButton(btn: HTMLElement): Promise<void> {

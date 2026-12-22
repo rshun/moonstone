@@ -1,6 +1,6 @@
 {
   "name": "moonstone",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "description": "Cross-platform multi-bot desktop workbench for agent-bot (Tauri 2 + Vue 3)",
   "type": "module",
