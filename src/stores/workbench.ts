@@ -118,6 +118,7 @@ import type {
   AppUpdateProgressPayload,
   AttachmentMeta,
   BotConfig,
+  BuildDiffSummary,
   BotMetaResponse,
   BotRuntimeState,
   BotUpgradeCheckInfo,
@@ -183,6 +184,7 @@ import {
   getAppVersionNative,
   getBotCursor,
   getExtensionsConfigNative,
+  getGitContextNative,
   getLocalDeviceInfoNative,
   getProjectWriteLocks,
   getWindowZoomMetrics,
@@ -234,6 +236,8 @@ import {
   runBotUpgrade,
   shutdownBot,
 } from "@/services/botClient";
+import { exportHtmlToPdf } from "@/utils/exportPdf";
+import { renderMarkdown } from "@/utils/markdown";
 
 function isPlaceholderToken(token: string): boolean {
   const t = (token || "").trim();
@@ -441,6 +445,17 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const replyDraft = ref<ReplyQuote | null>(null);
   const highlightedMessageId = ref<string | null>(null);
   const lightboxImageUrl = ref<string | null>(null);
+  const lightboxSvgMarkup = ref<string | null>(null);
+
+  function openSvgLightbox(svgMarkup: string): void {
+    lightboxImageUrl.value = null;
+    lightboxSvgMarkup.value = svgMarkup;
+  }
+
+  function closeLightbox(): void {
+    lightboxImageUrl.value = null;
+    lightboxSvgMarkup.value = null;
+  }
   const toastMessage = ref<string | null>(null);
   const isSelectingMessages = ref<boolean>(false);
   const selectedMessageIds = ref<string[]>([]);
@@ -448,7 +463,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.1.0");
+  const appVersion = ref<string>("1.1.1");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1338,7 +1353,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("1.1.0").then((ver) => {
+    void getAppVersionNative("1.1.1").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -2467,6 +2482,60 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       ) {
         return;
       }
+      let buildDiffSummary: BuildDiffSummary | undefined;
+      if (
+        bot.api &&
+        isDirect(bot.api.provider) &&
+        bot.api.directMode === "build" &&
+        projectWorkDir &&
+        isTauriRuntime()
+      ) {
+        try {
+          let snap = await getGitContextNative(projectWorkDir, "diff", 10);
+          let snapKind: "diff" | "status" = "diff";
+          if (!snap.files || snap.files.length === 0) {
+            const statusSnap = await getGitContextNative(projectWorkDir, "status", 10);
+            if (statusSnap.files && statusSnap.files.length > 0) {
+              snap = statusSnap;
+              snapKind = "status";
+            }
+          }
+          if (snap.files && snap.files.length > 0) {
+            const MAX_BUILD_DIFF_TOTAL_CHARS = 48_000;
+            const MAX_BUILD_DIFF_FILE_CHARS = 12_000;
+            let usedChars = 0;
+            const trimmedFiles: BuildDiffSummary["files"] = [];
+            for (const f of snap.files.slice(0, 24)) {
+              const remaining = MAX_BUILD_DIFF_TOTAL_CHARS - usedChars;
+              if (remaining <= 0) break;
+              const cap = Math.min(MAX_BUILD_DIFF_FILE_CHARS, remaining);
+              const content =
+                f.content.length > cap
+                  ? `${f.content.slice(0, cap)}\n… (truncated)`
+                  : f.content;
+              trimmedFiles.push({
+                relPath: f.relPath,
+                content,
+                charCount: f.charCount,
+              });
+              usedChars += content.length;
+            }
+            if (trimmedFiles.length > 0) {
+              buildDiffSummary = {
+                branch: snap.branch || "",
+                workDir: projectWorkDir,
+                kind: snapKind,
+                files: trimmedFiles,
+                totalChars: snap.totalChars,
+                filteredSensitiveCount: snap.filteredSensitiveCount,
+                capturedAt: new Date().toISOString(),
+              };
+            }
+          }
+        } catch {
+          // Best-effort readonly git summary after build turn; never fail the reply
+        }
+      }
       const resolvedTriggerId = opts?.cutoffMessageId?.trim() || plan.targetUserMessageId;
       await appendAndPersistMessage({
         id: createId("amsg"),
@@ -2483,6 +2552,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         modelName: resolvedModel ? resolvedModel.displayLabel : displayBotModelLabel(bot.api, uiLocale.value),
         ...(resolvedTriggerId ? { triggerMessageId: resolvedTriggerId } : {}),
         ...(opts?.allowCutoffTargetWithoutRecipient ? { regenerateRecipientId: bot.id } : {}),
+        ...(buildDiffSummary ? { buildDiffSummary } : {}),
         createdAt: new Date().toISOString(),
       });
       notifyIfInactive(chatId, bot.name, result.content);
@@ -4075,6 +4145,52 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
   }
 
+  async function adoptCompareReply(
+    chatId: string,
+    chosenMsgId: string,
+    peerReplyIds: string[],
+  ): Promise<void> {
+    const list = messagesByChat[chatId];
+    if (!list || !chosenMsgId) return;
+    const chosen = list.find((m) => m.id === chosenMsgId);
+    if (!chosen) return;
+    const otherIds = peerReplyIds.filter((id) => id && id !== chosenMsgId);
+    if (otherIds.length === 0) return;
+
+    const spaceKey = captureSyncSpace();
+    const now = new Date().toISOString();
+    const excludedIds = new Set<string>();
+    let excludedCount = 0;
+
+    if (chosen.excludeFromContext) {
+      chosen.excludeFromContext = false;
+      chosen.updatedAt = now;
+      await persistPatch(spaceKey, chosen, { excludeFromContext: false, updatedAt: now });
+    }
+
+    const otherSet = new Set(otherIds);
+    for (const msg of list) {
+      if (msg.kind === "context_divider" || !otherSet.has(msg.id)) continue;
+      if (!msg.excludeFromContext) {
+        msg.excludeFromContext = true;
+        msg.updatedAt = now;
+        await persistPatch(spaceKey, msg, { excludeFromContext: true, updatedAt: now });
+        excludedIds.add(msg.id);
+        excludedCount += 1;
+      }
+    }
+    if (excludedIds.size > 0) {
+      cancelQueuedBotsIfTriggerDeleted(chatId, excludedIds);
+    }
+    showToast(
+      t("msg.adoptedSolutionToast", {
+        name: chosen.senderName,
+        count: excludedCount > 0 ? excludedCount : otherIds.length,
+      }),
+      3600,
+    );
+  }
+
   function openMeetingReportModal(opts?: { chatId?: string; messageIds?: string[] }): void {
     const cid = opts?.chatId || activeChatId.value;
     if (!cid) return;
@@ -4552,6 +4668,34 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
     } catch (err) {
       showToast(msgText("reportExportFailed", err instanceof Error ? err.message : msgText("writeFailed")));
+    }
+  }
+
+  async function exportReportToPdf(msg: ChatMessage, renderedHtml?: string): Promise<void> {
+    if (!msg.summary?.trim()) return;
+    const req = requirements.value.find((r) => r.chatId === msg.chatId);
+    const topicTitle = req?.title || msgText("topic");
+    const reportTitle =
+      msg.summaryMode === "compact"
+        ? `${topicTitle} · ${msgText("summary")}`
+        : `${topicTitle} · ${t("composer.meetingReport")}`;
+    const metaLine = `${msg.compactedAt || msg.createdAt} · ${msgText("messages", msg.summaryMode === "compact" ? msgText("summary") : msgText("reportLabel"), msg.compactedCount ?? 0)}`;
+    const bodyHtml = renderedHtml?.trim() ? renderedHtml : renderMarkdown(msg.summary.trim());
+    const docName = makeExportFileName("moonstone-report", req?.title || "report").replace(
+      /\.json$/,
+      ".pdf",
+    );
+    try {
+      await exportHtmlToPdf({
+        title: reportTitle,
+        metaLine,
+        bodyHtml,
+        documentFileName: docName,
+      });
+    } catch (err) {
+      showToast(
+        msgText("reportExportFailed", err instanceof Error ? err.message : msgText("writeFailed")),
+      );
     }
   }
 
@@ -7060,6 +7204,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     replyDraft,
     highlightedMessageId,
     lightboxImageUrl,
+    lightboxSvgMarkup,
+    openSvgLightbox,
+    closeLightbox,
     toastMessage,
     isSelectingMessages,
     selectedMessageIds,
@@ -7163,6 +7310,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     insertContextDivider,
     toggleMessageExcludeFromContext,
     setMessagesExcludeFromContext,
+    adoptCompareReply,
     toggleMessagePin,
     openConsolidatePinnedToBg,
     forkTopicFromMessage,
@@ -7183,6 +7331,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     exportTopicToMarkdown,
     exportSelectedMessagesToMarkdown,
     exportReportToMarkdown,
+    exportReportToPdf,
     setChatSystemPrompt,
     isChatProjectBackgroundEnabled,
     toggleChatProjectBackground,

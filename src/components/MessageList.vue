@@ -17,9 +17,12 @@ import {
 import type { BotConfig, ChatMessage } from "@/types/workbench";
 import {
   copyCodeFromButton,
+  downloadSvgMarkup,
+  extractMermaidSvgFromElement,
   hydrateRichMarkdown,
   renderMarkdown,
   renderStreamingMarkdown,
+  toggleCodeBlockFold,
   toggleMermaidSource,
 } from "@/utils/markdown";
 import { formatBytes, formatTime } from "@/utils/id";
@@ -64,6 +67,16 @@ const editingReportDraft = ref("");
 const pinnedBarExpanded = ref(false);
 const reportContextMenu = ref<{ x: number; y: number; msg: ChatMessage } | null>(null);
 const reportContextMenuRef = ref<HTMLElement | null>(null);
+const openReportExportId = ref<string | null>(null);
+const expandedBuildDiffIds = ref<Record<string, boolean>>({});
+const selectionPopover = ref<{
+  x: number;
+  y: number;
+  messageId: string;
+  senderName: string;
+  selectedText: string;
+} | null>(null);
+const selectionPopoverRef = ref<HTMLElement | null>(null);
 
 function clampReportMenuCoords(x: number, y: number): { x: number; y: number } {
   if (typeof window === "undefined") return { x, y };
@@ -88,16 +101,166 @@ function closeReportContextMenu(): void {
   reportContextMenu.value = null;
 }
 
-function handleGlobalReportMenuMouseDown(ev: MouseEvent): void {
-  if (!reportContextMenu.value) return;
-  const el = reportContextMenuRef.value;
-  if (el && ev.target instanceof Node && el.contains(ev.target)) return;
+function toggleReportExportMenu(msgId: string): void {
+  openReportExportId.value = openReportExportId.value === msgId ? null : msgId;
+}
+
+function getRenderedReportHtml(msgId: string): string | undefined {
+  const row = containerRef.value?.querySelector(`[data-msg-id="${msgId}"]`);
+  const md = row?.querySelector<HTMLElement>(".mf-report-card-body .mf-markdown");
+  return md?.innerHTML?.trim() || undefined;
+}
+
+async function handleExportReportPdf(msg: ChatMessage): Promise<void> {
+  openReportExportId.value = null;
   closeReportContextMenu();
+  await store.exportReportToPdf(msg, getRenderedReportHtml(msg.id));
+}
+
+async function handleExportReportMarkdown(msg: ChatMessage): Promise<void> {
+  openReportExportId.value = null;
+  closeReportContextMenu();
+  await store.exportReportToMarkdown(msg);
+}
+
+function isBuildDiffExpanded(msgId: string): boolean {
+  return Boolean(expandedBuildDiffIds.value[msgId]);
+}
+
+function toggleBuildDiffExpanded(msgId: string): void {
+  expandedBuildDiffIds.value = {
+    ...expandedBuildDiffIds.value,
+    [msgId]: !expandedBuildDiffIds.value[msgId],
+  };
+}
+
+function sendBuildDiffForReview(msg: ChatMessage): void {
+  const summary = msg.buildDiffSummary;
+  if (!summary || summary.files.length === 0) return;
+  const fenceLang = summary.kind === "diff" ? "diff" : "text";
+  const body = summary.files.map((f) => f.content).join("\n\n");
+  const fileList = summary.files.map((f) => `- ${f.relPath}`).join("\n");
+  const prompt = t("msg.buildDiffReviewPrompt", {
+    bot: msg.senderName,
+    branch: summary.branch || "HEAD",
+    files: fileList,
+  });
+  store.prefillComposer(`${prompt}\n\n\`\`\`${fenceLang}\n${body}\n\`\`\``);
+}
+
+function isReplyAdopted(msg: ChatMessage, peerReplies: ChatMessage[]): boolean {
+  if (peerReplies.length < 2 || msg.excludeFromContext) return false;
+  return peerReplies.every((peer) => peer.id === msg.id || Boolean(peer.excludeFromContext));
+}
+
+function closeSelectionPopover(): void {
+  selectionPopover.value = null;
+}
+
+function updateSelectionPopoverFromMouseUp(ev: MouseEvent): void {
+  if (store.isSelectingMessages || typeof window === "undefined") {
+    closeSelectionPopover();
+    return;
+  }
+  const target = ev.target as HTMLElement | null;
+  if (
+    target?.closest(
+      "button, input, textarea, select, .mf-selection-popover, .mf-context-menu, .mf-report-export-menu",
+    )
+  ) {
+    return;
+  }
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+    closeSelectionPopover();
+    return;
+  }
+  const text = sel.toString().trim();
+  if (text.length < 2) {
+    closeSelectionPopover();
+    return;
+  }
+  const range = sel.getRangeAt(0);
+  const ancestor =
+    range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.commonAncestorContainer as HTMLElement)
+      : range.commonAncestorContainer.parentElement;
+  if (!ancestor || !containerRef.value?.contains(ancestor)) {
+    closeSelectionPopover();
+    return;
+  }
+  const msgNode = ancestor.closest<HTMLElement>("[data-msg-id]");
+  const msgId = msgNode?.getAttribute("data-msg-id");
+  if (!msgId) {
+    closeSelectionPopover();
+    return;
+  }
+  const msg = store.activeMessages.find((m) => m.id === msgId);
+  if (!msg || msg.kind === "context_divider") {
+    closeSelectionPopover();
+    return;
+  }
+  const rect = range.getBoundingClientRect();
+  if (!rect || (rect.width === 0 && rect.height === 0)) {
+    closeSelectionPopover();
+    return;
+  }
+  const x = Math.max(12, Math.min(rect.left + rect.width / 2, window.innerWidth - 140));
+  const y = Math.max(52, rect.top - 10);
+  selectionPopover.value = {
+    x,
+    y,
+    messageId: msg.id,
+    senderName: senderLabel(msg),
+    selectedText: text.slice(0, 6000),
+  };
+}
+
+function applySelectionQuote(quoteOnly: boolean): void {
+  const pop = selectionPopover.value;
+  if (!pop) return;
+  store.replyDraft = {
+    messageId: pop.messageId,
+    senderName: pop.senderName,
+    excerpt: pop.selectedText.replace(/\s+/g, " ").slice(0, 140),
+    selectedText: pop.selectedText,
+    quoteOnly,
+  };
+  closeSelectionPopover();
+  try {
+    window.getSelection()?.removeAllRanges();
+  } catch {
+    // Ignore selection clear errors
+  }
+}
+
+function handleGlobalReportMenuMouseDown(ev: MouseEvent): void {
+  const target = ev.target instanceof Node ? ev.target : null;
+  if (reportContextMenu.value) {
+    const el = reportContextMenuRef.value;
+    if (!el || !target || !el.contains(target)) {
+      closeReportContextMenu();
+    }
+  }
+  if (openReportExportId.value) {
+    const el = target instanceof HTMLElement ? target.closest(".mf-report-export-wrap") : null;
+    if (!el) {
+      openReportExportId.value = null;
+    }
+  }
+  if (selectionPopover.value) {
+    const el = selectionPopoverRef.value;
+    if (!el || !target || !el.contains(target)) {
+      closeSelectionPopover();
+    }
+  }
 }
 
 function handleGlobalReportMenuKeydown(ev: KeyboardEvent): void {
-  if (ev.key === "Escape" && reportContextMenu.value) {
-    closeReportContextMenu();
+  if (ev.key === "Escape") {
+    if (reportContextMenu.value) closeReportContextMenu();
+    if (openReportExportId.value) openReportExportId.value = null;
+    if (selectionPopover.value) closeSelectionPopover();
   }
 }
 
@@ -263,6 +426,17 @@ const timelineMultiBotTurns = computed(() => {
   return map;
 });
 
+const timelinePeerRepliesByMsgId = computed(() => {
+  const map = new Map<string, ChatMessage[]>();
+  if (!isGroupView.value || isCompareGridMode.value) return map;
+  for (const turn of timelineMultiBotTurns.value.values()) {
+    for (const r of turn.replies) {
+      map.set(r.id, turn.replies);
+    }
+  }
+  return map;
+});
+
 function pruneHiddenSelection(): void {
   if (!store.isSelectingMessages || !isFilterActive.value) return;
   const visibleIds = new Set(filteredMessages.value.map((m) => m.id));
@@ -422,6 +596,12 @@ function handleScroll(): void {
   if (reportContextMenu.value) {
     closeReportContextMenu();
   }
+  if (openReportExportId.value) {
+    openReportExportId.value = null;
+  }
+  if (selectionPopover.value) {
+    closeSelectionPopover();
+  }
   const el = containerRef.value;
   if (!el) return;
   updateScrollIndicators();
@@ -433,9 +613,36 @@ function handleScroll(): void {
 function handleContentClick(ev: MouseEvent): void {
   const target = ev.target as HTMLElement | null;
   if (!target) return;
+  const mermaidZoomBtn = target.closest(".mf-mermaid-zoom-btn") as HTMLElement | null;
+  if (mermaidZoomBtn) {
+    const svg = extractMermaidSvgFromElement(mermaidZoomBtn);
+    if (svg) {
+      store.openSvgLightbox(svg);
+    } else {
+      store.showToast(t("msg.mermaidNotReady"));
+    }
+    return;
+  }
+  const mermaidExportBtn = target.closest(".mf-mermaid-export-btn") as HTMLElement | null;
+  if (mermaidExportBtn) {
+    const svg = extractMermaidSvgFromElement(mermaidExportBtn);
+    if (svg) {
+      const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      downloadSvgMarkup(svg, `moonstone-diagram-${ts}.svg`);
+      store.showToast(t("lightbox.exportedSvg"));
+    } else {
+      store.showToast(t("msg.mermaidNotReady"));
+    }
+    return;
+  }
   const mermaidToggleBtn = target.closest(".mf-mermaid-toggle-btn") as HTMLElement | null;
   if (mermaidToggleBtn) {
     toggleMermaidSource(mermaidToggleBtn);
+    return;
+  }
+  const codeFoldBtn = target.closest(".mf-code-fold-btn, .mf-code-fold-fade") as HTMLElement | null;
+  if (codeFoldBtn) {
+    toggleCodeBlockFold(codeFoldBtn);
     return;
   }
   const copyBtn = target.closest(".mf-copy-btn") as HTMLElement | null;
@@ -552,6 +759,9 @@ watch(
   () => store.activeChatId,
   async () => {
     closeReportContextMenu();
+    openReportExportId.value = null;
+    closeSelectionPopover();
+    expandedBuildDiffIds.value = {};
     batchConfirmKind.value = null;
     singleDeleteConfirmId.value = null;
     lastSelectedAnchorId.value = null;
@@ -687,7 +897,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="mf-message-stage">
-  <div ref="containerRef" class="mf-message-list" @scroll="handleScroll" @click="handleContentClick">
+  <div ref="containerRef" class="mf-message-list" @scroll="handleScroll" @click="handleContentClick" @mouseup="updateSelectionPopoverFromMouseUp">
     <!-- Sticky Multi-Select Batch Deletion Bar -->
     <div v-if="store.isSelectingMessages" class="mf-multiselect-bar" @click.stop>
       <div class="mf-multiselect-info">
@@ -957,6 +1167,22 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="mf-compare-col-actions">
                   <button
+                    v-if="item.replies.length >= 2"
+                    type="button"
+                    class="mf-msg-action-btn"
+                    :class="{ 'is-adopted': isReplyAdopted(msg, item.replies) }"
+                    :title="t('msg.adoptSolutionTitle')"
+                    @click.stop="
+                      void store.adoptCompareReply(
+                        msg.chatId,
+                        msg.id,
+                        item.replies.map((r) => r.id),
+                      )
+                    "
+                  >
+                    {{ isReplyAdopted(msg, item.replies) ? t("msg.adoptedBtn") : t("msg.adoptBtn") }}
+                  </button>
+                  <button
                     type="button"
                     class="mf-msg-action-btn"
                     @click.stop="startReply(msg)"
@@ -996,7 +1222,62 @@ onBeforeUnmount(() => {
               </details>
               <!-- eslint-disable-next-line vue/no-v-html -->
               <div v-if="msg.text" class="mf-markdown" v-html="renderMarkdown(botReplyText(msg.text))" />
-              <div v-if="msg.usage || msg.durationMs || msg.modelName" class="mf-usage-meta">
+              <!-- Auto Readonly Git Diff Summary Card after Build-Mode Turn -->
+        <div
+          v-if="msg.buildDiffSummary && msg.buildDiffSummary.files.length > 0"
+          class="mf-build-diff-card"
+          @click.stop
+        >
+          <div class="mf-build-diff-head">
+            <span class="mf-build-diff-title">
+              📝 {{
+                t("msg.buildDiffCardTitle", {
+                  branch: msg.buildDiffSummary.branch || "git",
+                  count: msg.buildDiffSummary.files.length,
+                })
+              }}
+            </span>
+            <div class="mf-build-diff-actions">
+              <button
+                type="button"
+                class="mf-mini-btn"
+                @click="toggleBuildDiffExpanded(msg.id)"
+              >
+                {{ isBuildDiffExpanded(msg.id) ? t("msg.collapse") : t("msg.buildDiffViewBtn") }}
+              </button>
+              <button
+                type="button"
+                class="mf-mini-btn primary"
+                :title="t('msg.buildDiffReviewTitle')"
+                @click="sendBuildDiffForReview(msg)"
+              >
+                🔍 {{ t("msg.buildDiffReviewBtn") }}
+              </button>
+            </div>
+          </div>
+          <div class="mf-build-diff-files">
+            <span
+              v-for="f in msg.buildDiffSummary.files"
+              :key="f.relPath"
+              class="mf-build-diff-file-chip"
+              :title="f.relPath"
+            >
+              {{ f.relPath }}
+            </span>
+          </div>
+          <div v-if="isBuildDiffExpanded(msg.id)" class="mf-build-diff-body">
+            <div
+              v-for="f in msg.buildDiffSummary.files"
+              :key="`diff_${f.relPath}`"
+              class="mf-build-diff-file-block"
+            >
+              <div class="mf-build-diff-file-name">{{ f.relPath }}</div>
+              <pre class="mf-build-diff-pre"><code>{{ f.content }}</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="msg.usage || msg.durationMs || msg.modelName" class="mf-usage-meta">
                 {{ formatUsageSummary(msg.usage, msg.durationMs, msg.modelName) }}
               </div>
             </div>
@@ -1089,13 +1370,35 @@ onBeforeUnmount(() => {
               >
                 {{ t("msg.copyBtn") }}
               </button>
-              <button
-                type="button"
-                class="mf-mini-btn"
-                @click="store.exportReportToMarkdown(msg)"
-              >
-                📤 .md
-              </button>
+              <div class="mf-report-export-wrap">
+                <button
+                  type="button"
+                  class="mf-mini-btn"
+                  @click.stop="toggleReportExportMenu(msg.id)"
+                >
+                  📤 {{ t("msg.exportContentBtn") }} ▾
+                </button>
+                <div
+                  v-if="openReportExportId === msg.id"
+                  class="mf-report-export-menu"
+                  @click.stop
+                >
+                  <button
+                    type="button"
+                    class="mf-context-menu-item"
+                    @click="void handleExportReportMarkdown(msg)"
+                  >
+                    <span>📝 {{ t("msg.exportFormatMd") }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="mf-context-menu-item"
+                    @click="void handleExportReportPdf(msg)"
+                  >
+                    <span>📄 {{ t("msg.exportFormatPdf") }}</span>
+                  </button>
+                </div>
+              </div>
               <button
                 type="button"
                 class="mf-mini-btn"
@@ -1256,6 +1559,26 @@ onBeforeUnmount(() => {
                 </option>
               </select>
               <button
+                v-if="timelinePeerRepliesByMsgId.has(msg.id)"
+                type="button"
+                class="mf-msg-action-btn"
+                :class="{ 'is-adopted': isReplyAdopted(msg, timelinePeerRepliesByMsgId.get(msg.id) || []) }"
+                :title="t('msg.adoptSolutionTitle')"
+                @click.stop="
+                  void store.adoptCompareReply(
+                    msg.chatId,
+                    msg.id,
+                    (timelinePeerRepliesByMsgId.get(msg.id) || []).map((r) => r.id),
+                  )
+                "
+              >
+                {{
+                  isReplyAdopted(msg, timelinePeerRepliesByMsgId.get(msg.id) || [])
+                    ? t("msg.adoptedBtn")
+                    : t("msg.adoptBtn")
+                }}
+              </button>
+              <button
                 type="button"
                 class="mf-msg-action-btn"
                 :title="msg.excludeFromContext ? t('msg.includeTitle') : t('msg.excludeTitle')"
@@ -1409,6 +1732,61 @@ onBeforeUnmount(() => {
           <span v-for="(r, idx) in msg.reactions" :key="idx" class="mf-reaction-chip">
             {{ r.emoji }}
           </span>
+        </div>
+
+        <!-- Auto Readonly Git Diff Summary Card after Build-Mode Turn -->
+        <div
+          v-if="msg.buildDiffSummary && msg.buildDiffSummary.files.length > 0"
+          class="mf-build-diff-card"
+          @click.stop
+        >
+          <div class="mf-build-diff-head">
+            <span class="mf-build-diff-title">
+              📝 {{
+                t("msg.buildDiffCardTitle", {
+                  branch: msg.buildDiffSummary.branch || "git",
+                  count: msg.buildDiffSummary.files.length,
+                })
+              }}
+            </span>
+            <div class="mf-build-diff-actions">
+              <button
+                type="button"
+                class="mf-mini-btn"
+                @click="toggleBuildDiffExpanded(msg.id)"
+              >
+                {{ isBuildDiffExpanded(msg.id) ? t("msg.collapse") : t("msg.buildDiffViewBtn") }}
+              </button>
+              <button
+                type="button"
+                class="mf-mini-btn primary"
+                :title="t('msg.buildDiffReviewTitle')"
+                @click="sendBuildDiffForReview(msg)"
+              >
+                🔍 {{ t("msg.buildDiffReviewBtn") }}
+              </button>
+            </div>
+          </div>
+          <div class="mf-build-diff-files">
+            <span
+              v-for="f in msg.buildDiffSummary.files"
+              :key="f.relPath"
+              class="mf-build-diff-file-chip"
+              :title="f.relPath"
+            >
+              {{ f.relPath }}
+            </span>
+          </div>
+          <div v-if="isBuildDiffExpanded(msg.id)" class="mf-build-diff-body">
+            <div
+              v-for="f in msg.buildDiffSummary.files"
+              :key="`diff_${f.relPath}`"
+              class="mf-build-diff-file-block"
+            >
+              <div class="mf-build-diff-file-name">{{ f.relPath }}</div>
+              <pre class="mf-build-diff-pre"><code>{{ f.content }}</code></pre>
+            </div>
+          </div>
         </div>
 
         <div v-if="msg.usage || msg.durationMs || msg.modelName" class="mf-usage-meta">
@@ -1583,12 +1961,16 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="mf-context-menu-item"
-        @click="
-          void store.exportReportToMarkdown(reportContextMenu.msg);
-          closeReportContextMenu();
-        "
+        @click="void handleExportReportMarkdown(reportContextMenu.msg)"
       >
-        <span>📤 .md</span>
+        <span>📤 {{ t("msg.exportContentMd") }}</span>
+      </button>
+      <button
+        type="button"
+        class="mf-context-menu-item"
+        @click="void handleExportReportPdf(reportContextMenu.msg)"
+      >
+        <span>📄 {{ t("msg.exportContentPdf") }}</span>
       </button>
       <button
         type="button"
@@ -1626,6 +2008,33 @@ onBeforeUnmount(() => {
         "
       >
         <span>🗑 {{ t("common.delete") }}</span>
+      </button>
+    </div>
+  </Teleport>
+
+  <Teleport to="body">
+    <div
+      v-if="selectionPopover"
+      ref="selectionPopoverRef"
+      class="mf-selection-popover"
+      :style="{ left: `${selectionPopover.x}px`, top: `${selectionPopover.y}px` }"
+      @mousedown.prevent
+      @click.stop
+    >
+      <button
+        type="button"
+        class="mf-mini-btn primary"
+        @click="applySelectionQuote(false)"
+      >
+        💬 {{ t("msg.selectionAskBtn") }}
+      </button>
+      <button
+        type="button"
+        class="mf-mini-btn"
+        :title="t('msg.selectionQuoteOnlyTitle')"
+        @click="applySelectionQuote(true)"
+      >
+        🎯 {{ t("msg.selectionQuoteOnlyBtn") }}
       </button>
     </div>
   </Teleport>

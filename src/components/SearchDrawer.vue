@@ -1,9 +1,14 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { SearchHit } from "@/types/workbench";
 import { searchPersistedMessages } from "@/utils/nativeBridge";
+import {
+  buildSearchSnippetSegments,
+  filterSearchHits,
+  type SearchKindFilter,
+} from "@/utils/search";
 import { formatTime } from "@/utils/id";
 
 const props = defineProps<{ open: boolean }>();
@@ -13,39 +18,106 @@ const store = useWorkbenchStore();
 const { t } = useI18n();
 const query = ref("");
 const scopeCurrentOnly = ref(true);
-const hits = ref<SearchHit[]>([]);
+const filterProjectId = ref("");
+const filterBotId = ref("");
+const filterKind = ref<SearchKindFilter>("all");
+const rawHits = ref<SearchHit[]>([]);
 const searching = ref(false);
+let searchTimer: number | null = null;
+let searchSeq = 0;
 
-async function runSearch(): Promise<void> {
+const projectChatIdSet = computed<Set<string> | null>(() => {
+  if (scopeCurrentOnly.value || !filterProjectId.value) return null;
+  const set = new Set<string>();
+  for (const r of store.requirements) {
+    if (r.projectId === filterProjectId.value) {
+      set.add(r.chatId);
+    }
+  }
+  return set;
+});
+
+const filteredHits = computed(() =>
+  filterSearchHits(rawHits.value, {
+    projectChatIds: projectChatIdSet.value,
+    botId: filterBotId.value || undefined,
+    kind: filterKind.value,
+  }),
+);
+
+async function runSearchNow(): Promise<void> {
   const q = query.value.trim();
+  const seq = ++searchSeq;
   if (!q) {
-    hits.value = [];
+    rawHits.value = [];
+    searching.value = false;
     return;
   }
   searching.value = true;
   try {
-    hits.value = await searchPersistedMessages(
+    const res = await searchPersistedMessages(
       q,
       scopeCurrentOnly.value ? store.activeChatId : undefined,
-      80,
+      160,
     );
+    if (seq === searchSeq) {
+      rawHits.value = res;
+    }
   } finally {
-    searching.value = false;
+    if (seq === searchSeq) {
+      searching.value = false;
+    }
   }
 }
 
-watch([query, scopeCurrentOnly], () => {
-  void runSearch();
+function scheduleSearch(immediate = false): void {
+  if (searchTimer !== null) {
+    window.clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+  if (!query.value.trim()) {
+    searchSeq += 1;
+    rawHits.value = [];
+    searching.value = false;
+    return;
+  }
+  if (immediate) {
+    void runSearchNow();
+    return;
+  }
+  searching.value = true;
+  searchTimer = window.setTimeout(() => {
+    searchTimer = null;
+    void runSearchNow();
+  }, 200);
+}
+
+watch(query, () => {
+  scheduleSearch(false);
+});
+
+watch(scopeCurrentOnly, (curOnly) => {
+  if (curOnly) {
+    filterProjectId.value = "";
+  }
+  scheduleSearch(true);
 });
 
 watch(
   () => props.open,
   (isOpen) => {
     if (isOpen && query.value.trim()) {
-      void runSearch();
+      scheduleSearch(true);
     }
   },
 );
+
+onBeforeUnmount(() => {
+  if (searchTimer !== null) {
+    window.clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+});
 
 async function jumpToHit(hit: SearchHit): Promise<void> {
   await store.navigateToChatId(hit.chat_id, hit.id);
@@ -86,24 +158,92 @@ function chatLabel(chatId: string): string {
         <input v-model="scopeCurrentOnly" type="checkbox" />
         <span>{{ t("searchDrawer.currentOnly") }}</span>
       </label>
+
+      <div class="mf-search-filter-pills">
+        <button
+          type="button"
+          class="mf-mini-btn"
+          :class="{ primary: filterKind === 'all' }"
+          @click="filterKind = 'all'"
+        >
+          {{ t("searchDrawer.kindAll") }}
+        </button>
+        <button
+          type="button"
+          class="mf-mini-btn"
+          :class="{ primary: filterKind === 'reports' }"
+          @click="filterKind = 'reports'"
+        >
+          📋 {{ t("searchDrawer.kindReports") }}
+        </button>
+        <button
+          type="button"
+          class="mf-mini-btn"
+          :class="{ primary: filterKind === 'pinned' }"
+          @click="filterKind = 'pinned'"
+        >
+          📌 {{ t("searchDrawer.kindPinned") }}
+        </button>
+      </div>
+
+      <div class="mf-search-filter-selects">
+        <select
+          v-if="!scopeCurrentOnly && store.projects.length > 0"
+          v-model="filterProjectId"
+          class="mf-select mf-search-select"
+        >
+          <option value="">{{ t("searchDrawer.allProjects") }}</option>
+          <option v-for="p in store.projects" :key="p.id" :value="p.id">
+            {{ p.name }}
+          </option>
+        </select>
+        <select
+          v-if="store.bots.length > 0"
+          v-model="filterBotId"
+          class="mf-select mf-search-select"
+        >
+          <option value="">{{ t("searchDrawer.allBots") }}</option>
+          <option v-for="b in store.bots" :key="b.id" :value="b.id">
+            {{ b.name }}
+          </option>
+        </select>
+      </div>
+
+      <div v-if="query.trim() && !searching" class="mf-search-count-hint">
+        {{ t("searchDrawer.hitCount", { count: filteredHits.length }) }}
+      </div>
     </div>
 
     <div class="mf-search-results">
       <div v-if="searching" class="mf-muted-center">{{ t("searchDrawer.searching") }}</div>
-      <div v-else-if="query.trim() && hits.length === 0" class="mf-muted-center">{{ t("searchDrawer.empty") }}</div>
+      <div v-else-if="query.trim() && filteredHits.length === 0" class="mf-muted-center">
+        {{ t("searchDrawer.empty") }}
+      </div>
       <button
-        v-for="hit in hits"
+        v-for="hit in filteredHits"
         :key="hit.id"
         type="button"
         class="mf-search-hit"
         @click="jumpToHit(hit)"
       >
         <div class="mf-hit-meta">
-          <span class="mf-hit-sender">{{ hit.sender_name }}</span>
+          <span class="mf-hit-sender">
+            <span v-if="hit.is_report">📋 </span>
+            <span v-if="hit.pinned">📌 </span>
+            {{ hit.sender_name }}
+          </span>
           <span class="mf-hit-chat">{{ chatLabel(hit.chat_id) }}</span>
           <span class="mf-hit-time">{{ formatTime(hit.created_at) }}</span>
         </div>
-        <div class="mf-hit-text">{{ hit.text.slice(0, 180) }}</div>
+        <div class="mf-hit-text">
+          <template
+            v-for="(seg, sIdx) in buildSearchSnippetSegments(hit.text, query, 180)"
+            :key="`${hit.id}_s_${sIdx}`"
+          >
+            <mark v-if="seg.hit" class="mf-search-mark">{{ seg.text }}</mark>
+            <template v-else>{{ seg.text }}</template>
+          </template>
+        </div>
       </button>
     </div>
   </aside>

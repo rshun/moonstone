@@ -157,15 +157,27 @@ const allQuickSnippets = computed(() => [
   })),
 ]);
 
+type ComposerPopoverKind = "plus" | "slash" | "skill" | "snippets" | "context" | "git";
+
+function closeAllComposerPopovers(except?: ComposerPopoverKind): void {
+  if (except !== "plus") plusMenuOpen.value = false;
+  if (except !== "slash") manualCmdMenuOpen.value = false;
+  if (except !== "skill") skillMenuOpen.value = false;
+  if (except !== "snippets") snippetsMenuOpen.value = false;
+  if (except !== "context") contextPopoverOpen.value = false;
+  if (except !== "git") gitPopoverOpen.value = false;
+}
+
 function toggleSnippetsMenu(): void {
-  snippetsMenuOpen.value = !snippetsMenuOpen.value;
-  if (snippetsMenuOpen.value) {
-    plusMenuOpen.value = false;
-    manualCmdMenuOpen.value = false;
-    skillMenuOpen.value = false;
-    contextPopoverOpen.value = false;
-    gitPopoverOpen.value = false;
-  }
+  const next = !snippetsMenuOpen.value;
+  closeAllComposerPopovers(next ? "snippets" : undefined);
+  snippetsMenuOpen.value = next;
+}
+
+function toggleContextPopover(): void {
+  const next = !contextPopoverOpen.value;
+  closeAllComposerPopovers(next ? "context" : undefined);
+  contextPopoverOpen.value = next;
 }
 
 function insertSnippet(content: string): void {
@@ -199,11 +211,10 @@ async function handleAddSnippet(): Promise<void> {
 }
 
 function toggleSkillMenu(): void {
-  skillMenuOpen.value = !skillMenuOpen.value;
+  const next = !skillMenuOpen.value;
+  closeAllComposerPopovers(next ? "skill" : undefined);
+  skillMenuOpen.value = next;
   if (skillMenuOpen.value) {
-    plusMenuOpen.value = false;
-    manualCmdMenuOpen.value = false;
-    snippetsMenuOpen.value = false;
     skillSearchQuery.value = "";
   }
 }
@@ -526,11 +537,9 @@ async function loadGitSnapshot(kind: "status" | "diff" | "diff_staged" | "log"):
 }
 
 async function openGitContextPopover(): Promise<void> {
-  plusMenuOpen.value = false;
-  manualCmdMenuOpen.value = false;
-  skillMenuOpen.value = false;
-  contextPopoverOpen.value = false;
-  gitPopoverOpen.value = !gitPopoverOpen.value;
+  const next = !gitPopoverOpen.value;
+  closeAllComposerPopovers(next ? "git" : undefined);
+  gitPopoverOpen.value = next;
   if (gitPopoverOpen.value) {
     await loadGitSnapshot(gitKind.value);
   }
@@ -698,17 +707,15 @@ watch(inputText, (val) => {
 });
 
 function togglePlusMenu(): void {
-  plusMenuOpen.value = !plusMenuOpen.value;
-  if (plusMenuOpen.value) {
-    manualCmdMenuOpen.value = false;
-    skillMenuOpen.value = false;
-  }
+  const next = !plusMenuOpen.value;
+  closeAllComposerPopovers(next ? "plus" : undefined);
+  plusMenuOpen.value = next;
 }
 
 function toggleSlashMenu(): void {
-  manualCmdMenuOpen.value = !manualCmdMenuOpen.value;
-  plusMenuOpen.value = false;
-  skillMenuOpen.value = false;
+  const next = !manualCmdMenuOpen.value;
+  closeAllComposerPopovers(next ? "slash" : undefined);
+  manualCmdMenuOpen.value = next;
   slashDismissed.value = false;
   selectedCmdIndex.value = 0;
   if (manualCmdMenuOpen.value) {
@@ -1796,7 +1803,7 @@ onBeforeUnmount(() => {
                   budget: formatTokenCount(contextPlanPreview.breakdown.budgetTokens),
                 })
               "
-              @click="contextPopoverOpen = !contextPopoverOpen"
+              @click="toggleContextPopover"
             >
               <span class="mf-ctx-dot" :class="meterTierClass" />
               <span>
