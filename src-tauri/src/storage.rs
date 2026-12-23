@@ -1,8 +1,14 @@
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+static NEXT_EXPORT_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
+const EXPORT_SNAPSHOT_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredMessage {
@@ -32,14 +38,128 @@ pub struct SearchHit {
     pub pinned: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageCursor {
+    pub created_at: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredMessagePage {
+    pub messages: Vec<StoredMessage>,
+    pub has_more_before: bool,
+    pub has_more_after: bool,
+    pub oldest_cursor: Option<MessageCursor>,
+    pub newest_cursor: Option<MessageCursor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredLocateWindow {
+    pub found: bool,
+    pub page: StoredMessagePage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatOutlineNode {
+    pub id: String,
+    pub chat_id: String,
+    pub sender_type: String,
+    pub sender_name: String,
+    pub bot_id: String,
+    pub kind: String,
+    pub pinned: bool,
+    pub use_as_context_anchor: bool,
+    pub exclude_from_context: bool,
+    pub snippet: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatExportTopicManifest {
+    pub chat_id: String,
+    pub expected_count: usize,
+    pub expected_ids: Vec<String>,
+    pub oldest_cursor: Option<MessageCursor>,
+    pub newest_cursor: Option<MessageCursor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSnapshotManifest {
+    pub snapshot_id: String,
+    pub created_at: String,
+    pub topics: Vec<ChatExportTopicManifest>,
+}
+
+enum ExportSnapshotBackend {
+    WalReadConn(Connection),
+    FrozenMemory(HashMap<String, Vec<StoredMessage>>),
+}
+
+struct ExportSnapshotEntry {
+    created_instant: Instant,
+    backend: ExportSnapshotBackend,
+}
+
+fn map_stored_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
+    Ok(StoredMessage {
+        id: row.get(0)?,
+        chat_id: row.get(1)?,
+        bot_id: row.get(2)?,
+        seq_id: row.get(3)?,
+        sender_type: row.get(4)?,
+        sender_name: row.get(5)?,
+        text: row.get(6)?,
+        payload_json: row.get(7)?,
+        created_at: row.get(8)?,
+    })
+}
+
+fn make_cursor(msg: &StoredMessage) -> MessageCursor {
+    MessageCursor {
+        created_at: msg.created_at.clone(),
+        id: msg.id.clone(),
+    }
+}
+
+fn collapse_outline_snippet(raw: &str, max_chars: usize) -> String {
+    let mut normalized = String::new();
+    let mut prev_ws = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                normalized.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_ws = false;
+        }
+        if normalized.chars().count() >= max_chars {
+            break;
+        }
+    }
+    normalized.trim().to_string()
+}
+
 pub struct LocalStore {
     conn: Mutex<Connection>,
+    db_path: Option<PathBuf>,
+    export_snapshots: Mutex<HashMap<String, ExportSnapshotEntry>>,
 }
 
 impl LocalStore {
     pub fn open(db_path: &Path) -> Result<Self, String> {
-        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create data dir: {e}"))?;
+        let is_memory = db_path == Path::new(":memory:") || db_path.to_string_lossy() == ":memory:";
+        if !is_memory {
+            if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|e| format!("create data dir: {e}"))?;
+            }
         }
         let conn = Connection::open(db_path).map_err(|e| format!("open sqlite: {e}"))?;
         conn.execute_batch(
@@ -73,6 +193,9 @@ impl LocalStore {
             CREATE INDEX IF NOT EXISTS idx_messages_chat_time
                 ON messages (chat_id, created_at ASC);
 
+            CREATE INDEX IF NOT EXISTS idx_messages_chat_time_id
+                ON messages (chat_id, created_at ASC, id ASC);
+
             CREATE TABLE IF NOT EXISTS bot_cursors (
                 bot_id TEXT PRIMARY KEY,
                 last_seq_id INTEGER NOT NULL DEFAULT 0,
@@ -84,6 +207,12 @@ impl LocalStore {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            db_path: if is_memory {
+                None
+            } else {
+                Some(db_path.to_path_buf())
+            },
+            export_snapshots: Mutex::new(HashMap::new()),
         })
     }
 
@@ -201,38 +330,807 @@ impl LocalStore {
     }
 
     pub fn list_messages(&self, chat_id: &str, limit: i64) -> Result<Vec<StoredMessage>, String> {
+        let page = self.query_messages_page(chat_id, "latest", limit, None, None)?;
+        Ok(page.messages)
+    }
+
+    pub fn query_messages_page(
+        &self,
+        chat_id: &str,
+        mode: &str,
+        limit: i64,
+        cursor: Option<&MessageCursor>,
+        upper_bound: Option<&MessageCursor>,
+    ) -> Result<StoredMessagePage, String> {
+        let cid = chat_id.trim();
+        if cid.is_empty() {
+            return Ok(StoredMessagePage {
+                messages: Vec::new(),
+                has_more_before: false,
+                has_more_after: false,
+                oldest_cursor: None,
+                newest_cursor: None,
+            });
+        }
+        let page_size: usize = if limit <= 0 {
+            500
+        } else {
+            limit.clamp(1, 2000) as usize
+        };
+        let fetch_limit = (page_size + 1) as i64;
         let conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
-        let lim = if limit <= 0 || limit > 2000 { 500 } else { limit };
-        let mut stmt = conn
-            .prepare(
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("begin query_messages_page tx: {e}"))?;
+
+        let has_older_than = |c: &MessageCursor| -> Result<bool, String> {
+            let found: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM messages
+                     WHERE chat_id = ?1
+                       AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
+                     LIMIT 1",
+                    params![cid, c.created_at, c.id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("check has_more_before: {e}"))?;
+            Ok(found.is_some())
+        };
+
+        let has_newer_than = |c: &MessageCursor, ub: Option<&MessageCursor>| -> Result<bool, String> {
+            let found: Option<i64> = if let Some(bound) = ub {
+                tx.query_row(
+                    "SELECT 1 FROM messages
+                     WHERE chat_id = ?1
+                       AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))
+                       AND (created_at < ?4 OR (created_at = ?4 AND id <= ?5))
+                     LIMIT 1",
+                    params![cid, c.created_at, c.id, bound.created_at, bound.id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("check bounded has_more_after: {e}"))?
+            } else {
+                tx.query_row(
+                    "SELECT 1 FROM messages
+                     WHERE chat_id = ?1
+                       AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))
+                     LIMIT 1",
+                    params![cid, c.created_at, c.id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("check has_more_after: {e}"))?
+            };
+            Ok(found.is_some())
+        };
+
+        let (messages, has_more_before, has_more_after) = match mode {
+            "latest" => {
+                let mut rows = Vec::new();
+                if let Some(ub) = upper_bound {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at
+                             FROM messages
+                             WHERE chat_id = ?1
+                               AND (created_at < ?2 OR (created_at = ?2 AND id <= ?3))
+                             ORDER BY created_at DESC, id DESC
+                             LIMIT ?4",
+                        )
+                        .map_err(|e| format!("prepare latest bounded: {e}"))?;
+                    let mapped = stmt
+                        .query_map(params![cid, ub.created_at, ub.id, fetch_limit], map_stored_message_row)
+                        .map_err(|e| format!("query latest bounded: {e}"))?;
+                    for item in mapped {
+                        rows.push(item.map_err(|e| format!("scan latest bounded: {e}"))?);
+                    }
+                } else {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at
+                             FROM messages
+                             WHERE chat_id = ?1
+                             ORDER BY created_at DESC, id DESC
+                             LIMIT ?2",
+                        )
+                        .map_err(|e| format!("prepare latest: {e}"))?;
+                    let mapped = stmt
+                        .query_map(params![cid, fetch_limit], map_stored_message_row)
+                        .map_err(|e| format!("query latest: {e}"))?;
+                    for item in mapped {
+                        rows.push(item.map_err(|e| format!("scan latest: {e}"))?);
+                    }
+                }
+                let more_before = rows.len() > page_size;
+                if more_before {
+                    rows.truncate(page_size);
+                }
+                rows.reverse();
+                let more_after = if let Some(last) = rows.last() {
+                    has_newer_than(&make_cursor(last), upper_bound)?
+                } else {
+                    false
+                };
+                (rows, more_before, more_after)
+            }
+            "before" => {
+                let c = cursor.ok_or_else(|| "missing cursor for 'before' mode".to_string())?;
+                let mut rows = Vec::new();
+                if let Some(ub) = upper_bound {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at
+                             FROM messages
+                             WHERE chat_id = ?1
+                               AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
+                               AND (created_at < ?4 OR (created_at = ?4 AND id <= ?5))
+                             ORDER BY created_at DESC, id DESC
+                             LIMIT ?6",
+                        )
+                        .map_err(|e| format!("prepare before bounded: {e}"))?;
+                    let mapped = stmt
+                        .query_map(
+                            params![cid, c.created_at, c.id, ub.created_at, ub.id, fetch_limit],
+                            map_stored_message_row,
+                        )
+                        .map_err(|e| format!("query before bounded: {e}"))?;
+                    for item in mapped {
+                        rows.push(item.map_err(|e| format!("scan before bounded: {e}"))?);
+                    }
+                } else {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at
+                             FROM messages
+                             WHERE chat_id = ?1
+                               AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
+                             ORDER BY created_at DESC, id DESC
+                             LIMIT ?4",
+                        )
+                        .map_err(|e| format!("prepare before: {e}"))?;
+                    let mapped = stmt
+                        .query_map(params![cid, c.created_at, c.id, fetch_limit], map_stored_message_row)
+                        .map_err(|e| format!("query before: {e}"))?;
+                    for item in mapped {
+                        rows.push(item.map_err(|e| format!("scan before: {e}"))?);
+                    }
+                }
+                let more_before = rows.len() > page_size;
+                if more_before {
+                    rows.truncate(page_size);
+                }
+                rows.reverse();
+                let more_after = if let Some(last) = rows.last() {
+                    has_newer_than(&make_cursor(last), upper_bound)?
+                } else {
+                    let exists_at_or_after: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM messages
+                             WHERE chat_id = ?1
+                               AND (created_at > ?2 OR (created_at = ?2 AND id >= ?3))
+                             LIMIT 1",
+                            params![cid, c.created_at, c.id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| format!("check empty before has_more_after: {e}"))?;
+                    exists_at_or_after.is_some()
+                };
+                (rows, more_before, more_after)
+            }
+            "earliest" => {
+                let mut rows = Vec::new();
+                if let Some(ub) = upper_bound {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at
+                             FROM messages
+                             WHERE chat_id = ?1
+                               AND (created_at < ?2 OR (created_at = ?2 AND id <= ?3))
+                             ORDER BY created_at ASC, id ASC
+                             LIMIT ?4",
+                        )
+                        .map_err(|e| format!("prepare earliest bounded: {e}"))?;
+                    let mapped = stmt
+                        .query_map(params![cid, ub.created_at, ub.id, fetch_limit], map_stored_message_row)
+                        .map_err(|e| format!("query earliest bounded: {e}"))?;
+                    for item in mapped {
+                        rows.push(item.map_err(|e| format!("scan earliest bounded: {e}"))?);
+                    }
+                } else {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at
+                             FROM messages
+                             WHERE chat_id = ?1
+                             ORDER BY created_at ASC, id ASC
+                             LIMIT ?2",
+                        )
+                        .map_err(|e| format!("prepare earliest: {e}"))?;
+                    let mapped = stmt
+                        .query_map(params![cid, fetch_limit], map_stored_message_row)
+                        .map_err(|e| format!("query earliest: {e}"))?;
+                    for item in mapped {
+                        rows.push(item.map_err(|e| format!("scan earliest: {e}"))?);
+                    }
+                }
+                let more_after = rows.len() > page_size;
+                if more_after {
+                    rows.truncate(page_size);
+                }
+                (rows, false, more_after)
+            }
+            "after" => {
+                let c = cursor.ok_or_else(|| "missing cursor for 'after' mode".to_string())?;
+                let mut rows = Vec::new();
+                if let Some(ub) = upper_bound {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at
+                             FROM messages
+                             WHERE chat_id = ?1
+                               AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))
+                               AND (created_at < ?4 OR (created_at = ?4 AND id <= ?5))
+                             ORDER BY created_at ASC, id ASC
+                             LIMIT ?6",
+                        )
+                        .map_err(|e| format!("prepare after bounded: {e}"))?;
+                    let mapped = stmt
+                        .query_map(
+                            params![cid, c.created_at, c.id, ub.created_at, ub.id, fetch_limit],
+                            map_stored_message_row,
+                        )
+                        .map_err(|e| format!("query after bounded: {e}"))?;
+                    for item in mapped {
+                        rows.push(item.map_err(|e| format!("scan after bounded: {e}"))?);
+                    }
+                } else {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at
+                             FROM messages
+                             WHERE chat_id = ?1
+                               AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))
+                             ORDER BY created_at ASC, id ASC
+                             LIMIT ?4",
+                        )
+                        .map_err(|e| format!("prepare after: {e}"))?;
+                    let mapped = stmt
+                        .query_map(params![cid, c.created_at, c.id, fetch_limit], map_stored_message_row)
+                        .map_err(|e| format!("query after: {e}"))?;
+                    for item in mapped {
+                        rows.push(item.map_err(|e| format!("scan after: {e}"))?);
+                    }
+                }
+                let more_after = rows.len() > page_size;
+                if more_after {
+                    rows.truncate(page_size);
+                }
+                let more_before = if let Some(first) = rows.first() {
+                    has_older_than(&make_cursor(first))?
+                } else {
+                    let exists_at_or_before: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM messages
+                             WHERE chat_id = ?1
+                               AND (created_at < ?2 OR (created_at = ?2 AND id <= ?3))
+                             LIMIT 1",
+                            params![cid, c.created_at, c.id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| format!("check empty after has_more_before: {e}"))?;
+                    exists_at_or_before.is_some()
+                };
+                (rows, more_before, more_after)
+            }
+            other => return Err(format!("unsupported message page mode: {other}")),
+        };
+
+        let oldest_cursor = messages.first().map(make_cursor);
+        let newest_cursor = messages.last().map(make_cursor);
+        Ok(StoredMessagePage {
+            messages,
+            has_more_before,
+            has_more_after,
+            oldest_cursor,
+            newest_cursor,
+        })
+    }
+
+    pub fn locate_message_window(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        before_count: i64,
+        after_count: i64,
+    ) -> Result<StoredLocateWindow, String> {
+        let cid = chat_id.trim();
+        let mid = message_id.trim();
+        if cid.is_empty() || mid.is_empty() {
+            return Ok(StoredLocateWindow {
+                found: false,
+                page: StoredMessagePage {
+                    messages: Vec::new(),
+                    has_more_before: false,
+                    has_more_after: false,
+                    oldest_cursor: None,
+                    newest_cursor: None,
+                },
+            });
+        }
+        let before_cap = before_count.clamp(0, 1000) as usize;
+        let after_cap = after_count.clamp(0, 1000) as usize;
+        let conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("begin locate_message_window tx: {e}"))?;
+
+        let target: Option<StoredMessage> = tx
+            .query_row(
                 "SELECT id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at
                  FROM messages
-                 WHERE chat_id = ?1
-                 ORDER BY created_at ASC, rowid ASC
-                 LIMIT ?2",
+                 WHERE chat_id = ?1 AND id = ?2",
+                params![cid, mid],
+                map_stored_message_row,
             )
-            .map_err(|e| format!("prepare list_messages: {e}"))?;
-        let rows = stmt
-            .query_map(params![chat_id, lim], |row| {
-                Ok(StoredMessage {
-                    id: row.get(0)?,
-                    chat_id: row.get(1)?,
-                    bot_id: row.get(2)?,
-                    seq_id: row.get(3)?,
-                    sender_type: row.get(4)?,
-                    sender_name: row.get(5)?,
-                    text: row.get(6)?,
-                    payload_json: row.get(7)?,
-                    created_at: row.get(8)?,
-                })
-            })
-            .map_err(|e| format!("query list_messages: {e}"))?;
+            .optional()
+            .map_err(|e| format!("query locate target: {e}"))?;
 
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(|e| format!("scan message: {e}"))?);
+        let Some(target_msg) = target else {
+            return Ok(StoredLocateWindow {
+                found: false,
+                page: StoredMessagePage {
+                    messages: Vec::new(),
+                    has_more_before: false,
+                    has_more_after: false,
+                    oldest_cursor: None,
+                    newest_cursor: None,
+                },
+            });
+        };
+
+        let mut before_rows = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at
+                     FROM messages
+                     WHERE chat_id = ?1
+                       AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT ?4",
+                )
+                .map_err(|e| format!("prepare locate before: {e}"))?;
+            let mapped = stmt
+                .query_map(
+                    params![cid, target_msg.created_at, target_msg.id, (before_cap + 1) as i64],
+                    map_stored_message_row,
+                )
+                .map_err(|e| format!("query locate before: {e}"))?;
+            for item in mapped {
+                before_rows.push(item.map_err(|e| format!("scan locate before: {e}"))?);
+            }
         }
-        Ok(out)
+        let has_more_before = before_rows.len() > before_cap;
+        if has_more_before {
+            before_rows.truncate(before_cap);
+        }
+        before_rows.reverse();
+
+        let mut after_rows = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at
+                     FROM messages
+                     WHERE chat_id = ?1
+                       AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))
+                     ORDER BY created_at ASC, id ASC
+                     LIMIT ?4",
+                )
+                .map_err(|e| format!("prepare locate after: {e}"))?;
+            let mapped = stmt
+                .query_map(
+                    params![cid, target_msg.created_at, target_msg.id, (after_cap + 1) as i64],
+                    map_stored_message_row,
+                )
+                .map_err(|e| format!("query locate after: {e}"))?;
+            for item in mapped {
+                after_rows.push(item.map_err(|e| format!("scan locate after: {e}"))?);
+            }
+        }
+        let has_more_after = after_rows.len() > after_cap;
+        if has_more_after {
+            after_rows.truncate(after_cap);
+        }
+
+        let mut combined = Vec::with_capacity(before_rows.len() + 1 + after_rows.len());
+        combined.extend(before_rows);
+        combined.push(target_msg);
+        combined.extend(after_rows);
+
+        let oldest_cursor = combined.first().map(make_cursor);
+        let newest_cursor = combined.last().map(make_cursor);
+        Ok(StoredLocateWindow {
+            found: true,
+            page: StoredMessagePage {
+                messages: combined,
+                has_more_before,
+                has_more_after,
+                oldest_cursor,
+                newest_cursor,
+            },
+        })
+    }
+
+    pub fn list_chat_outline(&self, chat_id: &str) -> Result<Vec<ChatOutlineNode>, String> {
+        let cid = chat_id.trim();
+        if cid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, chat_id, bot_id, sender_type, sender_name, text, payload_json, created_at
+                 FROM messages
+                 WHERE chat_id = ?1
+                 ORDER BY created_at ASC, id ASC",
+            )
+            .map_err(|e| format!("prepare list_chat_outline: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![cid], |row| {
+                let id: String = row.get(0)?;
+                let chat_id: String = row.get(1)?;
+                let bot_id: String = row.get(2)?;
+                let sender_type: String = row.get(3)?;
+                let sender_name: String = row.get(4)?;
+                let text: String = row.get(5)?;
+                let payload_json: String = row.get(6)?;
+                let created_at: String = row.get(7)?;
+                Ok((id, chat_id, bot_id, sender_type, sender_name, text, payload_json, created_at))
+            })
+            .map_err(|e| format!("query list_chat_outline: {e}"))?;
+
+        let mut outline = Vec::new();
+        for item in rows {
+            let (id, chat_id, bot_id, sender_type, sender_name, text, payload_json, created_at) =
+                item.map_err(|e| format!("scan outline row: {e}"))?;
+            let mut kind = String::from("message");
+            let mut pinned = false;
+            let mut use_as_context_anchor = false;
+            let mut exclude_from_context = false;
+            let mut deleted = false;
+            let mut summary_text = String::new();
+
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload_json) {
+                if let Some(k) = val.get("kind").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    kind = k.to_string();
+                }
+                pinned = val.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+                exclude_from_context = val
+                    .get("excludeFromContext")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                deleted = val
+                    .get("deletedAt")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty());
+                if kind == "context_divider" {
+                    use_as_context_anchor = val
+                        .get("useAsContextAnchor")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    if let Some(s) = val.get("summary").and_then(|v| v.as_str()) {
+                        summary_text = s.to_string();
+                    }
+                }
+            }
+            if deleted {
+                continue;
+            }
+            let is_outline_node = sender_type == "user" || kind == "context_divider" || pinned;
+            if !is_outline_node {
+                continue;
+            }
+            let raw_snippet = if kind == "context_divider" && !summary_text.trim().is_empty() {
+                &summary_text
+            } else {
+                &text
+            };
+            outline.push(ChatOutlineNode {
+                id,
+                chat_id,
+                sender_type,
+                sender_name,
+                bot_id,
+                kind,
+                pinned,
+                use_as_context_anchor,
+                exclude_from_context,
+                snippet: collapse_outline_snippet(raw_snippet, 120),
+                created_at,
+            });
+        }
+        Ok(outline)
+    }
+
+    fn query_topic_manifest_on_conn(
+        conn: &Connection,
+        chat_id: &str,
+    ) -> Result<ChatExportTopicManifest, String> {
+        let cid = chat_id.trim();
+        let expected_count_i64: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE chat_id = ?1",
+                params![cid],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("count snapshot messages: {e}"))?;
+        let expected_count = expected_count_i64.max(0) as usize;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, created_at
+                 FROM messages
+                 WHERE chat_id = ?1
+                 ORDER BY created_at ASC, id ASC",
+            )
+            .map_err(|e| format!("prepare snapshot manifest ids: {e}"))?;
+        let rows = stmt
+            .query_map(params![cid], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("query snapshot manifest ids: {e}"))?;
+
+        let mut expected_ids = Vec::with_capacity(expected_count);
+        let mut oldest_cursor: Option<MessageCursor> = None;
+        let mut newest_cursor: Option<MessageCursor> = None;
+        for item in rows {
+            let (id, created_at) = item.map_err(|e| format!("scan snapshot manifest id: {e}"))?;
+            if oldest_cursor.is_none() {
+                oldest_cursor = Some(MessageCursor {
+                    created_at: created_at.clone(),
+                    id: id.clone(),
+                });
+            }
+            newest_cursor = Some(MessageCursor {
+                created_at,
+                id: id.clone(),
+            });
+            expected_ids.push(id);
+        }
+
+        if expected_ids.len() != expected_count {
+            return Err(format!(
+                "snapshot manifest count mismatch for {cid}: count={expected_count}, ids={}",
+                expected_ids.len()
+            ));
+        }
+
+        Ok(ChatExportTopicManifest {
+            chat_id: cid.to_owned(),
+            expected_count,
+            expected_ids,
+            oldest_cursor,
+            newest_cursor,
+        })
+    }
+
+    pub fn begin_export_snapshot(
+        &self,
+        chat_ids: &[String],
+    ) -> Result<ExportSnapshotManifest, String> {
+        let mut unique_chats = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for raw in chat_ids {
+            let cid = raw.trim();
+            if !cid.is_empty() && seen.insert(cid.to_owned()) {
+                unique_chats.push(cid.to_owned());
+            }
+        }
+
+        let snapshot_id = format!(
+            "exp_snap_{}_{}",
+            Utc::now().timestamp_millis(),
+            NEXT_EXPORT_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let created_at = Utc::now().to_rfc3339();
+
+        let (topics, backend) = if let Some(ref path) = self.db_path {
+            let rconn = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| format!("open snapshot read connection: {e}"))?;
+            rconn
+                .execute_batch("PRAGMA busy_timeout = 5000; BEGIN DEFERRED;")
+                .map_err(|e| format!("begin snapshot read tx: {e}"))?;
+            // Force acquisition of the WAL read mark immediately even when `unique_chats` is empty
+            let _: i64 = rconn
+                .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
+                .map_err(|e| format!("pin wal read mark: {e}"))?;
+            let mut manifests = Vec::with_capacity(unique_chats.len());
+            for cid in &unique_chats {
+                manifests.push(Self::query_topic_manifest_on_conn(&rconn, cid)?);
+            }
+            (manifests, ExportSnapshotBackend::WalReadConn(rconn))
+        } else {
+            let conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| format!("begin memory snapshot tx: {e}"))?;
+            let mut manifests = Vec::with_capacity(unique_chats.len());
+            let mut frozen = HashMap::with_capacity(unique_chats.len());
+            for cid in &unique_chats {
+                manifests.push(Self::query_topic_manifest_on_conn(&tx, cid)?);
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at
+                         FROM messages
+                         WHERE chat_id = ?1
+                         ORDER BY created_at ASC, id ASC",
+                    )
+                    .map_err(|e| format!("prepare memory snapshot rows: {e}"))?;
+                let mapped = stmt
+                    .query_map(params![cid], map_stored_message_row)
+                    .map_err(|e| format!("query memory snapshot rows: {e}"))?;
+                let mut rows = Vec::new();
+                for item in mapped {
+                    rows.push(item.map_err(|e| format!("scan memory snapshot row: {e}"))?);
+                }
+                frozen.insert(cid.clone(), rows);
+            }
+            (manifests, ExportSnapshotBackend::FrozenMemory(frozen))
+        };
+
+        let mut snapshots = self
+            .export_snapshots
+            .lock()
+            .map_err(|_| "snapshot mutex poisoned".to_string())?;
+        let now = Instant::now();
+        snapshots.retain(|_, entry| now.duration_since(entry.created_instant) < EXPORT_SNAPSHOT_TTL);
+        snapshots.insert(
+            snapshot_id.clone(),
+            ExportSnapshotEntry {
+                created_instant: now,
+                backend,
+            },
+        );
+
+        Ok(ExportSnapshotManifest {
+            snapshot_id,
+            created_at,
+            topics,
+        })
+    }
+
+    pub fn read_export_snapshot_page(
+        &self,
+        snapshot_id: &str,
+        chat_id: &str,
+        after_cursor: Option<&MessageCursor>,
+        limit: i64,
+    ) -> Result<StoredMessagePage, String> {
+        let sid = snapshot_id.trim();
+        let cid = chat_id.trim();
+        if sid.is_empty() || cid.is_empty() {
+            return Err("invalid export snapshot or chat id".to_string());
+        }
+        let page_size: usize = if limit <= 0 {
+            500
+        } else {
+            limit.clamp(1, 2000) as usize
+        };
+        let fetch_limit = (page_size + 1) as i64;
+
+        let snapshots = self
+            .export_snapshots
+            .lock()
+            .map_err(|_| "snapshot mutex poisoned".to_string())?;
+        let entry = snapshots
+            .get(sid)
+            .ok_or_else(|| format!("export snapshot not found or expired: {sid}"))?;
+
+        match &entry.backend {
+            ExportSnapshotBackend::WalReadConn(rconn) => {
+                let mut rows = Vec::new();
+                if let Some(c) = after_cursor {
+                    let mut stmt = rconn
+                        .prepare(
+                            "SELECT id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at
+                             FROM messages
+                             WHERE chat_id = ?1
+                               AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))
+                             ORDER BY created_at ASC, id ASC
+                             LIMIT ?4",
+                        )
+                        .map_err(|e| format!("prepare snapshot page after: {e}"))?;
+                    let mapped = stmt
+                        .query_map(params![cid, c.created_at, c.id, fetch_limit], map_stored_message_row)
+                        .map_err(|e| format!("query snapshot page after: {e}"))?;
+                    for item in mapped {
+                        rows.push(item.map_err(|e| format!("scan snapshot page after: {e}"))?);
+                    }
+                } else {
+                    let mut stmt = rconn
+                        .prepare(
+                            "SELECT id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at
+                             FROM messages
+                             WHERE chat_id = ?1
+                             ORDER BY created_at ASC, id ASC
+                             LIMIT ?2",
+                        )
+                        .map_err(|e| format!("prepare snapshot page earliest: {e}"))?;
+                    let mapped = stmt
+                        .query_map(params![cid, fetch_limit], map_stored_message_row)
+                        .map_err(|e| format!("query snapshot page earliest: {e}"))?;
+                    for item in mapped {
+                        rows.push(item.map_err(|e| format!("scan snapshot page earliest: {e}"))?);
+                    }
+                }
+                let has_more_after = rows.len() > page_size;
+                if has_more_after {
+                    rows.truncate(page_size);
+                }
+                let oldest_cursor = rows.first().map(make_cursor);
+                let newest_cursor = rows.last().map(make_cursor);
+                Ok(StoredMessagePage {
+                    messages: rows,
+                    has_more_before: after_cursor.is_some(),
+                    has_more_after,
+                    oldest_cursor,
+                    newest_cursor,
+                })
+            }
+            ExportSnapshotBackend::FrozenMemory(map) => {
+                let all = map.get(cid).map(Vec::as_slice).unwrap_or(&[]);
+                let start_idx = if let Some(c) = after_cursor {
+                    all.iter()
+                        .position(|m| {
+                            m.created_at > c.created_at
+                                || (m.created_at == c.created_at && m.id > c.id)
+                        })
+                        .unwrap_or(all.len())
+                } else {
+                    0
+                };
+                let rem = &all[start_idx..];
+                let has_more_after = rem.len() > page_size;
+                let slice = if has_more_after {
+                    rem[..page_size].to_vec()
+                } else {
+                    rem.to_vec()
+                };
+                let oldest_cursor = slice.first().map(make_cursor);
+                let newest_cursor = slice.last().map(make_cursor);
+                Ok(StoredMessagePage {
+                    messages: slice,
+                    has_more_before: start_idx > 0,
+                    has_more_after,
+                    oldest_cursor,
+                    newest_cursor,
+                })
+            }
+        }
+    }
+
+    pub fn close_export_snapshot(&self, snapshot_id: &str) -> Result<bool, String> {
+        let mut snapshots = self
+            .export_snapshots
+            .lock()
+            .map_err(|_| "snapshot mutex poisoned".to_string())?;
+        if let Some(entry) = snapshots.remove(snapshot_id.trim()) {
+            if let ExportSnapshotBackend::WalReadConn(rconn) = entry.backend {
+                let _ = rconn.execute_batch("ROLLBACK;");
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn search_messages(
@@ -594,5 +1492,392 @@ mod tests {
         let store = LocalStore::open(&db_path).expect("recover partially migrated database");
         store.set_cursor("bot_antigravity", 12).unwrap();
         assert_eq!(store.get_cursor("bot_antigravity").unwrap(), 12);
+    }
+
+    #[test]
+    fn latest_window_and_backward_cursor_preserve_501_and_10000_messages_without_truncating_db() {
+        let store = LocalStore::open(Path::new(":memory:")).expect("open in-memory LocalStore");
+        let chat = "req:grp_default:proj_m1:req_10k";
+
+        // Insert 10,000 messages inside a single SQLite setup block for speed, then verify 501 & 10,000 windows
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO messages (id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at)
+                         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8)",
+                    )
+                    .unwrap();
+                for i in 1..=10_000usize {
+                    let id = format!("msg_{i:05}");
+                    let sender_type = if i % 2 == 1 { "user" } else { "bot" };
+                    let sender_name = if i % 2 == 1 { "You" } else { "AlphaBot" };
+                    let bot_id = if i % 2 == 1 { "" } else { "bot_alpha" };
+                    let text = format!("Synthetic message #{i}");
+                    let ts = chrono::DateTime::from_timestamp(1_796_000_000 + i as i64, 0)
+                        .unwrap()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                    let pinned = i == 1 || i == 5000;
+                    let payload = format!(
+                        r#"{{"id":"{id}","chatId":"{chat}","senderType":"{sender_type}","senderName":"{sender_name}","text":"{text}","pinned":{pinned},"createdAt":"{ts}"}}"#
+                    );
+                    stmt.execute(params![id, chat, bot_id, sender_type, sender_name, text, payload, ts])
+                        .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        // Latest 500 window must expose #9501..#10000 in ascending order (never #1..#500!)
+        let latest = store.query_messages_page(chat, "latest", 500, None, None).unwrap();
+        assert_eq!(latest.messages.len(), 500);
+        assert_eq!(latest.messages.first().unwrap().id, "msg_09501");
+        assert_eq!(latest.messages.last().unwrap().id, "msg_10000");
+        assert!(latest.has_more_before);
+        assert!(!latest.has_more_after);
+
+        // Legacy list_messages(500) also returns the latest 500 in ascending order
+        let legacy_latest = store.list_messages(chat, 500).unwrap();
+        assert_eq!(legacy_latest.first().unwrap().id, "msg_09501");
+        assert_eq!(legacy_latest.last().unwrap().id, "msg_10000");
+
+        // Backward pagination from #9501 all the way back to #1 recovers all 10,000 rows without dupes or gaps
+        let mut cursor = latest.oldest_cursor.clone();
+        let mut collected_backward: Vec<String> = latest.messages.iter().map(|m| m.id.clone()).collect();
+        let mut has_more = latest.has_more_before;
+        while has_more {
+            let page = store
+                .query_messages_page(chat, "before", 500, cursor.as_ref(), None)
+                .unwrap();
+            assert!(!page.messages.is_empty());
+            let mut batch_ids: Vec<String> = page.messages.iter().map(|m| m.id.clone()).collect();
+            batch_ids.extend(collected_backward);
+            collected_backward = batch_ids;
+            cursor = page.oldest_cursor;
+            has_more = page.has_more_before;
+        }
+        assert_eq!(collected_backward.len(), 10_000);
+        assert_eq!(collected_backward.first().unwrap(), "msg_00001");
+        assert_eq!(collected_backward.last().unwrap(), "msg_10000");
+
+        // Complete forward batch read with fixed upper_bound ignores concurrent #10001 inserted mid-read
+        let bound = latest.newest_cursor.clone().unwrap();
+        store
+            .upsert_message(&StoredMessage {
+                id: "msg_10001".into(),
+                chat_id: chat.into(),
+                bot_id: String::new(),
+                seq_id: 0,
+                sender_type: "user".into(),
+                sender_name: "You".into(),
+                text: "Concurrent post-snapshot message".into(),
+                payload_json: r#"{"id":"msg_10001"}"#.into(),
+                created_at: chrono::DateTime::from_timestamp(1_796_010_001, 0)
+                    .unwrap()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            })
+            .unwrap();
+
+        let mut forward_ids = Vec::new();
+        let first_batch = store
+            .query_messages_page(chat, "earliest", 2000, None, Some(&bound))
+            .unwrap();
+        forward_ids.extend(first_batch.messages.iter().map(|m| m.id.clone()));
+        let mut after_cursor = first_batch.newest_cursor;
+        let mut more_after = first_batch.has_more_after;
+        while more_after {
+            let next_batch = store
+                .query_messages_page(chat, "after", 2000, after_cursor.as_ref(), Some(&bound))
+                .unwrap();
+            forward_ids.extend(next_batch.messages.iter().map(|m| m.id.clone()));
+            after_cursor = next_batch.newest_cursor;
+            more_after = next_batch.has_more_after;
+        }
+        assert_eq!(forward_ids.len(), 10_000);
+        assert_eq!(forward_ids, collected_backward);
+    }
+
+    #[test]
+    fn same_timestamp_cross_page_order_is_stable_regardless_of_insertion_rowid() {
+        let store = LocalStore::open(Path::new(":memory:")).expect("open in-memory LocalStore");
+        let chat = "req:grp_default:proj_m1:req_r25";
+        let shared_ts = "2026-12-20T08:00:00.000Z";
+
+        // Insert 25 identical-timestamp rows in non-monotonic stride-7 permutation
+        let mut order = Vec::new();
+        let mut pos = 0usize;
+        let mut used = std::collections::HashSet::new();
+        while order.len() < 25 {
+            while used.contains(&pos) {
+                pos = (pos + 1) % 25;
+            }
+            used.insert(pos);
+            order.push(pos + 1);
+            pos = (pos + 7) % 25;
+        }
+
+        for idx in order {
+            let id = format!("same_ts_{idx:03}");
+            store
+                .upsert_message(&StoredMessage {
+                    id: id.clone(),
+                    chat_id: chat.into(),
+                    bot_id: String::new(),
+                    seq_id: 0,
+                    sender_type: "user".into(),
+                    sender_name: "You".into(),
+                    text: format!("Row {idx}"),
+                    payload_json: format!(r#"{{"id":"{id}"}}"#),
+                    created_at: shared_ts.into(),
+                })
+                .unwrap();
+        }
+
+        let expected: Vec<String> = (1..=25).map(|i| format!("same_ts_{i:03}")).collect();
+
+        // Page backward 7 at a time
+        let mut back_pages = Vec::new();
+        let head = store.query_messages_page(chat, "latest", 7, None, None).unwrap();
+        back_pages.push(head.messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>());
+        let mut cur = head.oldest_cursor;
+        let mut more = head.has_more_before;
+        while more {
+            let p = store.query_messages_page(chat, "before", 7, cur.as_ref(), None).unwrap();
+            back_pages.push(p.messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>());
+            cur = p.oldest_cursor;
+            more = p.has_more_before;
+        }
+        back_pages.reverse();
+        let stitched_back: Vec<String> = back_pages.into_iter().flatten().collect();
+        assert_eq!(stitched_back, expected);
+
+        // Page forward 7 at a time
+        let mut stitched_fwd = Vec::new();
+        let start = store.query_messages_page(chat, "earliest", 7, None, None).unwrap();
+        stitched_fwd.extend(start.messages.iter().map(|m| m.id.clone()));
+        let mut fcur = start.newest_cursor;
+        let mut fmore = start.has_more_after;
+        while fmore {
+            let p = store.query_messages_page(chat, "after", 7, fcur.as_ref(), None).unwrap();
+            stitched_fwd.extend(p.messages.iter().map(|m| m.id.clone()));
+            fcur = p.newest_cursor;
+            fmore = p.has_more_after;
+        }
+        assert_eq!(stitched_fwd, expected);
+    }
+
+    #[test]
+    fn locate_message_window_and_outline_handle_missing_targets_and_corrupt_payload_gracefully() {
+        let store = LocalStore::open(Path::new(":memory:")).expect("open in-memory LocalStore");
+        let chat = "req:grp_default:proj_m1:req_locate";
+
+        for i in 1..=20usize {
+            let id = format!("m_{i:02}");
+            let ts = format!("2026-12-21T00:00:{i:02}.000Z");
+            let (sender_type, payload) = if i == 5 {
+                (
+                    "system",
+                    serde_json::json!({
+                        "id": id,
+                        "kind": "context_divider",
+                        "summary": "## Report #5\nKey summary",
+                        "useAsContextAnchor": true
+                    })
+                    .to_string(),
+                )
+            } else if i == 10 {
+                // Corrupt payload_json on a user message
+                ("user", format!(r#"{{"id":"{id}","corrupt_json":"#))
+            } else if i == 14 {
+                // Pinned bot reply
+                ("bot", format!(r#"{{"id":"{id}","pinned":true}}"#))
+            } else if i % 2 == 1 {
+                ("user", format!(r#"{{"id":"{id}"}}"#))
+            } else {
+                ("bot", format!(r#"{{"id":"{id}"}}"#))
+            };
+            store
+                .upsert_message(&StoredMessage {
+                    id,
+                    chat_id: chat.into(),
+                    bot_id: if sender_type == "bot" { "bot_a".into() } else { String::new() },
+                    seq_id: 0,
+                    sender_type: sender_type.into(),
+                    sender_name: sender_type.into(),
+                    text: format!("Text {i}"),
+                    payload_json: payload,
+                    created_at: ts,
+                })
+                .unwrap();
+        }
+
+        let located = store.locate_message_window(chat, "m_10", 3, 3).unwrap();
+        assert!(located.found);
+        let ids: Vec<String> = located.page.messages.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(ids, vec!["m_07", "m_08", "m_09", "m_10", "m_11", "m_12", "m_13"]);
+        assert!(located.page.has_more_before);
+        assert!(located.page.has_more_after);
+
+        let missing = store.locate_message_window(chat, "m_99", 3, 3).unwrap();
+        assert!(!missing.found);
+        assert!(missing.page.messages.is_empty());
+
+        let outline = store.list_chat_outline(chat).unwrap();
+        let outline_ids: Vec<&str> = outline.iter().map(|n| n.id.as_str()).collect();
+        assert!(outline_ids.contains(&"m_01"));
+        assert!(outline_ids.contains(&"m_05")); // report divider
+        assert!(outline_ids.contains(&"m_10")); // user row even with corrupt payload_json
+        assert!(outline_ids.contains(&"m_14")); // pinned bot reply
+        assert!(!outline_ids.contains(&"m_02")); // unpinned ordinary bot reply excluded from outline
+    }
+
+    #[test]
+    fn export_snapshot_isolates_concurrent_inserts_updates_and_deletes_on_wal_disk_db() {
+        let unique = format!(
+            "moonstone_wal_snap_{}_{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let db_path = std::env::temp_dir().join("moonstone_tests").join(unique);
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+
+        let store = LocalStore::open(&db_path).expect("open disk WAL LocalStore");
+        let chat_main = "req:grp_default:proj_r24:req_2001";
+        let chat_empty = "req:grp_default:proj_r24:req_empty";
+
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO messages (id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at)
+                         VALUES (?1, ?2, '', 0, 'user', 'You', ?3, ?4, ?5)",
+                    )
+                    .unwrap();
+                for i in 1..=2001usize {
+                    let id = format!("msg_{i:05}");
+                    let text = format!("Original snapshot body #{i}");
+                    let ts = chrono::DateTime::from_timestamp(1_797_000_000 + i as i64, 0)
+                        .unwrap()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                    let payload = serde_json::json!({
+                        "id": id,
+                        "chatId": chat_main,
+                        "senderType": "user",
+                        "senderName": "You",
+                        "text": text,
+                        "createdAt": ts
+                    })
+                    .to_string();
+                    stmt.execute(params![id, chat_main, text, payload, ts]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        // Capture WAL export snapshot covering both 2,001-message topic and empty topic
+        let manifest = store
+            .begin_export_snapshot(&[chat_main.to_string(), chat_empty.to_string()])
+            .unwrap();
+        assert_eq!(manifest.topics.len(), 2);
+        assert_eq!(manifest.topics[0].expected_count, 2001);
+        assert_eq!(manifest.topics[0].expected_ids.len(), 2001);
+        assert_eq!(manifest.topics[1].expected_count, 0);
+        assert!(manifest.topics[1].expected_ids.is_empty());
+
+        // Read batch 1 (500 rows)
+        let batch1 = store
+            .read_export_snapshot_page(&manifest.snapshot_id, chat_main, None, 500)
+            .unwrap();
+        assert_eq!(batch1.messages.len(), 500);
+        assert!(batch1.has_more_after);
+
+        // Concurrent mutations mid-export on main connection:
+        // 1) Update #600 (in upcoming batch 2)
+        // 2) Delete #1200 (in upcoming batch 3)
+        // 3) Insert #2002 and insert into previously empty topic
+        store
+            .upsert_message(&StoredMessage {
+                id: "msg_00600".into(),
+                chat_id: chat_main.into(),
+                bot_id: String::new(),
+                seq_id: 0,
+                sender_type: "user".into(),
+                sender_name: "You".into(),
+                text: "MUTATED AFTER SNAPSHOT".into(),
+                payload_json: r#"{"id":"msg_00600","text":"MUTATED AFTER SNAPSHOT"}"#.into(),
+                created_at: chrono::DateTime::from_timestamp(1_797_000_600, 0)
+                    .unwrap()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            })
+            .unwrap();
+        store
+            .delete_messages_by_ids(chat_main, &["msg_01200".into()], &[])
+            .unwrap();
+        store
+            .upsert_message(&StoredMessage {
+                id: "msg_02002".into(),
+                chat_id: chat_main.into(),
+                bot_id: String::new(),
+                seq_id: 0,
+                sender_type: "user".into(),
+                sender_name: "You".into(),
+                text: "NEW AFTER SNAPSHOT".into(),
+                payload_json: r#"{"id":"msg_02002"}"#.into(),
+                created_at: chrono::DateTime::from_timestamp(1_797_002_002, 0)
+                    .unwrap()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            })
+            .unwrap();
+        store
+            .upsert_message(&StoredMessage {
+                id: "empty_late_1".into(),
+                chat_id: chat_empty.into(),
+                bot_id: String::new(),
+                seq_id: 0,
+                sender_type: "user".into(),
+                sender_name: "You".into(),
+                text: "LATE EMPTY CHAT ROW".into(),
+                payload_json: r#"{"id":"empty_late_1"}"#.into(),
+                created_at: "2026-12-25T00:00:00.000Z".into(),
+            })
+            .unwrap();
+
+        // Finish reading remaining snapshot batches: must match t0 manifest 100%
+        let mut collected = batch1.messages;
+        let mut cur = batch1.newest_cursor;
+        let mut more = batch1.has_more_after;
+        while more {
+            let next = store
+                .read_export_snapshot_page(&manifest.snapshot_id, chat_main, cur.as_ref(), 500)
+                .unwrap();
+            collected.extend(next.messages);
+            cur = next.newest_cursor;
+            more = next.has_more_after;
+        }
+        assert_eq!(collected.len(), 2001);
+        assert_eq!(
+            collected.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            manifest.topics[0].expected_ids
+        );
+        let row600 = collected.iter().find(|m| m.id == "msg_00600").unwrap();
+        assert_eq!(row600.text, "Original snapshot body #600");
+        assert!(collected.iter().any(|m| m.id == "msg_01200"));
+
+        let empty_snap = store
+            .read_export_snapshot_page(&manifest.snapshot_id, chat_empty, None, 500)
+            .unwrap();
+        assert!(empty_snap.messages.is_empty());
+
+        assert!(store.close_export_snapshot(&manifest.snapshot_id).unwrap());
+        drop(store);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
     }
 }

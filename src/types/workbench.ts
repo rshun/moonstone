@@ -502,6 +502,8 @@ export interface ChatMessage {
   compactedAt?: string;
   pinned?: boolean;
   buildDiffSummary?: BuildDiffSummary;
+  parseDegraded?: boolean;
+  parseDegradedReason?: string;
   createdAt: string;
   updatedAt?: string;
   deletedAt?: string | null;
@@ -523,10 +525,14 @@ export interface ActiveProgress {
 
 export interface ProjectWriteLock {
   project_id: string;
+  project_name?: string;
   requirement_id: string;
   requirement_title: string;
   acquired_at: string;
   lease_id?: string;
+  write_paths?: string[];
+  conflict_kind?: "same_project" | "overlapping_physical_scope" | "unverifiable_physical_scope" | string;
+  conflict_path?: string;
 }
 
 export interface SearchHit {
@@ -538,6 +544,72 @@ export interface SearchHit {
   bot_id?: string;
   is_report?: boolean;
   pinned?: boolean;
+}
+
+export interface MessageCursor {
+  createdAt: string;
+  id: string;
+}
+
+export type MessagePageMode = "latest" | "before" | "after" | "earliest";
+
+export interface ChatOutlineNode {
+  id: string;
+  chatId: string;
+  senderType: ChatMessage["senderType"];
+  senderName: string;
+  botId: string;
+  kind: "message" | "context_divider";
+  pinned: boolean;
+  useAsContextAnchor: boolean;
+  excludeFromContext: boolean;
+  snippet: string;
+  createdAt: string;
+}
+
+export interface ReadingReturnPosition {
+  chatId: string;
+  anchorMessageId: string | null;
+  scrollTop: number;
+  aiFilterBotIds: string[];
+  aiFilterIncludeUser: boolean;
+  aiFilterOnlyReports: boolean;
+}
+
+export interface ChatExportTopicManifest {
+  chatId: string;
+  expectedCount: number;
+  expectedIds: string[];
+  oldestCursor: MessageCursor | null;
+  newestCursor: MessageCursor | null;
+}
+
+export interface ExportSnapshotManifest {
+  snapshotId: string;
+  createdAt: string;
+  topics: ChatExportTopicManifest[];
+}
+
+export interface ExportDegradedItem {
+  chatId: string;
+  topicTitle?: string;
+  messageId: string;
+  reason: string;
+}
+
+export interface ExportIntegritySummary {
+  status: "complete" | "partial";
+  complete: boolean;
+  expectedTopics: number;
+  exportedTopics: number;
+  emptyTopics: number;
+  expectedMessages: number;
+  normalCount: number;
+  degradedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  activelyExcludedCount: number;
+  degradedItems: ExportDegradedItem[];
 }
 
 export type ActiveChatTarget =
@@ -630,6 +702,8 @@ export interface ProjectExportSettings {
 export interface ProjectExportBundleV2 {
   schema: "moonstone.project_export.v2" | "mayflower.project_export.v2";
   exportedAt: string;
+  exportStatus?: "complete" | "partial";
+  exportIntegrity?: ExportIntegritySummary;
   project: ProjectItem;
   settings: ProjectExportSettings;
   topicCount: number;
@@ -640,6 +714,8 @@ export interface ProjectExportBundleV2 {
 export interface TopicExportBundle {
   schema: "moonstone.topic_export.v1" | "mayflower.topic_export.v1";
   exportedAt: string;
+  exportStatus?: "complete" | "partial";
+  exportIntegrity?: ExportIntegritySummary;
   topic: RequirementItem;
   messageCount: number;
   messages: ChatMessage[];

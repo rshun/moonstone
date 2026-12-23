@@ -425,6 +425,17 @@ export const messages = {
   "reportTranscript": ["{0}\n\nTopic: {1}{2}\n\n## Eligible messages ({3})\n{4}", "{0}\n\n话题标题：{1}{2}\n\n## 本阶段有效对话记录（共 {3} 条）\n{4}"],
   "untitledTopic": ["Untitled topic", "未命名话题"],
   "qwen": ["Qwen", "千问 Qwen"],
+  "targetMessageNotFoundOrDeleted": ["Target message not found (it may have been deleted).", "未找到目标消息（可能已被删除）。"],
+  "partialExportBannerTitle": ["⚠️ **Partial export** (degraded records included by user confirmation)", "⚠️ **部分导出**（已按用户确认保留解析降级记录）"],
+  "partialExportBannerCounts": ["- **Integrity summary**: {0} normal · {1} degraded · {2} failed · {3} skipped (active exclusions: {4})", "- **完整性对账**：正常 {0} 条 · 降级 {1} 条 · 失败 {2} 条 · 跳过 {3} 条（主动排除：{4} 条）"],
+  "partialExportBannerDegradedItem": ["  - Degraded `{0}` ({1}): {2}", "  - 降级记录 `{0}`（{1}）：{2}"],
+  "exportSnapshotVerificationFailed": ["Export verification failed ({0}). No file was created.", "导出完整性校验未通过（{0}），未生成导出文件。"],
+  "partialExportSavedSummary": ["Partial export saved to {0} ({1} normal, {2} degraded).", "部分导出已保存至 {0}（正常 {1} 条，降级 {2} 条）。"],
+  "partialExportCanceled": ["Partial export canceled. No file was created.", "已取消部分导出，未生成任何导出文件。"],
+  "openedSystemPrintDialogForPdf": ["Opened the system Print dialog. Confirm in the dialog to save the PDF.", "已打开系统打印窗口，请在打印对话框中确认保存 PDF。"],
+  "overlappingWriteScopeBlocked": ["Write blocked: folder {0} overlaps with active writable task “{1}” in project “{2}”. Wait for it to finish.", "已阻止并发写入：可写目录 {0} 与项目「{2}」中正在执行的任务「{1}」存在物理目录重叠，请等待其完成后再试。"],
+  "unverifiableWriteScopeBlocked": ["Write blocked: could not verify physical folder identity ({0}) while another project holds a write lock.", "已阻止并发写入：其他项目持有写锁期间无法核实目录物理身份（{0}），为安全起见拒绝并发写入。"],
+  "unknownWriteCapabilityBlocked": ["Write blocked: {0} has unverified write capability boundaries. Switch to read-only mode or choose another bot.", "已阻止受控写入：{0} 的执行层可写边界未知或无法核实，请切换只读模式或更换渠道。"],
 } as const;
 
 export function msgText(key: keyof typeof messages, ...args: unknown[]): string {

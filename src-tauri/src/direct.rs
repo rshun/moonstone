@@ -53,14 +53,60 @@ fn validate_direct_mode_work_dir(
     provider: &str,
     direct_mode: &str,
     bound_work_dir: Option<&Path>,
+    authorized_write_dirs: Option<&[String]>,
 ) -> Result<(), String> {
-    if supported(provider) && direct_mode == "build" && bound_work_dir.is_none() {
+    if !supported(provider) || direct_mode != "build" {
+        return Ok(());
+    }
+    let Some(work_dir) = bound_work_dir else {
         return Err(native_format!(
             "{} requires a valid linked project folder in build mode", "{} 可写模式（build）要求当前话题所属项目已绑定有效工作目录",
             direct_provider_label(provider)
         ));
+    };
+    if let Some(write_dirs) = authorized_write_dirs {
+        let work_norm = normalize_canonical_dir_components(work_dir);
+        let covered = !work_norm.is_empty()
+            && write_dirs.iter().any(|raw| {
+                let Some(canon) = resolve_exec_work_dir(Some(raw.as_str())) else {
+                    return false;
+                };
+                let auth_norm = normalize_canonical_dir_components(&canon);
+                // Direct CLIs execute at `work_dir` root; authorized dir must cover the whole `work_dir`
+                !auth_norm.is_empty() && work_norm.starts_with(&auth_norm)
+            });
+        if !covered {
+            return Err(native_format!(
+                "{} build mode requires writable authorization for the entire project folder ({}). Narrower subdirectory or read-only scopes are blocked.",
+                "{} 可写模式（build）要求对整个项目工作目录（{}）明确授予可写权限；只读或仅子目录授权范围已被执行层阻断。",
+                direct_provider_label(provider),
+                work_dir.to_string_lossy()
+            ));
+        }
     }
     Ok(())
+}
+
+fn normalize_canonical_dir_components(path: &Path) -> Vec<String> {
+    path.components()
+        .filter_map(|comp| {
+            use std::path::Component;
+            match comp {
+                Component::Prefix(p) => Some(if cfg!(windows) {
+                    p.as_os_str().to_string_lossy().to_lowercase()
+                } else {
+                    p.as_os_str().to_string_lossy().into_owned()
+                }),
+                Component::RootDir => Some("/".to_owned()),
+                Component::Normal(seg) => Some(if cfg!(windows) {
+                    seg.to_string_lossy().to_lowercase()
+                } else {
+                    seg.to_string_lossy().into_owned()
+                }),
+                Component::CurDir | Component::ParentDir => None,
+            }
+        })
+        .collect()
 }
 
 fn direct_provider_label(provider: &str) -> &'static str {
@@ -1506,6 +1552,7 @@ pub(super) fn run(
     id: String,
     data_dir: Option<&Path>,
     work_dir: Option<&str>,
+    authorized_write_dirs: Option<&[String]>,
     app: Option<&AppHandle>,
 ) -> Result<ApiChatResult, String> {
     let started = Instant::now();
@@ -1517,7 +1564,12 @@ pub(super) fn run(
     let bin = executable(provider)?;
     let temp_dir = cli_work_dir(provider)?;
     let bound_work_dir = resolve_exec_work_dir(work_dir);
-    validate_direct_mode_work_dir(provider, direct_mode, bound_work_dir.as_deref())?;
+    validate_direct_mode_work_dir(
+        provider,
+        direct_mode,
+        bound_work_dir.as_deref(),
+        authorized_write_dirs,
+    )?;
     let exec_cwd = bound_work_dir.as_deref().unwrap_or(&temp_dir);
     let temp_images = prepare_direct_images(provider, messages, &temp_dir, &id)?;
     let v2 = provider == "opencode" && opencode_major(&bin, exec_cwd, &id)? == 2;
@@ -1787,8 +1839,49 @@ mod tests {
             assert_eq!(sanitize_direct_mode(p, None).unwrap(), "plan");
             assert_eq!(sanitize_direct_mode(p, Some("build")).unwrap(), "build");
             assert!(sanitize_direct_mode(p, Some("admin")).is_err());
-            assert!(validate_direct_mode_work_dir(p, "build", None).is_err());
-            assert!(validate_direct_mode_work_dir(p, "build", Some(Path::new("."))).is_ok());
+            assert!(validate_direct_mode_work_dir(p, "build", None, None).is_err());
+            assert!(validate_direct_mode_work_dir(p, "build", Some(Path::new(".")), None).is_ok());
+
+            let tmp_base = std::env::temp_dir()
+                .join("moonstone_r32_cli_tests")
+                .join(format!("{p}_{}", std::process::id()));
+            let tmp_sub = tmp_base.join("docs");
+            let tmp_outside = std::env::temp_dir()
+                .join("moonstone_r32_cli_tests")
+                .join(format!("{p}_outside_{}", std::process::id()));
+            std::fs::create_dir_all(&tmp_sub).unwrap();
+            std::fs::create_dir_all(&tmp_outside).unwrap();
+            let canon_root = resolve_exec_work_dir(Some(&tmp_base.to_string_lossy())).unwrap();
+
+            // Read-only writeDirs ([]) blocks build mode at execution layer
+            assert!(validate_direct_mode_work_dir(p, "build", Some(&canon_root), Some(&[])).is_err());
+            // Subdirectory-only writeDirs ([workDir/docs]) blocks build mode (scope too broad!)
+            assert!(validate_direct_mode_work_dir(
+                p,
+                "build",
+                Some(&canon_root),
+                Some(&[tmp_sub.to_string_lossy().into_owned()])
+            )
+            .is_err());
+            // Unrelated outside dir blocks build mode
+            assert!(validate_direct_mode_work_dir(
+                p,
+                "build",
+                Some(&canon_root),
+                Some(&[tmp_outside.to_string_lossy().into_owned()])
+            )
+            .is_err());
+            // Project root authorization succeeds
+            assert!(validate_direct_mode_work_dir(
+                p,
+                "build",
+                Some(&canon_root),
+                Some(&[tmp_base.to_string_lossy().into_owned()])
+            )
+            .is_ok());
+
+            let _ = std::fs::remove_dir_all(&tmp_base);
+            let _ = std::fs::remove_dir_all(&tmp_outside);
         }
         assert!(sanitize_direct_mode("deepseek", Some("build")).is_err());
 

@@ -7,7 +7,11 @@ import type {
   AppUpdateCheckInfo,
   AppUpdateProgressPayload,
   BotUsageRecordInput,
+  ChatExportTopicManifest,
   ChatMessage,
+  ChatOutlineNode,
+  ExportSnapshotManifest,
+  MessageCursor,
   SyncOpRecord,
   CloudSyncCandidate,
   DetectedExtensionPaths,
@@ -29,18 +33,29 @@ import type {
   UsageLedgerSummary,
   WindowZoomMetrics,
 } from "@/types/workbench";
-
-interface StoredMessageDTO {
-  id: string;
-  chat_id: string;
-  bot_id: string;
-  seq_id: number;
-  sender_type: string;
-  sender_name: string;
-  text: string;
-  payload_json: string;
-  created_at: string;
-}
+import {
+  buildOutlineFromStoredDtos,
+  COMPLETE_READ_BATCH_LIMIT,
+  createInMemoryExportSnapshot,
+  INITIAL_CHAT_WINDOW_LIMIT,
+  LOCATE_WINDOW_RADIUS,
+  locateInMemoryStoredWindow,
+  parseStoredMessageDto,
+  parseStoredMessagePage,
+  queryInMemoryStoredPage,
+  readCompleteChatHistoryWithPager,
+  readInMemoryExportSnapshotPage,
+  type CompleteChatReadResult,
+  type DegradedMessageRecord,
+  type InMemoryExportSnapshotHandle,
+  type LocateMessageOutcome,
+  type ParsedMessagePage,
+  type QueryMessagesPageParams,
+  type RawStoredLocateWindow,
+  type RawStoredMessagePage,
+  type StoredMessageDTO,
+} from "../services/messageHistory.ts";
+import { detectPhysicalWritePathsOverlap } from "../services/channelPermissions.ts";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -98,6 +113,7 @@ export async function requestApiChat(
   workDir?: string,
   enableMcp?: boolean,
   isCurrent?: () => boolean,
+  authorizedWriteDirs?: string[],
 ): Promise<ApiChatResult> {
   if (!isTauriRuntime() || !onChunk) {
     return tauriInvoke<ApiChatResult>("api_chat", {
@@ -105,6 +121,7 @@ export async function requestApiChat(
       messages,
       requestId,
       workDir: workDir || null,
+      authorizedWriteDirs: authorizedWriteDirs ?? null,
       enableMcp: Boolean(enableMcp),
     }, isCurrent);
   }
@@ -123,6 +140,7 @@ export async function requestApiChat(
       messages,
       requestId,
       workDir: workDir || null,
+      authorizedWriteDirs: authorizedWriteDirs ?? null,
       enableMcp: Boolean(enableMcp),
     }, isCurrent);
   } finally {
@@ -364,10 +382,32 @@ interface BrowserLockEntry {
 let nextBrowserLeaseSeq = 1;
 const browserLocks = new Map<string, BrowserLockEntry>();
 
+let memoryStateJson: string | null = null;
+const memoryJournal = new Map<string, string>();
+const memoryMessageRowsByChat = new Map<string, StoredMessageDTO[]>();
+const memoryExportSnapshots = new Map<string, InMemoryExportSnapshotHandle>();
+const memoryExportedArtifacts: Array<{
+  kind: "json" | "markdown";
+  fileName: string;
+  content: string;
+}> = [];
+let browserPathAliasMapForTests: Record<string, string> | undefined;
+
+function hasBrowserLocalStorage(): boolean {
+  try {
+    return typeof localStorage !== "undefined" && localStorage !== null;
+  } catch {
+    return false;
+  }
+}
+
 export async function loadWorkbenchState(): Promise<PersistedWorkbenchState | null> {
   if (isTauriRuntime()) {
     const raw = await tauriInvoke<string | null>("load_workbench_state");
     return raw ? (JSON.parse(raw) as PersistedWorkbenchState) : null;
+  }
+  if (!hasBrowserLocalStorage()) {
+    return memoryStateJson ? (JSON.parse(memoryStateJson) as PersistedWorkbenchState) : null;
   }
   let raw = localStorage.getItem(LS_STATE_KEY);
   if (!raw) {
@@ -383,7 +423,10 @@ export async function saveWorkbenchState(state: PersistedWorkbenchState): Promis
     await tauriInvoke<void>("save_workbench_state", { payloadJson: json });
     return;
   }
-  localStorage.setItem(LS_STATE_KEY, json);
+  memoryStateJson = json;
+  if (hasBrowserLocalStorage()) {
+    localStorage.setItem(LS_STATE_KEY, json);
+  }
 }
 
 type JournalEntry = { spaceKey: string; op: SyncOpRecord };
@@ -394,6 +437,9 @@ export async function loadSyncJournal(): Promise<JournalEntry[]> {
     const rows = await tauriInvoke<string[]>("pending_sync_ops");
     return rows.map((row) => JSON.parse(row));
   }
+  if (!hasBrowserLocalStorage()) {
+    return Array.from(memoryJournal.values()).map((raw) => JSON.parse(raw));
+  }
   return Object.keys(localStorage)
     .filter((key) => key.startsWith(journalPrefix))
     .map((key) => JSON.parse(localStorage.getItem(key)!));
@@ -401,17 +447,16 @@ export async function loadSyncJournal(): Promise<JournalEntry[]> {
 
 export async function ackSyncJournal(ids: string[]): Promise<void> {
   if (isTauriRuntime()) return tauriInvoke<void>("ack_sync_ops", { ids });
-  for (const id of ids) localStorage.removeItem(journalPrefix + id);
-}
-
-function saveBrowserJournal(ops: JournalEntry[]): void {
-  for (const entry of ops) {
-    localStorage.setItem(journalPrefix + entry.op.opId, JSON.stringify(entry));
+  for (const id of ids) {
+    memoryJournal.delete(id);
+    if (hasBrowserLocalStorage()) {
+      localStorage.removeItem(journalPrefix + id);
+    }
   }
 }
 
-export async function persistMessage(msg: ChatMessage, ops: JournalEntry[] = []): Promise<boolean> {
-  const dto: StoredMessageDTO = {
+function chatMessageToStoredDto(msg: ChatMessage): StoredMessageDTO {
+  return {
     id: msg.id,
     chat_id: msg.chatId,
     bot_id: msg.botId || "",
@@ -422,21 +467,130 @@ export async function persistMessage(msg: ChatMessage, ops: JournalEntry[] = [])
     payload_json: JSON.stringify(msg),
     created_at: msg.createdAt,
   };
+}
+
+function getFallbackStoredRows(chatId: string): StoredMessageDTO[] {
+  const existing = memoryMessageRowsByChat.get(chatId);
+  if (existing) return existing;
+  if (hasBrowserLocalStorage()) {
+    const key = LS_MSGS_PREFIX + chatId;
+    let raw = localStorage.getItem(key);
+    if (!raw) {
+      raw = localStorage.getItem(LEGACY_LS_MSGS_PREFIX + chatId);
+      if (raw) {
+        try {
+          localStorage.setItem(key, raw);
+        } catch {
+          // Ignore quota limits on migration copy
+        }
+      }
+    }
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as ChatMessage[];
+        if (Array.isArray(parsed)) {
+          const dtos = parsed.map(chatMessageToStoredDto);
+          memoryMessageRowsByChat.set(chatId, dtos);
+          return dtos;
+        }
+      } catch {
+        // Ignore malformed localStorage cache
+      }
+    }
+  }
+  const empty: StoredMessageDTO[] = [];
+  memoryMessageRowsByChat.set(chatId, empty);
+  return empty;
+}
+
+function saveFallbackStoredRows(chatId: string, rows: StoredMessageDTO[]): void {
+  memoryMessageRowsByChat.set(chatId, rows);
+  if (hasBrowserLocalStorage()) {
+    const key = LS_MSGS_PREFIX + chatId;
+    const msgs = rows.map((r) => parseStoredMessageDto(r).message);
+    try {
+      localStorage.setItem(key, JSON.stringify(msgs));
+    } catch {
+      // Keep full rows in memory even when browser localStorage quota is exceeded
+      try {
+        localStorage.setItem(key, JSON.stringify(msgs.slice(-1000)));
+      } catch {
+        // Ignore browser storage quota exhaustion
+      }
+    }
+  }
+}
+
+export function resetFallbackMessageStoreForTests(
+  seedRowsByChat?: Record<string, StoredMessageDTO[]>,
+  opts?: { pathAliases?: Record<string, string> },
+): void {
+  memoryStateJson = null;
+  memoryJournal.clear();
+  memoryMessageRowsByChat.clear();
+  memoryExportSnapshots.clear();
+  memoryExportedArtifacts.length = 0;
+  browserLocks.clear();
+  browserPathAliasMapForTests = opts?.pathAliases ? { ...opts.pathAliases } : undefined;
+  if (hasBrowserLocalStorage()) {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i);
+      if (k && (k.startsWith(LS_MSGS_PREFIX) || k.startsWith(LEGACY_LS_MSGS_PREFIX))) {
+        keysToRemove.push(k);
+      }
+    }
+    for (const k of keysToRemove) localStorage.removeItem(k);
+  }
+  if (seedRowsByChat) {
+    for (const [cid, rows] of Object.entries(seedRowsByChat)) {
+      memoryMessageRowsByChat.set(
+        cid,
+        rows.map((r) => ({ ...r })),
+      );
+    }
+  }
+}
+
+function saveBrowserJournal(ops: JournalEntry[]): void {
+  for (const entry of ops) {
+    const serialized = JSON.stringify(entry);
+    memoryJournal.set(entry.op.opId, serialized);
+    if (hasBrowserLocalStorage()) {
+      try {
+        localStorage.setItem(journalPrefix + entry.op.opId, serialized);
+      } catch {
+        // Ignore browser storage quota exhaustion
+      }
+    }
+  }
+}
+
+export async function persistMessage(msg: ChatMessage, ops: JournalEntry[] = []): Promise<boolean> {
+  const dto = chatMessageToStoredDto(msg);
   if (isTauriRuntime()) {
     return tauriInvoke<boolean>("upsert_message", { message: dto, ops });
   }
-  const key = LS_MSGS_PREFIX + msg.chatId;
-  const list: ChatMessage[] = JSON.parse(localStorage.getItem(key) || "[]");
-  if (msg.botId && msg.seqId && list.some((m) => m.id !== msg.id && m.botId === msg.botId && m.seqId === msg.seqId)) {
+  const rows = [...getFallbackStoredRows(msg.chatId)];
+  if (
+    dto.bot_id &&
+    dto.seq_id > 0 &&
+    rows.some(
+      (r) =>
+        r.bot_id === dto.bot_id &&
+        r.seq_id === dto.seq_id &&
+        (r.id !== dto.id || r.payload_json === dto.payload_json),
+    )
+  ) {
     return false;
   }
-  const idx = list.findIndex((m) => m.id === msg.id);
+  const idx = rows.findIndex((r) => r.id === dto.id);
   if (idx >= 0) {
-    list[idx] = msg;
+    rows[idx] = dto;
   } else {
-    list.push(msg);
+    rows.push(dto);
   }
-  localStorage.setItem(key, JSON.stringify(list.slice(-1000)));
+  saveFallbackStoredRows(msg.chatId, rows);
   saveBrowserJournal(ops);
   return true;
 }
@@ -459,37 +613,206 @@ export async function loadSyncMessages(ids: string[], chatIds: string[]): Promis
     return parsed;
   }
   const wanted = new Set(ids);
-  const lists = await Promise.all(chatIds.map((id) => loadMessagesForChat(id)));
-  return lists.flat().filter((m) => wanted.has(m.id));
+  const out: ChatMessage[] = [];
+  const targetChats =
+    chatIds.length > 0 ? chatIds : Array.from(memoryMessageRowsByChat.keys());
+  for (const cid of targetChats) {
+    for (const row of getFallbackStoredRows(cid)) {
+      if (wanted.has(row.id)) {
+        out.push(parseStoredMessageDto(row).message);
+      }
+    }
+  }
+  return out;
 }
 
-export async function loadMessagesForChat(chatId: string, limit = 500): Promise<ChatMessage[]> {
+export async function queryChatMessagesPage(
+  chatId: string,
+  params?: QueryMessagesPageParams,
+): Promise<ParsedMessagePage> {
+  if (!chatId) {
+    return {
+      messages: [],
+      hasMoreBefore: false,
+      hasMoreAfter: false,
+      oldestCursor: null,
+      newestCursor: null,
+      degradedRecords: [],
+    };
+  }
   if (isTauriRuntime()) {
-    const rows = await tauriInvoke<StoredMessageDTO[]>("list_messages", { chatId, limit });
-    return rows.map((r) => {
-      try {
-        return JSON.parse(r.payload_json) as ChatMessage;
-      } catch {
-        return {
-          id: r.id,
-          chatId: r.chat_id,
-          botId: r.bot_id || undefined,
-          seqId: r.seq_id || undefined,
-          senderType: (r.sender_type as ChatMessage["senderType"]) || "bot",
-          senderName: r.sender_name,
-          text: r.text,
-          createdAt: r.created_at,
-        };
-      }
+    const raw = await tauriInvoke<RawStoredMessagePage>("query_messages_page", {
+      chatId,
+      mode: params?.mode ?? "latest",
+      limit: params?.limit ?? INITIAL_CHAT_WINDOW_LIMIT,
+      cursor: (params?.cursor as MessageCursor | null) ?? null,
+      upperBound: (params?.upperBound as MessageCursor | null) ?? null,
     });
+    return parseStoredMessagePage(raw);
   }
-  const key = LS_MSGS_PREFIX + chatId;
-  let raw = localStorage.getItem(key);
-  if (!raw) {
-    raw = localStorage.getItem(LEGACY_LS_MSGS_PREFIX + chatId);
-    if (raw) localStorage.setItem(key, raw);
+  const rows = getFallbackStoredRows(chatId);
+  return parseStoredMessagePage(queryInMemoryStoredPage(rows, params));
+}
+
+export async function locateChatMessageWindow(
+  chatId: string,
+  messageId: string,
+  beforeCount = LOCATE_WINDOW_RADIUS,
+  afterCount = LOCATE_WINDOW_RADIUS,
+): Promise<LocateMessageOutcome> {
+  if (!chatId || !messageId) {
+    return { status: "not_found" };
   }
-  return JSON.parse(raw || "[]") as ChatMessage[];
+  try {
+    if (isTauriRuntime()) {
+      const raw = await tauriInvoke<RawStoredLocateWindow>("locate_message_window", {
+        chatId,
+        messageId,
+        beforeCount,
+        afterCount,
+      });
+      if (!raw.found) return { status: "not_found" };
+      return { status: "loaded_around", page: parseStoredMessagePage(raw.page) };
+    }
+    const rows = getFallbackStoredRows(chatId);
+    const raw = locateInMemoryStoredWindow(rows, messageId, beforeCount, afterCount);
+    if (!raw.found) return { status: "not_found" };
+    return { status: "loaded_around", page: parseStoredMessagePage(raw.page) };
+  } catch (err) {
+    return {
+      status: "error",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function loadChatOutline(chatId: string): Promise<ChatOutlineNode[]> {
+  if (!chatId) return [];
+  if (isTauriRuntime()) {
+    return tauriInvoke<ChatOutlineNode[]>("list_chat_outline", { chatId });
+  }
+  return buildOutlineFromStoredDtos(getFallbackStoredRows(chatId));
+}
+
+export async function readCompleteChatMessages(
+  chatId: string,
+  batchLimit = COMPLETE_READ_BATCH_LIMIT,
+): Promise<CompleteChatReadResult> {
+  return readCompleteChatHistoryWithPager(chatId, queryChatMessagesPage, batchLimit);
+}
+
+export interface PinnedTopicExportSnapshot {
+  manifest: ChatExportTopicManifest;
+  messages: ChatMessage[];
+  degradedRecords: DegradedMessageRecord[];
+}
+
+export async function beginChatExportSnapshot(
+  chatIds: string[],
+): Promise<ExportSnapshotManifest> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<ExportSnapshotManifest>("begin_export_snapshot", { chatIds });
+  }
+  const handle = createInMemoryExportSnapshot(chatIds, (cid) => getFallbackStoredRows(cid));
+  memoryExportSnapshots.set(handle.manifest.snapshotId, handle);
+  return handle.manifest;
+}
+
+export async function readChatExportSnapshotPage(
+  snapshotId: string,
+  chatId: string,
+  afterCursor?: MessageCursor | null,
+  limit = COMPLETE_READ_BATCH_LIMIT,
+): Promise<ParsedMessagePage> {
+  if (isTauriRuntime()) {
+    const raw = await tauriInvoke<RawStoredMessagePage>("read_export_snapshot_page", {
+      snapshotId,
+      chatId,
+      afterCursor: afterCursor ?? null,
+      limit,
+    });
+    return parseStoredMessagePage(raw);
+  }
+  const handle = memoryExportSnapshots.get(snapshotId);
+  if (!handle) {
+    throw new Error(`export snapshot not found or expired: ${snapshotId}`);
+  }
+  return parseStoredMessagePage(
+    readInMemoryExportSnapshotPage(handle, chatId, afterCursor, limit),
+  );
+}
+
+export async function closeChatExportSnapshot(snapshotId: string): Promise<boolean> {
+  if (!snapshotId) return false;
+  if (isTauriRuntime()) {
+    return tauriInvoke<boolean>("close_export_snapshot", { snapshotId });
+  }
+  return memoryExportSnapshots.delete(snapshotId);
+}
+
+export async function captureConsistentExportTopics(
+  chatIds: string[],
+  opts?: {
+    batchLimit?: number;
+    onAfterFirstBatchForTests?: () => Promise<void> | void;
+  },
+): Promise<{
+  snapshotCreatedAt: string;
+  topicsByChat: Record<string, PinnedTopicExportSnapshot>;
+}> {
+  const batchLimit = opts?.batchLimit ?? COMPLETE_READ_BATCH_LIMIT;
+  const manifest = await beginChatExportSnapshot(chatIds);
+  let firedHook = false;
+  try {
+    const topicsByChat: Record<string, PinnedTopicExportSnapshot> = {};
+    for (const topicManifest of manifest.topics) {
+      const messages: ChatMessage[] = [];
+      const degradedRecords: DegradedMessageRecord[] = [];
+      let cursor: MessageCursor | null = null;
+      if (topicManifest.expectedCount > 0) {
+        while (true) {
+          const page = await readChatExportSnapshotPage(
+            manifest.snapshotId,
+            topicManifest.chatId,
+            cursor,
+            batchLimit,
+          );
+          messages.push(...page.messages);
+          degradedRecords.push(...page.degradedRecords);
+          if (!firedHook && opts?.onAfterFirstBatchForTests) {
+            firedHook = true;
+            await opts.onAfterFirstBatchForTests();
+          }
+          if (!page.hasMoreAfter || !page.newestCursor || page.messages.length === 0) {
+            break;
+          }
+          cursor = page.newestCursor;
+        }
+      } else if (!firedHook && opts?.onAfterFirstBatchForTests) {
+        firedHook = true;
+        await opts.onAfterFirstBatchForTests();
+      }
+      topicsByChat[topicManifest.chatId] = {
+        manifest: topicManifest,
+        messages,
+        degradedRecords,
+      };
+    }
+    return {
+      snapshotCreatedAt: manifest.createdAt,
+      topicsByChat,
+    };
+  } finally {
+    await closeChatExportSnapshot(manifest.snapshotId).catch(() => false);
+  }
+}
+
+export async function loadMessagesForChat(
+  chatId: string,
+  limit = INITIAL_CHAT_WINDOW_LIMIT,
+): Promise<ChatMessage[]> {
+  const page = await queryChatMessagesPage(chatId, { mode: "latest", limit });
+  return page.messages;
 }
 
 export async function searchPersistedMessages(
@@ -508,13 +831,20 @@ export async function searchPersistedMessages(
   }
   const lower = q.toLowerCase();
   const hits: SearchHit[] = [];
-  for (let i = 0; i < localStorage.length; i += 1) {
-    const key = localStorage.key(i);
-    if (!key || !key.startsWith(LS_MSGS_PREFIX)) continue;
-    const cid = key.slice(LS_MSGS_PREFIX.length);
+  const chatIds = new Set<string>(memoryMessageRowsByChat.keys());
+  if (hasBrowserLocalStorage()) {
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(LS_MSGS_PREFIX)) {
+        chatIds.add(key.slice(LS_MSGS_PREFIX.length));
+      }
+    }
+  }
+  for (const cid of chatIds) {
     if (chatId && cid !== chatId) continue;
-    const msgs: ChatMessage[] = JSON.parse(localStorage.getItem(key) || "[]");
-    for (const m of msgs) {
+    for (const row of getFallbackStoredRows(cid)) {
+      const m = parseStoredMessageDto(row).message;
+      if (m.deletedAt) continue;
       const isReport = m.kind === "context_divider" && Boolean(m.summary?.trim());
       const searchableText = isReport ? m.summary!.trim() : m.text;
       if (searchableText.toLowerCase().includes(lower)) {
@@ -531,7 +861,13 @@ export async function searchPersistedMessages(
       }
     }
   }
-  return hits.sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, limit);
+  return hits
+    .sort((a, b) =>
+      b.created_at === a.created_at
+        ? b.id.localeCompare(a.id)
+        : b.created_at.localeCompare(a.created_at),
+    )
+    .slice(0, limit);
 }
 
 export async function getBotCursor(botId: string): Promise<number> {
@@ -558,34 +894,78 @@ export async function acquireProjectWriteLock(
   requirementId: string,
   requirementTitle: string,
   force = false,
+  opts?: {
+    projectName?: string;
+    writePaths?: string[];
+  },
 ): Promise<{ acquired: boolean; holder?: ProjectWriteLock }> {
+  const cleanPaths = (opts?.writePaths || []).map((p) => p.trim()).filter(Boolean);
   if (isTauriRuntime()) {
     const res = await tauriInvoke<{ acquired: boolean; holder: ProjectWriteLock | null }>(
       "acquire_project_write_lock",
-      { projectId, requirementId, requirementTitle, force },
+      {
+        projectId,
+        projectName: opts?.projectName || null,
+        requirementId,
+        requirementTitle,
+        writePaths: cleanPaths,
+        force,
+      },
     );
     return { acquired: res.acquired, holder: res.holder ?? undefined };
   }
+
+  // P-16 / R-34: Check physical directory overlap across all other locked projects first
+  if (cleanPaths.length > 0) {
+    for (const [otherPid, otherEntry] of browserLocks.entries()) {
+      if (otherPid === projectId) continue;
+      const otherPaths = otherEntry.lock.write_paths || [];
+      const overlap = detectPhysicalWritePathsOverlap(cleanPaths, otherPaths, {
+        aliasMap: browserPathAliasMapForTests,
+      });
+      if (overlap.overlaps) {
+        return {
+          acquired: false,
+          holder: {
+            ...otherEntry.lock,
+            conflict_kind: overlap.kind || "overlapping_physical_scope",
+            conflict_path: overlap.path,
+          },
+        };
+      }
+    }
+  }
+
   const existing = browserLocks.get(projectId);
   if (existing && existing.lock.requirement_id !== requirementId && !force) {
-    return { acquired: false, holder: { ...existing.lock } };
+    return {
+      acquired: false,
+      holder: { ...existing.lock, conflict_kind: "same_project" },
+    };
   }
   const leaseId = `lease_b_${nextBrowserLeaseSeq++}`;
   if (existing && existing.lock.requirement_id === requirementId) {
     existing.leases.add(leaseId);
+    const mergedPaths = Array.from(
+      new Set([...(existing.lock.write_paths || []), ...cleanPaths]),
+    );
     existing.lock = {
       ...existing.lock,
+      ...(opts?.projectName ? { project_name: opts.projectName } : {}),
       requirement_title: requirementTitle,
       lease_id: leaseId,
+      ...(mergedPaths.length > 0 ? { write_paths: mergedPaths } : {}),
     };
     return { acquired: true, holder: { ...existing.lock } };
   }
   const lock: ProjectWriteLock = {
     project_id: projectId,
+    ...(opts?.projectName ? { project_name: opts.projectName } : {}),
     requirement_id: requirementId,
     requirement_title: requirementTitle,
     acquired_at: new Date().toISOString(),
     lease_id: leaseId,
+    ...(cleanPaths.length > 0 ? { write_paths: cleanPaths } : {}),
   };
   browserLocks.set(projectId, { lock, leases: new Set([leaseId]) });
   return { acquired: true, holder: { ...lock } };
@@ -642,6 +1022,14 @@ export async function pickLocalDirectory(): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
+export function getExportedArtifactsForTests(): Array<{
+  kind: "json" | "markdown";
+  fileName: string;
+  content: string;
+}> {
+  return memoryExportedArtifacts.map((item) => ({ ...item }));
+}
+
 export async function exportJsonDocument(
   defaultFileName: string,
   jsonContent: string,
@@ -661,6 +1049,15 @@ export async function exportJsonDocument(
       filePath: selected,
       jsonContent,
     });
+  }
+
+  if (typeof document === "undefined") {
+    memoryExportedArtifacts.push({
+      kind: "json",
+      fileName: defaultFileName,
+      content: jsonContent,
+    });
+    return defaultFileName;
   }
 
   const blob = new Blob([jsonContent], { type: "application/json;charset=utf-8" });
@@ -694,6 +1091,15 @@ export async function exportMarkdownDocument(
       filePath: selected,
       markdownContent,
     });
+  }
+
+  if (typeof document === "undefined") {
+    memoryExportedArtifacts.push({
+      kind: "markdown",
+      fileName: defaultFileName,
+      content: markdownContent,
+    });
+    return defaultFileName;
   }
 
   const blob = new Blob([markdownContent], { type: "text/markdown;charset=utf-8" });
@@ -827,7 +1233,10 @@ export async function deletePersistedMessagesForChat(chatId: string): Promise<vo
     await tauriInvoke<number>("delete_chat_messages", { chatId });
     return;
   }
-  localStorage.removeItem(LS_MSGS_PREFIX + chatId);
+  memoryMessageRowsByChat.delete(chatId);
+  if (hasBrowserLocalStorage()) {
+    localStorage.removeItem(LS_MSGS_PREFIX + chatId);
+  }
 }
 
 export async function deletePersistedMessagesByIds(
@@ -844,13 +1253,12 @@ export async function deletePersistedMessagesByIds(
       ops,
     });
   }
-  const key = LS_MSGS_PREFIX + chatId;
-  const list: ChatMessage[] = JSON.parse(localStorage.getItem(key) || "[]");
+  const rows = getFallbackStoredRows(chatId);
   const idSet = new Set(cleanIds);
-  const remaining = list.filter((m) => !idSet.has(m.id));
-  localStorage.setItem(key, JSON.stringify(remaining));
+  const remaining = rows.filter((m) => !idSet.has(m.id));
+  saveFallbackStoredRows(chatId, remaining);
   saveBrowserJournal(ops);
-  return list.length - remaining.length;
+  return rows.length - remaining.length;
 }
 
 export async function discoverLocalAiProjects(

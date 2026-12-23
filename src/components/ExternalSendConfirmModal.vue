@@ -10,6 +10,7 @@ import {
   effectiveAuthMode,
   isDirect,
 } from "@/services/apiChat";
+import { describeChannelPermission } from "@/services/channelPermissions";
 
 const store = useWorkbenchStore();
 const { t, locale } = useI18n();
@@ -36,6 +37,18 @@ function destinationSummary(bot: BotConfig): string {
           ? `${api.keyEnv.replace(/_API_KEY$/, "")}_BASE_URL`
           : t("bot.providerCompatible"));
   return `${host} · ${displayBotModelLabel(api, locale.value)}`;
+}
+
+function botExecutionPermLabel(bot: BotConfig): string {
+  const desc = describeChannelPermission(bot, store.activeProject, {
+    mcpEnabled:
+      store.extensionsConfig.enableApiMcpTools &&
+      store.mcpServers.some((s) => s.enabled && !s.configError),
+  });
+  if (desc.requestedMode === "writable" && desc.writablePaths.length > 0) {
+    return t("extConfirm.permWritableBadge", { dir: desc.writablePaths.join(", ") });
+  }
+  return t("extConfirm.permReadOnlyBadge");
 }
 
 async function handleConfirm(): Promise<void> {
@@ -94,6 +107,7 @@ async function handleConfirm(): Promise<void> {
                 <BotAvatar :bot-id="bot.id" />
                 <strong>{{ bot.name }}</strong>
                 <span class="mf-pill-subtle">{{ bot.api ? displayBotModeLabel(bot.api, locale) : "" }}</span>
+                <span class="mf-pill-subtle">{{ botExecutionPermLabel(bot) }}</span>
               </div>
               <div class="mf-muted">{{ destinationSummary(bot) }}</div>
             </div>

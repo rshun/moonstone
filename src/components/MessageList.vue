@@ -264,24 +264,53 @@ function handleGlobalReportMenuKeydown(ev: KeyboardEvent): void {
   }
 }
 
-const pinnedMessages = computed(() =>
-  store.activeMessages.filter((m) => Boolean(m.pinned) && m.kind !== "context_divider"),
-);
+const pinnedMessages = computed(() => {
+  const inWindowById = new Map(store.activeMessages.map((m) => [m.id, m]));
+  const outlinePinned = store.activeChatOutline.filter(
+    (n) => Boolean(n.pinned) && n.kind !== "context_divider",
+  );
+  if (outlinePinned.length > 0) {
+    return outlinePinned.map((n) => {
+      const live = inWindowById.get(n.id);
+      if (live) return live;
+      return {
+        id: n.id,
+        chatId: n.chatId,
+        botId: n.botId || undefined,
+        senderType: n.senderType,
+        senderName: n.senderName,
+        text: n.snippet,
+        pinned: true,
+        createdAt: n.createdAt,
+      } satisfies ChatMessage;
+    });
+  }
+  return store.activeMessages.filter((m) => Boolean(m.pinned) && m.kind !== "context_divider");
+});
 const canConsolidatePinned = computed(
   () => store.activeTarget?.kind === "requirement" && Boolean(store.activeProject),
 );
 const canForkTopic = computed(() => store.activeTarget?.kind === "requirement");
 
-function jumpToPinnedMessage(msgId: string): void {
-  stickToBottom.value = false;
-  if (store.highlightedMessageId === msgId) {
-    store.highlightedMessageId = null;
-    void nextTick(() => {
-      store.highlightedMessageId = msgId;
-    });
-  } else {
-    store.highlightedMessageId = msgId;
+function captureCurrentReturnAnchor(): { anchorMessageId: string | null; scrollTop: number } {
+  const el = containerRef.value;
+  if (!el) return { anchorMessageId: null, scrollTop: 0 };
+  const elRect = el.getBoundingClientRect();
+  let anchorId: string | null = null;
+  const rows = el.querySelectorAll<HTMLElement>("[data-msg-id]");
+  for (const row of rows) {
+    if (row.getBoundingClientRect().bottom >= elRect.top + 8) {
+      anchorId = row.getAttribute("data-msg-id");
+      break;
+    }
   }
+  return { anchorMessageId: anchorId, scrollTop: el.scrollTop };
+}
+
+async function jumpToPinnedMessage(msgId: string): Promise<void> {
+  if (!store.activeChatId) return;
+  stickToBottom.value = false;
+  await store.locateMessageInChat(store.activeChatId, msgId, captureCurrentReturnAnchor());
 }
 
 function isReportCollapsed(id: string): boolean {
@@ -401,10 +430,21 @@ const isAllSelected = computed(
 const renderedMessages = computed(() => {
   const list = filteredMessages.value;
   if (list.length <= WINDOW_SIZE) return list;
-  const start = Math.max(0, Math.min(visibleStart.value, list.length - WINDOW_SIZE));
+  let start = Math.max(0, Math.min(visibleStart.value, list.length - WINDOW_SIZE));
+  // Snap backward up to 8 items so multi-bot turns are not sliced apart from their user prompt
+  let guard = 0;
+  while (start > 0 && guard < 8 && list[start]?.senderType === "bot" && list[start]?.kind !== "context_divider") {
+    start -= 1;
+    guard += 1;
+  }
   return list.slice(start);
 });
-const hasOlderHidden = computed(() => totalMessages.value > renderedMessages.value.length);
+const hasOlderHidden = computed(
+  () =>
+    totalMessages.value > renderedMessages.value.length ||
+    Boolean(store.activeChatWindowState?.hasMoreBefore),
+);
+const hasNewerHidden = computed(() => Boolean(store.activeChatWindowState?.hasMoreAfter));
 
 const compareDisplayItems = computed<CompareDisplayItem[]>(() =>
   groupMessagesForDisplay(renderedMessages.value, isCompareGridMode.value),
@@ -455,15 +495,72 @@ function syncWindowToBottom(): void {
   visibleStart.value = Math.max(0, filteredMessages.value.length - WINDOW_SIZE);
 }
 
-function loadOlderWindow(): void {
+let pagingInFlight = false;
+
+async function loadOlderWindow(): Promise<void> {
+  if (pagingInFlight) return;
   const el = containerRef.value;
   const prevHeight = el?.scrollHeight || 0;
-  visibleStart.value = Math.max(0, visibleStart.value - 80);
-  void nextTick(() => {
+  const prevScrollTop = el?.scrollTop || 0;
+
+  if (visibleStart.value > 0) {
+    visibleStart.value = Math.max(0, visibleStart.value - 80);
+    await nextTick();
     if (el) {
-      el.scrollTop = el.scrollHeight - prevHeight;
+      el.scrollTop = prevScrollTop + (el.scrollHeight - prevHeight);
     }
-  });
+    return;
+  }
+
+  if (store.activeChatWindowState?.hasMoreBefore) {
+    pagingInFlight = true;
+    try {
+      const added = await store.loadOlderChatMessages();
+      if (added > 0) {
+        visibleStart.value = 0;
+        await nextTick();
+        if (el) {
+          el.scrollTop = prevScrollTop + (el.scrollHeight - prevHeight);
+        }
+      }
+    } finally {
+      pagingInFlight = false;
+    }
+  }
+}
+
+async function loadNewerWindow(): Promise<void> {
+  if (pagingInFlight || !store.activeChatWindowState?.hasMoreAfter) return;
+  pagingInFlight = true;
+  try {
+    await store.loadNewerChatMessages();
+    await nextTick();
+    updateScrollIndicators();
+  } finally {
+    pagingInFlight = false;
+  }
+}
+
+async function jumpToLatestWindow(): Promise<void> {
+  if (pagingInFlight) return;
+  pagingInFlight = true;
+  try {
+    await store.reloadLatestChatWindow();
+    stickToBottom.value = true;
+    syncWindowToBottom();
+    await nextTick();
+    scrollToBottom(true);
+  } finally {
+    pagingInFlight = false;
+  }
+}
+
+async function handleJumpToBottom(): Promise<void> {
+  if (hasNewerHidden.value) {
+    await jumpToLatestWindow();
+    return;
+  }
+  scrollToBottom(true);
 }
 
 const AI_REPLY_SELECTOR =
@@ -543,7 +640,7 @@ async function scrollToPrevAiStart(): Promise<void> {
 
   let targetTop = findPrevTarget();
   if (targetTop === null && hasOlderHidden.value) {
-    visibleStart.value = Math.max(0, visibleStart.value - 80);
+    await loadOlderWindow();
     await nextTick();
     targetTop = findPrevTarget();
   }
@@ -606,7 +703,12 @@ function handleScroll(): void {
   if (!el) return;
   updateScrollIndicators();
   if (el.scrollTop < 120 && hasOlderHidden.value) {
-    loadOlderWindow();
+    void loadOlderWindow();
+  } else if (
+    hasNewerHidden.value &&
+    el.scrollHeight - el.clientHeight - el.scrollTop < 120
+  ) {
+    void loadNewerWindow();
   }
 }
 
@@ -829,8 +931,10 @@ watch(
       resetAiFilter();
     }
     const idx = filteredMessages.value.findIndex((m) => m.id === msgId);
-    if (idx >= 0 && idx < visibleStart.value) {
-      visibleStart.value = Math.max(0, idx - 10);
+    if (idx >= 0) {
+      if (idx < visibleStart.value || idx >= visibleStart.value + WINDOW_SIZE) {
+        visibleStart.value = Math.max(0, idx - Math.floor(WINDOW_SIZE / 3));
+      }
     }
     await nextTick();
     const node = containerRef.value?.querySelector(`[data-msg-id="${msgId}"]`);
@@ -1868,6 +1972,15 @@ onBeforeUnmount(() => {
     <div v-if="store.activeCancelPhase === 'cancelled'" class="mf-cancelled-pill">
       {{ t("msg.cancelledBanner") }}
     </div>
+
+    <div v-if="hasNewerHidden" class="mf-load-older">
+      <button type="button" class="mf-mini-btn" @click="void loadNewerWindow()">
+        {{ t("msg.loadNewer") }}
+      </button>
+      <button type="button" class="mf-mini-btn primary" @click="void jumpToLatestWindow()">
+        {{ t("msg.jumpToLatest") }}
+      </button>
+    </div>
   </div>
 
   <!-- Right-side Scroll Rail (outside message content viewport) -->
@@ -1902,9 +2015,9 @@ onBeforeUnmount(() => {
     <button
       type="button"
       class="mf-rail-btn"
-      :disabled="stickToBottom || renderedMessages.length === 0"
+      :disabled="(stickToBottom && !hasNewerHidden) || renderedMessages.length === 0"
       :title="t('msg.scrollBottom')"
-      @click="scrollToBottom(true)"
+      @click="void handleJumpToBottom()"
     >
       ⤓
     </button>

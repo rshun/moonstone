@@ -29,7 +29,7 @@ const availableWriterBots = computed(() => {
 const targetMessageCount = computed(() => {
   const st = reportModal.value;
   if (!st) return 0;
-  const list = (store.messagesByChat[st.chatId] || []).filter((m) => !m.deletedAt);
+  const list = store.getContextSourceMessagesSync(st.chatId).filter((m) => !m.deletedAt);
   if (st.messageIds && st.messageIds.length > 0) {
     const idSet = new Set(st.messageIds);
     return list.filter(

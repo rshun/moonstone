@@ -2,7 +2,10 @@ import { msgText } from "../i18n/messages.ts";
 import type {
   BotConfig,
   BotRuntimeState,
+  ChatExportTopicManifest,
   ChatMessage,
+  ExportDegradedItem,
+  ExportIntegritySummary,
   ProjectExportBundle,
   ProjectExportBundleV2,
   ProjectExportSettings,
@@ -12,6 +15,7 @@ import type {
   RequirementItem,
   TopicExportBundle,
 } from "@/types/workbench";
+import type { DegradedMessageRecord } from "./messageHistory.ts";
 
 export interface BotHandleLookup {
   handleByBotId: Record<string, string>;
@@ -133,12 +137,30 @@ export function buildTopicExportV1(params: {
   messages: ChatMessage[];
   handleByBotId: Record<string, string>;
   exportedAt?: string;
+  integrity?: ExportIntegritySummary;
 }): TopicExportBundle {
-  const { topic, messages, handleByBotId, exportedAt } = params;
-  const sanitized = messages.map((m) => sanitizeMessageForExport(m, handleByBotId));
+  const { topic, messages, handleByBotId, exportedAt, integrity } = params;
+  const degradedMap = new Map<string, string>();
+  if (integrity?.status === "partial") {
+    for (const item of integrity.degradedItems) {
+      if (item.chatId === topic.chatId) {
+        degradedMap.set(item.messageId, item.reason);
+      }
+    }
+  }
+  const sanitized = messages.map((m) => {
+    const base = sanitizeMessageForExport(m, handleByBotId);
+    const reason = degradedMap.get(m.id);
+    return reason
+      ? { ...base, parseDegraded: true, parseDegradedReason: reason }
+      : base;
+  });
   return {
     schema: "moonstone.topic_export.v1",
     exportedAt: exportedAt || new Date().toISOString(),
+    ...(integrity?.status === "partial"
+      ? { exportStatus: "partial" as const, exportIntegrity: integrity }
+      : {}),
     topic: {
       id: topic.id,
       projectId: topic.projectId,
@@ -167,6 +189,7 @@ export function buildProjectExportV2(params: {
   includeProjectBgByChat?: Record<string, boolean>;
   shareGroupContextByChat?: Record<string, boolean>;
   exportedAt?: string;
+  integrity?: ExportIntegritySummary;
 }): ProjectExportBundleV2 {
   const {
     project,
@@ -179,7 +202,15 @@ export function buildProjectExportV2(params: {
     includeProjectBgByChat,
     shareGroupContextByChat,
     exportedAt,
+    integrity,
   } = params;
+
+  const degradedByChatAndId = new Map<string, string>();
+  if (integrity?.status === "partial") {
+    for (const item of integrity.degradedItems) {
+      degradedByChatAndId.set(`${item.chatId}:${item.messageId}`, item.reason);
+    }
+  }
 
   const repoHint = (project.repoHint || "").trim() || extractRepoHint(project.workDir);
   const sanitizedProject: ProjectItem = {
@@ -200,7 +231,13 @@ export function buildProjectExportV2(params: {
   let totalMessages = 0;
   const topicEntries: ProjectExportTopicEntry[] = topics.map((req) => {
     const rawList = messagesByChat[req.chatId] || [];
-    const sanitized = rawList.map((m) => sanitizeMessageForExport(m, handleByBotId));
+    const sanitized = rawList.map((m) => {
+      const base = sanitizeMessageForExport(m, handleByBotId);
+      const reason = degradedByChatAndId.get(`${req.chatId}:${m.id}`);
+      return reason
+        ? { ...base, parseDegraded: true, parseDegradedReason: reason }
+        : base;
+    });
     totalMessages += sanitized.length;
 
     const topicSettings: ProjectExportTopicSettings = {};
@@ -244,6 +281,9 @@ export function buildProjectExportV2(params: {
   return {
     schema: "moonstone.project_export.v2",
     exportedAt: exportedAt || new Date().toISOString(),
+    ...(integrity?.status === "partial"
+      ? { exportStatus: "partial" as const, exportIntegrity: integrity }
+      : {}),
     project: sanitizedProject,
     settings: {
       ...(remappedProjectModels ? { projectModelOverrides: remappedProjectModels } : {}),
@@ -435,7 +475,13 @@ export function materializeImportedMessages(params: {
 
   const matchedHandles = new Set<string>();
   const materialized: ChatMessage[] = messages.map((raw, index) => {
-    const { seqId: _dropSeqId, regenerateRecipientId: _dropApproval, ...rest } = raw;
+    const {
+      seqId: _dropSeqId,
+      regenerateRecipientId: _dropApproval,
+      parseDegraded: _dropDegradedFlag,
+      parseDegradedReason: _dropDegradedReason,
+      ...rest
+    } = raw;
     const handle = normalizeHandle(raw.botHandle);
     const matchedBot =
       (handle ? botByHandle[handle] : undefined) ||
@@ -521,6 +567,7 @@ export function buildMarkdownMinutes(params: {
   includeReasoning?: boolean;
   foldLongAttachments?: boolean;
   exportedAt?: string;
+  integrity?: ExportIntegritySummary;
 }): string {
   const {
     title,
@@ -529,6 +576,7 @@ export function buildMarkdownMinutes(params: {
     includeReasoning = false,
     foldLongAttachments = true,
     exportedAt,
+    integrity,
   } = params;
 
   const lines: string[] = [];
@@ -538,7 +586,26 @@ export function buildMarkdownMinutes(params: {
     lines.push(msgText("exportProjectLabel", projectName.trim()));
   }
   lines.push(msgText("exported", exportedAt || new Date().toISOString()));
-  lines.push(msgText("exportMessageCount", messages.length));
+  lines.push(msgText("exportMessageCount", messages.filter((m) => !m.deletedAt).length));
+  if (integrity?.status === "partial") {
+    lines.push("");
+    lines.push(`> ${msgText("partialExportBannerTitle")}`);
+    lines.push(
+      `> ${msgText(
+        "partialExportBannerCounts",
+        integrity.normalCount,
+        integrity.degradedCount,
+        integrity.failedCount,
+        integrity.skippedCount,
+        integrity.activelyExcludedCount,
+      )}`,
+    );
+    for (const item of integrity.degradedItems.slice(0, 20)) {
+      lines.push(
+        `>${msgText("partialExportBannerDegradedItem", item.messageId, item.topicTitle || item.chatId, item.reason)}`,
+      );
+    }
+  }
   lines.push("");
   lines.push("---");
   lines.push("");
@@ -610,4 +677,236 @@ export function buildMarkdownMinutes(params: {
   }
 
   return `${lines.join("\n").replace(/\r\n/g, "\n").trimEnd()}\n`;
+}
+
+export interface TopicSnapshotAuditEntry {
+  topic: Pick<RequirementItem, "id" | "title" | "chatId">;
+  manifest: ChatExportTopicManifest;
+  messages: ChatMessage[];
+  degradedRecords: DegradedMessageRecord[];
+  trustedLiveMessages?: readonly ChatMessage[];
+}
+
+export interface ExportReconciliationResult {
+  status: "complete" | "partial_confirm_required" | "failed";
+  failureReason?: string;
+  summary: ExportIntegritySummary;
+  messagesByChat: Record<string, ChatMessage[]>;
+}
+
+function isIntactTrustedMessage(candidate: ChatMessage | undefined, expected: ChatMessage): candidate is ChatMessage {
+  if (!candidate || typeof candidate !== "object") return false;
+  if (candidate.id !== expected.id || candidate.chatId !== expected.chatId) return false;
+  if (candidate.createdAt !== expected.createdAt) return false;
+  if (candidate.parseDegraded) return false;
+  if (typeof candidate.text !== "string" || typeof candidate.senderName !== "string") return false;
+  return true;
+}
+
+/**
+ * Reconciles pinned export snapshots per topic against the independent snapshot manifest (BASE-02 / R-24).
+ *
+ * 1. Attempts to repair degraded JSON rows from trusted live memory first and re-validates.
+ * 2. Verifies 1-to-1 topic set (including empty topics), exact message counts, unique ordered IDs,
+ *    and message body/relation integrity.
+ * 3. Separates active exclusions (`deletedAt`, opted-out reasoning) from degraded/failed records.
+ * 4. Requires explicit user confirmation (`status: "partial_confirm_required"`) whenever any
+ *    degraded record could not be repaired; fails closed (`status: "failed"`) on count/ID drift.
+ */
+export function reconcileExportSnapshots(
+  entries: readonly TopicSnapshotAuditEntry[],
+  opts?: {
+    expectedTopicChatIds?: readonly string[];
+    includeReasoning?: boolean;
+  },
+): ExportReconciliationResult {
+  const expectedTopicIds = opts?.expectedTopicChatIds
+    ? Array.from(new Set(opts.expectedTopicChatIds))
+    : entries.map((e) => e.topic.chatId);
+
+  const entryByChat = new Map(entries.map((e) => [e.topic.chatId, e]));
+  let expectedMessages = 0;
+  let normalCount = 0;
+  let degradedCount = 0;
+  let failedCount = 0;
+  let skippedCount = 0;
+  let activelyExcludedCount = 0;
+  let emptyTopics = 0;
+  let exportedTopics = 0;
+  const degradedItems: ExportDegradedItem[] = [];
+  const messagesByChat: Record<string, ChatMessage[]> = {};
+  const failureReasons: string[] = [];
+
+  for (const chatId of expectedTopicIds) {
+    const entry = entryByChat.get(chatId);
+    if (!entry) {
+      failedCount += 1;
+      failureReasons.push(`missing_topic_snapshot:${chatId}`);
+      continue;
+    }
+    exportedTopics += 1;
+    const { manifest, topic } = entry;
+    expectedMessages += manifest.expectedCount;
+    if (manifest.expectedCount === 0) {
+      emptyTopics += 1;
+    }
+
+    const trustedById = new Map<string, ChatMessage>();
+    for (const live of entry.trustedLiveMessages || []) {
+      if (live && live.id) {
+        trustedById.set(live.id, live);
+      }
+    }
+
+    const rawDegradedById = new Map<string, string>();
+    for (const d of entry.degradedRecords) {
+      rawDegradedById.set(d.id, d.reason);
+    }
+
+    const reconciledList: ChatMessage[] = [];
+    const seenIds = new Set<string>();
+    for (const msg of entry.messages) {
+      if (!msg || typeof msg.id !== "string" || !msg.id) {
+        failedCount += 1;
+        failureReasons.push(`invalid_message_id:${chatId}`);
+        continue;
+      }
+      if (seenIds.has(msg.id)) {
+        failedCount += 1;
+        failureReasons.push(`duplicate_message_id:${chatId}:${msg.id}`);
+        continue;
+      }
+      seenIds.add(msg.id);
+
+      let resolved = msg;
+      let degradedReason = rawDegradedById.get(msg.id);
+      if (degradedReason) {
+        const candidate = trustedById.get(msg.id);
+        if (isIntactTrustedMessage(candidate, msg)) {
+          resolved = { ...candidate };
+          degradedReason = undefined;
+        }
+      }
+
+      if (typeof resolved.text !== "string") {
+        failedCount += 1;
+        failureReasons.push(`missing_message_text:${chatId}:${msg.id}`);
+        continue;
+      }
+
+      if (resolved.deletedAt) {
+        activelyExcludedCount += 1;
+      } else if (opts?.includeReasoning === false && resolved.reasoning?.trim()) {
+        activelyExcludedCount += 1;
+      }
+
+      if (degradedReason) {
+        degradedCount += 1;
+        degradedItems.push({
+          chatId,
+          topicTitle: topic.title,
+          messageId: resolved.id,
+          reason: degradedReason,
+        });
+      } else {
+        normalCount += 1;
+      }
+      reconciledList.push(resolved);
+    }
+
+    // Verify exact 1-to-1 ordered ID match against independent snapshot manifest
+    if (reconciledList.length !== manifest.expectedCount) {
+      const diff = Math.abs(manifest.expectedCount - reconciledList.length);
+      failedCount += Math.max(1, diff);
+      failureReasons.push(
+        `count_mismatch:${chatId}:expected=${manifest.expectedCount},actual=${reconciledList.length}`,
+      );
+    } else {
+      for (let i = 0; i < manifest.expectedIds.length; i += 1) {
+        if (reconciledList[i]?.id !== manifest.expectedIds[i]) {
+          failedCount += 1;
+          failureReasons.push(`order_or_id_mismatch:${chatId}:index=${i}`);
+          break;
+        }
+      }
+    }
+
+    messagesByChat[chatId] = reconciledList;
+  }
+
+  const isFailed =
+    failedCount > 0 ||
+    failureReasons.length > 0 ||
+    exportedTopics !== expectedTopicIds.length;
+  const isPartial = !isFailed && (degradedCount > 0 || skippedCount > 0);
+
+  const summary: ExportIntegritySummary = {
+    status: isPartial ? "partial" : "complete",
+    complete: !isFailed && !isPartial,
+    expectedTopics: expectedTopicIds.length,
+    exportedTopics,
+    emptyTopics,
+    expectedMessages,
+    normalCount,
+    degradedCount,
+    failedCount,
+    skippedCount,
+    activelyExcludedCount,
+    degradedItems,
+  };
+
+  if (isFailed) {
+    return {
+      status: "failed",
+      failureReason: failureReasons.join("; ") || "export_integrity_mismatch",
+      summary,
+      messagesByChat,
+    };
+  }
+  if (isPartial) {
+    return {
+      status: "partial_confirm_required",
+      summary,
+      messagesByChat,
+    };
+  }
+  return {
+    status: "complete",
+    summary,
+    messagesByChat,
+  };
+}
+
+/**
+ * Verifies generated Markdown minutes preserve chronological visible content without unexpected truncation (BASE-02).
+ */
+export function verifyMarkdownMinutesCompleteness(
+  markdown: string,
+  messages: readonly ChatMessage[],
+): { ok: boolean; reason?: string } {
+  if (!markdown || !markdown.endsWith("\n")) {
+    return { ok: false, reason: "markdown_truncated_trailing_newline" };
+  }
+  let searchFrom = 0;
+  for (const msg of messages) {
+    if (msg.deletedAt) continue;
+    if (msg.kind === "context_divider") {
+      const summary = msg.summary?.trim();
+      if (summary) {
+        const probe = summary.split(/\r?\n/)[0]?.trim().slice(0, 40) || "";
+        if (probe) {
+          const pos = markdown.indexOf(probe, searchFrom);
+          if (pos < 0) return { ok: false, reason: `missing_report_summary:${msg.id}` };
+          searchFrom = pos + probe.length;
+        }
+      }
+      continue;
+    }
+    const stampPos = markdown.indexOf(`<sub>${msg.createdAt}</sub>`, searchFrom);
+    if (stampPos < 0) {
+      return { ok: false, reason: `missing_or_reordered_message:${msg.id}` };
+    }
+    searchFrom = stampPos + msg.createdAt.length;
+  }
+  return { ok: true };
 }

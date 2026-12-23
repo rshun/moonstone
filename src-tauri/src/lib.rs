@@ -38,7 +38,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use storage::{LocalStore, SearchHit, StoredMessage};
+use storage::{
+    ChatOutlineNode, ExportSnapshotManifest, LocalStore, MessageCursor, SearchHit,
+    StoredLocateWindow, StoredMessage, StoredMessagePage,
+};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use updater::AppUpdateCheckInfo;
@@ -48,17 +51,227 @@ static NEXT_LOCK_LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectWriteLock {
     pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     pub requirement_id: String,
     pub requirement_title: String,
     pub acquired_at: String,
     #[serde(default)]
     pub lease_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum PhysicalWriteScope {
+    Resolved {
+        normalized_components: Vec<String>,
+        display_path: String,
+        #[cfg(unix)]
+        leaf_dev_ino: Option<(u64, u64)>,
+        #[cfg(unix)]
+        ancestor_dev_inos: Vec<(u64, u64)>,
+    },
+    Unverifiable {
+        raw_path: String,
+    },
 }
 
 #[derive(Debug, Clone)]
 struct ProjectLockEntry {
     lock: ProjectWriteLock,
     leases: BTreeSet<String>,
+    scopes: Vec<PhysicalWriteScope>,
+}
+
+fn strip_verbatim_prefix_for_lock(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc_tail) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc_tail}"));
+    }
+    if let Some(drive_tail) = raw.strip_prefix(r"\\?\") {
+        if drive_tail.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(drive_tail);
+        }
+    }
+    path
+}
+
+fn normalize_path_components(path: &Path) -> Vec<String> {
+    path.components()
+        .filter_map(|comp| {
+            use std::path::Component;
+            match comp {
+                Component::Prefix(p) => Some(if cfg!(windows) {
+                    p.as_os_str().to_string_lossy().to_lowercase()
+                } else {
+                    p.as_os_str().to_string_lossy().into_owned()
+                }),
+                Component::RootDir => Some("/".to_owned()),
+                Component::Normal(seg) => Some(if cfg!(windows) {
+                    seg.to_string_lossy().to_lowercase()
+                } else {
+                    seg.to_string_lossy().into_owned()
+                }),
+                Component::CurDir | Component::ParentDir => None,
+            }
+        })
+        .collect()
+}
+
+fn resolve_physical_write_scope(raw: &str) -> PhysicalWriteScope {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return PhysicalWriteScope::Unverifiable {
+            raw_path: String::new(),
+        };
+    }
+    let input_path = PathBuf::from(trimmed);
+    if !input_path.is_absolute() {
+        return PhysicalWriteScope::Unverifiable {
+            raw_path: trimmed.to_owned(),
+        };
+    }
+
+    // Lexical clean of `.` and `..` before finding deepest existing directory ancestor
+    let mut cleaned = PathBuf::new();
+    for comp in input_path.components() {
+        use std::path::Component;
+        match comp {
+            Component::Prefix(p) => cleaned.push(p.as_os_str()),
+            Component::RootDir => cleaned.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !cleaned.pop() {
+                    return PhysicalWriteScope::Unverifiable {
+                        raw_path: trimmed.to_owned(),
+                    };
+                }
+            }
+            Component::Normal(seg) => cleaned.push(seg),
+        }
+    }
+
+    let mut cursor = cleaned.as_path();
+    let mut trailing_rev: Vec<std::ffi::OsString> = Vec::new();
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else {
+            return PhysicalWriteScope::Unverifiable {
+                raw_path: trimmed.to_owned(),
+            };
+        };
+        trailing_rev.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return PhysicalWriteScope::Unverifiable {
+                raw_path: trimmed.to_owned(),
+            };
+        };
+        cursor = parent;
+    }
+
+    let Ok(canon_existing) = std::fs::canonicalize(cursor) else {
+        return PhysicalWriteScope::Unverifiable {
+            raw_path: trimmed.to_owned(),
+        };
+    };
+    let mut full_canon = strip_verbatim_prefix_for_lock(canon_existing);
+
+    #[cfg(unix)]
+    let (leaf_dev_ino, ancestor_dev_inos) = {
+        use std::os::unix::fs::MetadataExt;
+        let mut chain = Vec::new();
+        let mut walk: Option<&Path> = Some(full_canon.as_path());
+        while let Some(p) = walk {
+            if let Ok(meta) = std::fs::metadata(p) {
+                chain.push((meta.dev(), meta.ino()));
+            }
+            walk = p.parent();
+        }
+        let leaf = if trailing_rev.is_empty() {
+            chain.first().copied()
+        } else {
+            None
+        };
+        (leaf, chain)
+    };
+
+    for seg in trailing_rev.iter().rev() {
+        full_canon.push(seg);
+    }
+    let normalized_components = normalize_path_components(&full_canon);
+    if normalized_components.is_empty() {
+        return PhysicalWriteScope::Unverifiable {
+            raw_path: trimmed.to_owned(),
+        };
+    }
+
+    PhysicalWriteScope::Resolved {
+        normalized_components,
+        display_path: full_canon.to_string_lossy().into_owned(),
+        #[cfg(unix)]
+        leaf_dev_ino,
+        #[cfg(unix)]
+        ancestor_dev_inos,
+    }
+}
+
+fn physical_scopes_overlap(
+    a: &PhysicalWriteScope,
+    b: &PhysicalWriteScope,
+) -> Option<(&'static str, String)> {
+    match (a, b) {
+        (PhysicalWriteScope::Unverifiable { raw_path }, _) => {
+            Some(("unverifiable_physical_scope", raw_path.clone()))
+        }
+        (_, PhysicalWriteScope::Unverifiable { raw_path }) => {
+            Some(("unverifiable_physical_scope", raw_path.clone()))
+        }
+        (
+            PhysicalWriteScope::Resolved {
+                normalized_components: comp_a,
+                display_path: disp_a,
+                #[cfg(unix)]
+                leaf_dev_ino: leaf_a,
+                #[cfg(unix)]
+                ancestor_dev_inos: chain_a,
+            },
+            PhysicalWriteScope::Resolved {
+                normalized_components: comp_b,
+                display_path: disp_b,
+                #[cfg(unix)]
+                leaf_dev_ino: leaf_b,
+                #[cfg(unix)]
+                ancestor_dev_inos: chain_b,
+            },
+        ) => {
+            if comp_a.starts_with(comp_b) || comp_b.starts_with(comp_a) {
+                let narrower = if comp_a.len() >= comp_b.len() {
+                    disp_a.clone()
+                } else {
+                    disp_b.clone()
+                };
+                return Some(("overlapping_physical_scope", narrower));
+            }
+            #[cfg(unix)]
+            {
+                if let Some(la) = leaf_a {
+                    if chain_b.contains(la) {
+                        return Some(("overlapping_physical_scope", disp_a.clone()));
+                    }
+                }
+                if let Some(lb) = leaf_b {
+                    if chain_a.contains(lb) {
+                        return Some(("overlapping_physical_scope", disp_b.clone()));
+                    }
+                }
+            }
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,6 +517,77 @@ fn list_messages(
 }
 
 #[tauri::command]
+fn query_messages_page(
+    state: State<AppState>,
+    chat_id: String,
+    mode: Option<String>,
+    limit: Option<i64>,
+    cursor: Option<MessageCursor>,
+    upper_bound: Option<MessageCursor>,
+) -> Result<StoredMessagePage, String> {
+    state.store.query_messages_page(
+        &chat_id,
+        mode.as_deref().unwrap_or("latest"),
+        limit.unwrap_or(500),
+        cursor.as_ref(),
+        upper_bound.as_ref(),
+    )
+}
+
+#[tauri::command]
+fn locate_message_window(
+    state: State<AppState>,
+    chat_id: String,
+    message_id: String,
+    before_count: Option<i64>,
+    after_count: Option<i64>,
+) -> Result<StoredLocateWindow, String> {
+    state.store.locate_message_window(
+        &chat_id,
+        &message_id,
+        before_count.unwrap_or(100),
+        after_count.unwrap_or(100),
+    )
+}
+
+#[tauri::command]
+fn list_chat_outline(
+    state: State<AppState>,
+    chat_id: String,
+) -> Result<Vec<ChatOutlineNode>, String> {
+    state.store.list_chat_outline(&chat_id)
+}
+
+#[tauri::command]
+fn begin_export_snapshot(
+    state: State<AppState>,
+    chat_ids: Vec<String>,
+) -> Result<ExportSnapshotManifest, String> {
+    state.store.begin_export_snapshot(&chat_ids)
+}
+
+#[tauri::command]
+fn read_export_snapshot_page(
+    state: State<AppState>,
+    snapshot_id: String,
+    chat_id: String,
+    after_cursor: Option<MessageCursor>,
+    limit: Option<i64>,
+) -> Result<StoredMessagePage, String> {
+    state.store.read_export_snapshot_page(
+        &snapshot_id,
+        &chat_id,
+        after_cursor.as_ref(),
+        limit.unwrap_or(500),
+    )
+}
+
+#[tauri::command]
+fn close_export_snapshot(state: State<AppState>, snapshot_id: String) -> Result<bool, String> {
+    state.store.close_export_snapshot(&snapshot_id)
+}
+
+#[tauri::command]
 fn search_messages(
     state: State<AppState>,
     query: String,
@@ -328,15 +612,67 @@ fn set_bot_cursor(state: State<AppState>, bot_id: String, last_seq_id: i64) -> R
 fn acquire_lock_in_registry(
     locks: &mut HashMap<String, ProjectLockEntry>,
     project_id: String,
+    project_name: Option<String>,
     requirement_id: String,
     requirement_title: String,
+    write_paths: Vec<String>,
     force: bool,
 ) -> LockAcquireResult {
+    let clean_paths: Vec<String> = write_paths
+        .into_iter()
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let incoming_scopes: Vec<PhysicalWriteScope> = clean_paths
+        .iter()
+        .map(|p| resolve_physical_write_scope(p))
+        .collect();
+
+    // P-16 / R-34: Check physical directory overlap across ALL other locked projects first.
+    // Force takeover is strictly intra-project and must NEVER usurp another project's physical lock.
+    if !incoming_scopes.is_empty() {
+        for (other_pid, other_entry) in locks.iter() {
+            if other_pid == &project_id {
+                continue;
+            }
+            if other_entry.scopes.is_empty() {
+                // If an active foreign project lock has unknown physical scope, fail-closed only if unverifiable
+                for sc in &incoming_scopes {
+                    if let PhysicalWriteScope::Unverifiable { raw_path } = sc {
+                        let mut holder = other_entry.lock.clone();
+                        holder.conflict_kind = Some("unverifiable_physical_scope".to_owned());
+                        holder.conflict_path = Some(raw_path.clone());
+                        return LockAcquireResult {
+                            acquired: false,
+                            holder: Some(holder),
+                        };
+                    }
+                }
+                continue;
+            }
+            for sc_in in &incoming_scopes {
+                for sc_other in &other_entry.scopes {
+                    if let Some((kind, overlap_path)) = physical_scopes_overlap(sc_in, sc_other) {
+                        let mut holder = other_entry.lock.clone();
+                        holder.conflict_kind = Some(kind.to_owned());
+                        holder.conflict_path = Some(overlap_path);
+                        return LockAcquireResult {
+                            acquired: false,
+                            holder: Some(holder),
+                        };
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(existing) = locks.get(&project_id) {
         if existing.lock.requirement_id != requirement_id && !force {
+            let mut holder = existing.lock.clone();
+            holder.conflict_kind = Some("same_project".to_owned());
             return LockAcquireResult {
                 acquired: false,
-                holder: Some(existing.lock.clone()),
+                holder: Some(holder),
             };
         }
     }
@@ -348,6 +684,22 @@ fn acquire_lock_in_registry(
         if existing.lock.requirement_id == requirement_id {
             existing.leases.insert(lease_id.clone());
             existing.lock.requirement_title = requirement_title;
+            if project_name.is_some() {
+                existing.lock.project_name = project_name;
+            }
+            if !clean_paths.is_empty() {
+                for p in &clean_paths {
+                    if !existing.lock.write_paths.contains(p) {
+                        existing.lock.write_paths.push(p.clone());
+                    }
+                }
+                existing.scopes = existing
+                    .lock
+                    .write_paths
+                    .iter()
+                    .map(|p| resolve_physical_write_scope(p))
+                    .collect();
+            }
             existing.lock.lease_id = lease_id;
             return LockAcquireResult {
                 acquired: true,
@@ -359,16 +711,21 @@ fn acquire_lock_in_registry(
     leases.insert(lease_id.clone());
     let lock = ProjectWriteLock {
         project_id: project_id.clone(),
+        project_name,
         requirement_id,
         requirement_title,
         acquired_at: Utc::now().to_rfc3339(),
         lease_id,
+        write_paths: clean_paths,
+        conflict_kind: None,
+        conflict_path: None,
     };
     locks.insert(
         project_id,
         ProjectLockEntry {
             lock: lock.clone(),
             leases,
+            scopes: incoming_scopes,
         },
     );
     LockAcquireResult {
@@ -411,8 +768,10 @@ fn release_lock_in_registry(
 fn acquire_project_write_lock(
     state: State<AppState>,
     project_id: String,
+    project_name: Option<String>,
     requirement_id: String,
     requirement_title: String,
+    write_paths: Option<Vec<String>>,
     force: Option<bool>,
 ) -> Result<LockAcquireResult, String> {
     let mut locks = state
@@ -422,8 +781,10 @@ fn acquire_project_write_lock(
     Ok(acquire_lock_in_registry(
         &mut locks,
         project_id,
+        project_name,
         requirement_id,
         requirement_title,
+        write_paths.unwrap_or_default(),
         force.unwrap_or(false),
     ))
 }
@@ -836,6 +1197,12 @@ pub fn run() {
             upsert_message,
             sync_message_payloads,
             list_messages,
+            query_messages_page,
+            locate_message_window,
+            list_chat_outline,
+            begin_export_snapshot,
+            read_export_snapshot_page,
+            close_export_snapshot,
             search_messages,
             get_bot_cursor,
             set_bot_cursor,
@@ -964,8 +1331,10 @@ mod tests {
         let first = acquire_lock_in_registry(
             &mut locks,
             "p1".into(),
+            Some("Project One".into()),
             "req_a".into(),
             "Topic A".into(),
+            Vec::new(),
             false,
         );
         assert!(first.acquired);
@@ -976,8 +1345,10 @@ mod tests {
         let second = acquire_lock_in_registry(
             &mut locks,
             "p1".into(),
+            Some("Project One".into()),
             "req_a".into(),
             "Topic A".into(),
+            Vec::new(),
             false,
         );
         assert!(second.acquired);
@@ -991,8 +1362,10 @@ mod tests {
         let blocked = acquire_lock_in_registry(
             &mut locks,
             "p1".into(),
+            Some("Project One".into()),
             "req_b".into(),
             "Topic B".into(),
+            Vec::new(),
             false,
         );
         assert!(!blocked.acquired);
@@ -1000,8 +1373,10 @@ mod tests {
         let forced = acquire_lock_in_registry(
             &mut locks,
             "p1".into(),
+            Some("Project One".into()),
             "req_b".into(),
             "Topic B".into(),
+            Vec::new(),
             true,
         );
         assert!(forced.acquired);
@@ -1013,5 +1388,157 @@ mod tests {
 
         release_lock_in_registry(&mut locks, "p1", "req_b", Some(&lease_b));
         assert!(!locks.contains_key("p1"));
+    }
+
+    #[test]
+    fn r34_physical_write_locks_block_cross_project_same_parent_child_case_and_junction_aliases() {
+        let base_dir = std::env::temp_dir()
+            .join("moonstone_lock_tests")
+            .join(format!("r34_{}", std::process::id()));
+        let repo_a = base_dir.join("RepoAlpha");
+        let sub_pkg = repo_a.join("packages").join("core");
+        let sibling_b = base_dir.join("RepoBeta");
+        std::fs::create_dir_all(&sub_pkg).unwrap();
+        std::fs::create_dir_all(&sibling_b).unwrap();
+
+        let mut locks = HashMap::new();
+        let held = acquire_lock_in_registry(
+            &mut locks,
+            "proj_alpha".into(),
+            Some("Alpha Project".into()),
+            "req_1".into(),
+            "Alpha Build".into(),
+            vec![repo_a.to_string_lossy().into_owned()],
+            false,
+        );
+        assert!(held.acquired);
+        let alpha_lease = held.holder.unwrap().lease_id;
+
+        // 1. Exact same physical directory under a different project ID (even with force=true!)
+        let same_dir = acquire_lock_in_registry(
+            &mut locks,
+            "proj_dup".into(),
+            Some("Dup Project".into()),
+            "req_dup".into(),
+            "Dup Build".into(),
+            vec![repo_a.to_string_lossy().into_owned()],
+            true,
+        );
+        assert!(!same_dir.acquired);
+        assert_eq!(
+            same_dir.holder.as_ref().unwrap().conflict_kind.as_deref(),
+            Some("overlapping_physical_scope")
+        );
+        assert_eq!(same_dir.holder.unwrap().project_id, "proj_alpha");
+
+        // 2. Child subdirectory (`RepoAlpha/packages/core`) overlaps parent `RepoAlpha`
+        let child_dir = acquire_lock_in_registry(
+            &mut locks,
+            "proj_child".into(),
+            Some("Child Project".into()),
+            "req_child".into(),
+            "Child Build".into(),
+            vec![sub_pkg.to_string_lossy().into_owned()],
+            false,
+        );
+        assert!(!child_dir.acquired);
+        assert_eq!(
+            child_dir.holder.unwrap().conflict_kind.as_deref(),
+            Some("overlapping_physical_scope")
+        );
+
+        // 3. Parent directory (`base_dir`) overlaps child `RepoAlpha`
+        let parent_dir = acquire_lock_in_registry(
+            &mut locks,
+            "proj_parent".into(),
+            Some("Parent Project".into()),
+            "req_parent".into(),
+            "Parent Build".into(),
+            vec![base_dir.to_string_lossy().into_owned()],
+            false,
+        );
+        assert!(!parent_dir.acquired);
+
+        // 4. Case-changed alias on Windows / case-insensitive volume
+        #[cfg(windows)]
+        {
+            let lower_alias = repo_a.to_string_lossy().to_lowercase();
+            let case_hit = acquire_lock_in_registry(
+                &mut locks,
+                "proj_case".into(),
+                None,
+                "req_case".into(),
+                "Case Build".into(),
+                vec![lower_alias],
+                false,
+            );
+            assert!(!case_hit.acquired);
+        }
+
+        // 5. Directory junction (Windows `mklink /J`) or symlink (Unix) pointing to `RepoAlpha`
+        let alias_link = base_dir.join("RepoAlphaLink");
+        #[cfg(windows)]
+        let link_created = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &alias_link.to_string_lossy(),
+                &repo_a.to_string_lossy(),
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let link_created = std::os::unix::fs::symlink(&repo_a, &alias_link).is_ok();
+
+        if link_created {
+            let link_hit = acquire_lock_in_registry(
+                &mut locks,
+                "proj_link".into(),
+                None,
+                "req_link".into(),
+                "Link Build".into(),
+                vec![alias_link.to_string_lossy().into_owned()],
+                false,
+            );
+            assert!(!link_hit.acquired, "junction/symlink alias must be blocked");
+            #[cfg(windows)]
+            let _ = std::fs::remove_dir(&alias_link);
+            #[cfg(unix)]
+            let _ = std::fs::remove_file(&alias_link);
+        }
+
+        // 6. Unverifiable relative path fails closed while another write lock is active
+        let unverifiable = acquire_lock_in_registry(
+            &mut locks,
+            "proj_bad".into(),
+            None,
+            "req_bad".into(),
+            "Bad Build".into(),
+            vec!["relative/not/absolute".into()],
+            false,
+        );
+        assert!(!unverifiable.acquired);
+        assert_eq!(
+            unverifiable.holder.unwrap().conflict_kind.as_deref(),
+            Some("unverifiable_physical_scope")
+        );
+
+        // 7. Disjoint sibling directory (`RepoBeta`) succeeds concurrently!
+        let disjoint = acquire_lock_in_registry(
+            &mut locks,
+            "proj_beta".into(),
+            Some("Beta Project".into()),
+            "req_beta".into(),
+            "Beta Build".into(),
+            vec![sibling_b.to_string_lossy().into_owned()],
+            false,
+        );
+        assert!(disjoint.acquired);
+        let beta_lease = disjoint.holder.unwrap().lease_id;
+
+        release_lock_in_registry(&mut locks, "proj_alpha", "req_1", Some(&alpha_lease));
+        release_lock_in_registry(&mut locks, "proj_beta", "req_beta", Some(&beta_lease));
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }
