@@ -1380,22 +1380,21 @@ pub(super) struct ExchangeOutput {
 pub(super) struct StreamLimits {
     pub max_output: usize,
     pub idle_timeout: std::time::Duration,
-    pub total_timeout: std::time::Duration,
+    pub total_timeout: Option<std::time::Duration>,
 }
 
 impl StreamLimits {
     pub(super) const DEFAULT: Self = Self {
         max_output: 8 * 1024 * 1024,
         idle_timeout: std::time::Duration::from_secs(180),
-        total_timeout: std::time::Duration::from_secs(435),
+        total_timeout: Some(std::time::Duration::from_secs(435)),
     };
 
-    pub(super) fn for_direct_cli(direct_mode: &str) -> Self {
-        let total_secs = if direct_mode == "build" { 1200 } else { 600 };
+    pub(super) fn for_direct_cli(_direct_mode: &str) -> Self {
         Self {
             max_output: 32 * 1024 * 1024,
             idle_timeout: std::time::Duration::from_secs(300),
-            total_timeout: std::time::Duration::from_secs(total_secs),
+            total_timeout: None,
         }
     }
 }
@@ -1598,7 +1597,9 @@ where
         let elapsed = started.elapsed();
         let now_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
         let idle_ms = now_ms.saturating_sub(last_activity_ms.load(Ordering::Relaxed));
-        let total_timed_out = elapsed >= limits.total_timeout;
+        let total_timed_out = limits
+            .total_timeout
+            .is_some_and(|limit| elapsed >= limit);
         let idle_timed_out =
             !reader_done && std::time::Duration::from_millis(idle_ms) >= limits.idle_timeout;
 
@@ -1621,7 +1622,7 @@ where
                     }
                 }
                 None if total_timed_out => {
-                    let total_secs = limits.total_timeout.as_secs();
+                    let total_secs = limits.total_timeout.map(|d| d.as_secs()).unwrap_or(0);
                     if total_secs >= 60 {
                         native_format!(
                             "{run_error} (exceeded {} minutes, split the task and retry)", "{run_error}（总执行时长超出 {} 分钟上限，建议拆分任务后重试）",
@@ -2723,6 +2724,13 @@ mod tests {
             cmd
         };
 
+        // 0) Direct CLI limits enforce 5-minute idle timeout with no fixed total wall-clock cap
+        for mode in ["plan", "build"] {
+            let direct_limits = StreamLimits::for_direct_cli(mode);
+            assert_eq!(direct_limits.idle_timeout, std::time::Duration::from_secs(300));
+            assert!(direct_limits.total_timeout.is_none());
+        }
+
         // 1) Active streaming exceeds idle_timeout overall (~480ms > 260ms) but stays alive via chunks
         let active_res = exchange_streaming_with_limits(
             spawn_mode("active"),
@@ -2733,7 +2741,7 @@ mod tests {
             StreamLimits {
                 max_output: 4096,
                 idle_timeout: std::time::Duration::from_millis(260),
-                total_timeout: std::time::Duration::from_secs(5),
+                total_timeout: None,
             },
             |_| {},
         )
@@ -2751,7 +2759,7 @@ mod tests {
             StreamLimits {
                 max_output: 4096,
                 idle_timeout: std::time::Duration::from_millis(180),
-                total_timeout: std::time::Duration::from_secs(5),
+                total_timeout: Some(std::time::Duration::from_secs(5)),
             },
             |_| {},
         )
@@ -2769,7 +2777,7 @@ mod tests {
             StreamLimits {
                 max_output: 64,
                 idle_timeout: std::time::Duration::from_secs(2),
-                total_timeout: std::time::Duration::from_secs(5),
+                total_timeout: Some(std::time::Duration::from_secs(5)),
             },
             |_| {},
         )
