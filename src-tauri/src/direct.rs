@@ -53,14 +53,60 @@ fn validate_direct_mode_work_dir(
     provider: &str,
     direct_mode: &str,
     bound_work_dir: Option<&Path>,
+    authorized_write_dirs: Option<&[String]>,
 ) -> Result<(), String> {
-    if supported(provider) && direct_mode == "build" && bound_work_dir.is_none() {
+    if !supported(provider) || direct_mode != "build" {
+        return Ok(());
+    }
+    let Some(work_dir) = bound_work_dir else {
         return Err(native_format!(
             "{} requires a valid linked project folder in build mode", "{} 可写模式（build）要求当前话题所属项目已绑定有效工作目录",
             direct_provider_label(provider)
         ));
+    };
+    if let Some(write_dirs) = authorized_write_dirs {
+        let work_norm = normalize_canonical_dir_components(work_dir);
+        let covered = !work_norm.is_empty()
+            && write_dirs.iter().any(|raw| {
+                let Some(canon) = resolve_exec_work_dir(Some(raw.as_str())) else {
+                    return false;
+                };
+                let auth_norm = normalize_canonical_dir_components(&canon);
+                // Direct CLIs execute at `work_dir` root; authorized dir must cover the whole `work_dir`
+                !auth_norm.is_empty() && work_norm.starts_with(&auth_norm)
+            });
+        if !covered {
+            return Err(native_format!(
+                "{} build mode requires writable authorization for the entire project folder ({}). Narrower subdirectory or read-only scopes are blocked.",
+                "{} 可写模式（build）要求对整个项目工作目录（{}）明确授予可写权限；只读或仅子目录授权范围已被执行层阻断。",
+                direct_provider_label(provider),
+                work_dir.to_string_lossy()
+            ));
+        }
     }
     Ok(())
+}
+
+fn normalize_canonical_dir_components(path: &Path) -> Vec<String> {
+    path.components()
+        .filter_map(|comp| {
+            use std::path::Component;
+            match comp {
+                Component::Prefix(p) => Some(if cfg!(windows) {
+                    p.as_os_str().to_string_lossy().to_lowercase()
+                } else {
+                    p.as_os_str().to_string_lossy().into_owned()
+                }),
+                Component::RootDir => Some("/".to_owned()),
+                Component::Normal(seg) => Some(if cfg!(windows) {
+                    seg.to_string_lossy().to_lowercase()
+                } else {
+                    seg.to_string_lossy().into_owned()
+                }),
+                Component::CurDir | Component::ParentDir => None,
+            }
+        })
+        .collect()
 }
 
 fn direct_provider_label(provider: &str) -> &'static str {
@@ -279,6 +325,7 @@ fn build_direct_prompt(
     blocked_retry_tools: Option<&[String]>,
     provider: &str,
     direct_mode: &str,
+    pinned_git_summary: Option<&str>,
 ) -> String {
     let (system_prompt, history) = if messages.first().is_some_and(|m| m.role == "system") {
         (Some(messages[0].content.trim()), &messages[1..])
@@ -303,8 +350,10 @@ fn build_direct_prompt(
                 provider_label
             )
         } else {
-            let git_summary = crate::project_files::summarize_readonly_git_head(dir)
-                .unwrap_or_default();
+            let git_summary = match pinned_git_summary {
+                Some(pinned) => pinned.to_owned(),
+                None => crate::project_files::summarize_readonly_git_head(dir).unwrap_or_default(),
+            };
             native_format!(
                 "Read-only project folder: {}. In Plan mode use only read-only file and search tools (read_file / view_file / list_dir / grep_search / find_by_name) on ordinary source and documentation here. Never read .git/ (including HEAD and index), .env*, protected hidden files or paths outside this folder including ~/.gemini, SKILL.md or global rules. Never run terminal commands including run_command or modify files.\n{}", "当前已绑定项目只读工作目录：{}。你可以在只读/Plan 边界内使用只读文件与检索工具（read_file / view_file / list_dir / grep_search / find_by_name）直接读取该目录下的普通源码与文档文件，但严禁读取 .git/ 目录（如 .git/HEAD、.git/index）、.env* 等受保护隐藏文件，也请勿读取该工作目录以外的路径（例如用户主目录 ~/.gemini 下的 SKILL.md 或全局规则文件），同时严禁调用任何终端命令（如 run_command）或修改工作区文件。\n{}",
                 dir.to_string_lossy(),
@@ -1435,6 +1484,7 @@ fn execute_direct_attempt(
     messages: &[Turn],
     bound_work_dir: Option<&Path>,
     blocked_retry_tools: Option<&[String]>,
+    pinned_git_summary: Option<&str>,
     req_id: &str,
     app: Option<&AppHandle>,
     duration_started: Instant,
@@ -1448,6 +1498,7 @@ fn execute_direct_attempt(
         blocked_retry_tools,
         provider,
         opts.direct_mode,
+        pinned_git_summary,
     );
     let input = if provider == "antigravity" {
         format!("{}\n", json!({"event":"user","message":{"content":prompt}}))
@@ -1506,6 +1557,8 @@ pub(super) fn run(
     id: String,
     data_dir: Option<&Path>,
     work_dir: Option<&str>,
+    authorized_write_dirs: Option<&[String]>,
+    pinned_git_summary: Option<&str>,
     app: Option<&AppHandle>,
 ) -> Result<ApiChatResult, String> {
     let started = Instant::now();
@@ -1517,7 +1570,12 @@ pub(super) fn run(
     let bin = executable(provider)?;
     let temp_dir = cli_work_dir(provider)?;
     let bound_work_dir = resolve_exec_work_dir(work_dir);
-    validate_direct_mode_work_dir(provider, direct_mode, bound_work_dir.as_deref())?;
+    validate_direct_mode_work_dir(
+        provider,
+        direct_mode,
+        bound_work_dir.as_deref(),
+        authorized_write_dirs,
+    )?;
     let exec_cwd = bound_work_dir.as_deref().unwrap_or(&temp_dir);
     let temp_images = prepare_direct_images(provider, messages, &temp_dir, &id)?;
     let v2 = provider == "opencode" && opencode_major(&bin, exec_cwd, &id)? == 2;
@@ -1539,6 +1597,7 @@ pub(super) fn run(
         messages,
         bound_work_dir.as_deref(),
         None,
+        pinned_git_summary,
         &id,
         app,
         started,
@@ -1563,6 +1622,7 @@ pub(super) fn run(
                 messages,
                 bound_work_dir.as_deref(),
                 None,
+                pinned_git_summary,
                 &id,
                 app,
                 started,
@@ -1602,6 +1662,7 @@ pub(super) fn run(
                     messages,
                     bound_work_dir.as_deref(),
                     Some(&blocked_tools),
+                    pinned_git_summary,
                     &id,
                     app,
                     started,
@@ -1655,6 +1716,7 @@ pub(super) fn run(
                 messages,
                 bound_work_dir.as_deref(),
                 Some(&blocked_tools),
+                pinned_git_summary,
                 &id,
                 app,
                 started,
@@ -1787,8 +1849,49 @@ mod tests {
             assert_eq!(sanitize_direct_mode(p, None).unwrap(), "plan");
             assert_eq!(sanitize_direct_mode(p, Some("build")).unwrap(), "build");
             assert!(sanitize_direct_mode(p, Some("admin")).is_err());
-            assert!(validate_direct_mode_work_dir(p, "build", None).is_err());
-            assert!(validate_direct_mode_work_dir(p, "build", Some(Path::new("."))).is_ok());
+            assert!(validate_direct_mode_work_dir(p, "build", None, None).is_err());
+            assert!(validate_direct_mode_work_dir(p, "build", Some(Path::new(".")), None).is_ok());
+
+            let tmp_base = std::env::temp_dir()
+                .join("moonstone_r32_cli_tests")
+                .join(format!("{p}_{}", std::process::id()));
+            let tmp_sub = tmp_base.join("docs");
+            let tmp_outside = std::env::temp_dir()
+                .join("moonstone_r32_cli_tests")
+                .join(format!("{p}_outside_{}", std::process::id()));
+            std::fs::create_dir_all(&tmp_sub).unwrap();
+            std::fs::create_dir_all(&tmp_outside).unwrap();
+            let canon_root = resolve_exec_work_dir(Some(&tmp_base.to_string_lossy())).unwrap();
+
+            // Read-only writeDirs ([]) blocks build mode at execution layer
+            assert!(validate_direct_mode_work_dir(p, "build", Some(&canon_root), Some(&[])).is_err());
+            // Subdirectory-only writeDirs ([workDir/docs]) blocks build mode (scope too broad!)
+            assert!(validate_direct_mode_work_dir(
+                p,
+                "build",
+                Some(&canon_root),
+                Some(&[tmp_sub.to_string_lossy().into_owned()])
+            )
+            .is_err());
+            // Unrelated outside dir blocks build mode
+            assert!(validate_direct_mode_work_dir(
+                p,
+                "build",
+                Some(&canon_root),
+                Some(&[tmp_outside.to_string_lossy().into_owned()])
+            )
+            .is_err());
+            // Project root authorization succeeds
+            assert!(validate_direct_mode_work_dir(
+                p,
+                "build",
+                Some(&canon_root),
+                Some(&[tmp_base.to_string_lossy().into_owned()])
+            )
+            .is_ok());
+
+            let _ = std::fs::remove_dir_all(&tmp_base);
+            let _ = std::fs::remove_dir_all(&tmp_outside);
         }
         assert!(sanitize_direct_mode("deepseek", Some("build")).is_err());
 
@@ -2013,7 +2116,7 @@ mod tests {
             },
         ];
         assert!(validate_direct_turns(&turns).is_ok());
-        let prompt = build_direct_prompt(&turns, None, None, "codex", "plan");
+        let prompt = build_direct_prompt(&turns, None, None, "codex", "plan", None);
         assert!(prompt.contains("请简短回答"));
         assert!(prompt.contains("\"你好\""));
         assert!(prompt.contains("无交互只读/Plan"));
@@ -2026,17 +2129,28 @@ mod tests {
         });
         let blocked = vec!["rag-mcp__search_knowledge".to_owned()];
         let prompt_with_dir =
-            build_direct_prompt(&turns, Some(&bound_dir), Some(&blocked), "opencode", "plan");
+            build_direct_prompt(&turns, Some(&bound_dir), Some(&blocked), "opencode", "plan", None);
         assert!(prompt_with_dir.contains("当前已绑定项目只读工作目录："));
         assert!(prompt_with_dir.contains("demo"));
         assert!(prompt_with_dir.contains("rag-mcp__search_knowledge"));
         assert!(prompt_with_dir.contains("严禁读取 .git/ 目录"));
         assert!(prompt_with_dir.contains("严禁调用 run_command"));
 
+        // Pinned snapshot Git summary is preserved verbatim without re-reading disk
+        let pinned_prompt = build_direct_prompt(
+            &turns,
+            Some(&bound_dir),
+            None,
+            "codex",
+            "plan",
+            Some("PINNED_GIT_SUMMARY_MARKER\n"),
+        );
+        assert!(pinned_prompt.contains("PINNED_GIT_SUMMARY_MARKER"));
+
         // When bound_work_dir is an actual Git repository, read-only prompt pre-injects branch summary
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
         let agy_repo_prompt =
-            build_direct_prompt(&turns, Some(&repo_root), None, "antigravity", "plan");
+            build_direct_prompt(&turns, Some(&repo_root), None, "antigravity", "plan", None);
         if repo_root.join(".git").exists() {
             assert!(agy_repo_prompt.contains("宿主已预采集只读 Git 摘要"));
             assert!(agy_repo_prompt.contains("当前分支 ="));
@@ -2050,6 +2164,7 @@ mod tests {
             Some(&blocked_read),
             "antigravity",
             "plan",
+            None,
         );
         assert!(!retry_no_read_prompt.contains("当前已绑定项目只读工作目录："));
         assert!(retry_no_read_prompt.contains("严禁调用任何本地文件读取"));
@@ -2064,14 +2179,14 @@ mod tests {
         );
 
         let writable_prompt =
-            build_direct_prompt(&turns, Some(&bound_dir), None, "opencode", "build");
+            build_direct_prompt(&turns, Some(&bound_dir), None, "opencode", "build", None);
         assert!(writable_prompt.contains("OpenCode build（可写）"));
         assert!(writable_prompt.contains("当前已绑定项目可写工作目录："));
         assert!(!writable_prompt.contains("只读/Plan"));
         assert!(!writable_prompt.contains("禁止修改工作区文件"));
 
         let codex_writable_prompt =
-            build_direct_prompt(&turns, Some(&bound_dir), None, "codex", "build");
+            build_direct_prompt(&turns, Some(&bound_dir), None, "codex", "build", None);
         assert!(codex_writable_prompt.contains("Codex build（可写）"));
         assert!(!codex_writable_prompt.contains("只读/Plan"));
 

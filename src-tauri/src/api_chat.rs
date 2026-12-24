@@ -890,6 +890,8 @@ fn complete(
     id: String,
     data_dir: &Path,
     work_dir: Option<&str>,
+    authorized_write_dirs: Option<&[String]>,
+    pinned_git_summary: Option<&str>,
     enable_mcp: bool,
     app: Option<&AppHandle>,
 ) -> Result<ApiChatResult, String> {
@@ -901,7 +903,16 @@ fn complete(
         return Err(native_text!("Canceled", "已取消").into());
     }
     if direct::supported(&profile.provider) {
-        return direct::run(&profile, &messages, id, Some(data_dir), work_dir, app);
+        return direct::run(
+            &profile,
+            &messages,
+            id,
+            Some(data_dir),
+            work_dir,
+            authorized_write_dirs,
+            pinned_git_summary,
+            app,
+        );
     }
     let (base, key) = resolve_base_and_key(&profile, Some(data_dir), true)?;
     let mcp_hub = if enable_mcp {
@@ -1685,6 +1696,8 @@ pub async fn api_chat(
     messages: Vec<Turn>,
     request_id: String,
     work_dir: Option<String>,
+    authorized_write_dirs: Option<Vec<String>>,
+    pinned_git_summary: Option<String>,
     enable_mcp: Option<bool>,
 ) -> Result<ApiChatResult, String> {
     let data_dir = state.data_dir.clone();
@@ -1696,6 +1709,8 @@ pub async fn api_chat(
             request_id,
             &data_dir,
             work_dir.as_deref(),
+            authorized_write_dirs.as_deref(),
+            pinned_git_summary.as_deref(),
             mcp_enabled,
             Some(&app),
         )
@@ -2681,6 +2696,8 @@ mod tests {
             }],
             req_id,
             &std::env::temp_dir(),
+            None,
+            None,
             None,
             false,
             None,

@@ -24,6 +24,33 @@ export interface CloudSyncCandidate {
   path: string;
 }
 
+export interface SyncStreamPosition {
+  /** Highest byte offset read and framed (`已读取`). */
+  readOffset: number;
+  /** Highest contiguous offset either applied or durably quarantined (`已安全保存`). */
+  safelySavedOffset: number;
+  /** Highest contiguous offset business-applied and persisted (`已应用`). */
+  appliedOffset: number;
+  paused?: boolean;
+  pauseReason?: string;
+  backlogCount?: number;
+  firstGapOffset?: number;
+  minRequiredVersion?: string;
+}
+
+export interface QuarantinedSyncEvent {
+  streamKey: string;
+  spaceKey: string;
+  sourceOrder: number;
+  startOffset: number;
+  nextOffset: number;
+  rawLine: string;
+  reason: "unknown_schema" | "unknown_op" | "unknown_fields" | "blocked_behind_gap";
+  detectedDetails: string;
+  minRequiredVersion?: string;
+  quarantinedAt: string;
+}
+
 export interface SyncConfig {
   enabled: boolean;
   syncDir: string;
@@ -34,6 +61,7 @@ export interface SyncConfig {
   devRoots: string[];
   watermarks: Record<string, number>;
   watermarksByDir?: Record<string, Record<string, number>>;
+  streamPositionsByDir?: Record<string, Record<string, SyncStreamPosition>>;
   lastSyncedAt?: string;
 }
 
@@ -496,12 +524,16 @@ export interface ChatMessage {
   excludeFromContext?: boolean;
   summary?: string;
   summaryMode?: "meeting_report" | "compact";
+  summarySourceIds?: string[];
+  summaryEdited?: boolean;
   useAsContextAnchor?: boolean;
   compactedCount?: number;
   compactedByBotId?: string;
   compactedAt?: string;
   pinned?: boolean;
   buildDiffSummary?: BuildDiffSummary;
+  parseDegraded?: boolean;
+  parseDegradedReason?: string;
   createdAt: string;
   updatedAt?: string;
   deletedAt?: string | null;
@@ -523,10 +555,14 @@ export interface ActiveProgress {
 
 export interface ProjectWriteLock {
   project_id: string;
+  project_name?: string;
   requirement_id: string;
   requirement_title: string;
   acquired_at: string;
   lease_id?: string;
+  write_paths?: string[];
+  conflict_kind?: "same_project" | "overlapping_physical_scope" | "unverifiable_physical_scope" | string;
+  conflict_path?: string;
 }
 
 export interface SearchHit {
@@ -540,6 +576,97 @@ export interface SearchHit {
   pinned?: boolean;
 }
 
+export interface MessageCursor {
+  createdAt: string;
+  id: string;
+}
+
+export type MessagePageMode = "latest" | "before" | "after" | "earliest";
+
+export interface ChatOutlineNode {
+  id: string;
+  chatId: string;
+  senderType: ChatMessage["senderType"];
+  senderName: string;
+  botId: string;
+  kind: "message" | "context_divider";
+  pinned: boolean;
+  useAsContextAnchor: boolean;
+  excludeFromContext: boolean;
+  snippet: string;
+  createdAt: string;
+}
+
+export interface ReadingReturnPosition {
+  chatId: string;
+  anchorMessageId: string | null;
+  anchorOffsetPx?: number;
+  anchorCreatedAt?: string;
+  fallbackMessageIds?: string[];
+  scrollTop: number;
+  aiFilterBotIds: string[];
+  aiFilterIncludeUser: boolean;
+  aiFilterOnlyReports: boolean;
+  compareViewActive?: boolean;
+}
+
+export interface PendingLocateViewSwitch {
+  chatId: string;
+  messageId: string;
+  hiddenByFilter: boolean;
+  hiddenByCompareView: boolean;
+  onConfirm: () => Promise<void>;
+  onCancel?: () => void;
+}
+
+export interface TurnBotExclusionState {
+  excludeProjectBg?: boolean;
+  excludeAnchorReport?: boolean;
+  /** P-03 / R-16: Scoped to THIS turn and THIS recipient Bot only when retaining an unverified/edited report. */
+  confirmedRetainReportIds?: string[];
+  excludeReplyQuote?: boolean;
+  excludedMessageIds?: string[];
+  excludedAttachmentIds?: string[];
+  excludedSkillNames?: string[];
+  presetMode?: "default" | "only_current" | "exclude_peers";
+}
+
+export interface ChatExportTopicManifest {
+  chatId: string;
+  expectedCount: number;
+  expectedIds: string[];
+  oldestCursor: MessageCursor | null;
+  newestCursor: MessageCursor | null;
+}
+
+export interface ExportSnapshotManifest {
+  snapshotId: string;
+  createdAt: string;
+  topics: ChatExportTopicManifest[];
+}
+
+export interface ExportDegradedItem {
+  chatId: string;
+  topicTitle?: string;
+  messageId: string;
+  reason: string;
+}
+
+export interface ExportIntegritySummary {
+  status: "complete" | "partial";
+  complete: boolean;
+  expectedTopics: number;
+  exportedTopics: number;
+  emptyTopics: number;
+  expectedMessages: number;
+  normalCount: number;
+  degradedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  activelyExcludedCount: number;
+  degradedItems: ExportDegradedItem[];
+}
+
 export type ActiveChatTarget =
   | { kind: "dm"; botId: string; chatId: string }
   | { kind: "requirement"; groupId: string; projectId: string; requirementId: string; chatId: string };
@@ -551,6 +678,18 @@ export interface DiscoveredAiProject {
   sources: string[];
   stack_tags: string[];
   suggested_background: string;
+}
+
+export interface PersistedChatDraft {
+  chatId: string;
+  text: string;
+  projectFiles: ProjectFileEntry[];
+  skillNames: string[];
+  transientLocalFileNames: string[];
+  replyTo?: ReplyQuote | null;
+  overridePeerPolicy?: PeerReplyContextPolicy | null;
+  selectedGroupBotIds?: string[];
+  updatedAt: string;
 }
 
 export interface PersistedWorkbenchState {
@@ -587,6 +726,8 @@ export interface PersistedWorkbenchState {
   pendingSyncOps?: SyncOpRecord[]; // Legacy, ownership unknown
   syncOutboxes?: Record<string, SyncOpRecord[]>;
   deferredSyncPatches?: Record<string, SyncOpRecord[]>;
+  quarantinedSyncEventsBySpace?: Record<string, QuarantinedSyncEvent[]>;
+  chatDraftsByChat?: Record<string, PersistedChatDraft>;
   localProjectPaths?: Record<string, LocalProjectPathBinding>;
   deletedProjectTombstones?: Record<string, string>;
   deletedRequirementTombstones?: Record<string, string>;
@@ -630,6 +771,8 @@ export interface ProjectExportSettings {
 export interface ProjectExportBundleV2 {
   schema: "moonstone.project_export.v2" | "mayflower.project_export.v2";
   exportedAt: string;
+  exportStatus?: "complete" | "partial";
+  exportIntegrity?: ExportIntegritySummary;
   project: ProjectItem;
   settings: ProjectExportSettings;
   topicCount: number;
@@ -640,6 +783,8 @@ export interface ProjectExportBundleV2 {
 export interface TopicExportBundle {
   schema: "moonstone.topic_export.v1" | "mayflower.topic_export.v1";
   exportedAt: string;
+  exportStatus?: "complete" | "partial";
+  exportIntegrity?: ExportIntegritySummary;
   topic: RequirementItem;
   messageCount: number;
   messages: ChatMessage[];

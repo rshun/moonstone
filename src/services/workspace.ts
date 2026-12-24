@@ -1,4 +1,19 @@
 import { msgText } from "../i18n/messages.ts";
+export {
+  describeChannelPermission,
+  detectHostPlatform,
+  detectPhysicalWritePathsOverlap,
+  evaluateChannelWriteScope,
+  isSameOrAncestorPath,
+  normalizePathSegments,
+  type ChannelEnforcementKind,
+  type ChannelKind,
+  type ChannelPermissionDescriptor,
+  type ChannelWriteGranularity,
+  type HostPlatform,
+  type WriteScopeBlockReason,
+  type WriteScopeEvaluationResult,
+} from "./channelPermissions.ts";
 import type {
   ActiveChatTarget,
   ActiveProgress,
@@ -449,6 +464,7 @@ export interface WriteLockCoordinatorDeps {
     requirementId: string,
     requirementTitle: string,
     force: boolean,
+    opts?: { projectName?: string; writePaths?: string[] },
   ) => Promise<{ acquired: boolean; holder?: ProjectWriteLock }>;
   releaseBackendLock: (projectId: string, requirementId: string, leaseId?: string) => Promise<void>;
   getProgress: () => readonly ActiveProgress[];
@@ -462,7 +478,7 @@ export interface WriteLockCoordinatorDeps {
 
 export interface WriteLockCoordinator {
   acquire: (
-    proj: Pick<ProjectItem, "id">,
+    proj: Pick<ProjectItem, "id"> & Partial<Pick<ProjectItem, "name" | "workDir" | "writeDirs">>,
     req: Pick<RequirementItem, "id" | "title" | "chatId">,
     force?: boolean,
   ) => Promise<
@@ -496,15 +512,11 @@ export function createWriteLockCoordinator(deps: WriteLockCoordinatorDeps): Writ
     );
   };
 
-  // Backend locks are per project. Serialize IPC and its local state update together.
-  const lockOperations = new Map<string, Promise<void>>();
-  function serialize<T>(id: string, action: () => Promise<T>): Promise<T> {
-    const result = (lockOperations.get(id) ?? Promise.resolve()).then(action);
-    const tail = result.then(() => {}, () => {});
-    lockOperations.set(id, tail);
-    void tail.then(() => {
-      if (lockOperations.get(id) === tail) lockOperations.delete(id);
-    });
+  // Serialize lock IPC globally so cross-project physical scope checks never race in flight.
+  let lockChain: Promise<void> = Promise.resolve();
+  function serialize<T>(_id: string, action: () => Promise<T>): Promise<T> {
+    const result = lockChain.then(action);
+    lockChain = result.then(() => {}, () => {});
     return result;
   }
 
@@ -604,7 +616,18 @@ export function createWriteLockCoordinator(deps: WriteLockCoordinatorDeps): Writ
   };
 
   const acquireBackend: WriteLockCoordinator["acquire"] = async (proj, req, force = false) => {
-    const res = await deps.acquireBackendLock(proj.id, req.id, req.title, force);
+    const rawWritePaths: string[] = [];
+    if (proj.workDir?.trim()) rawWritePaths.push(proj.workDir.trim());
+    for (const d of proj.writeDirs || []) {
+      if (d?.trim() && !rawWritePaths.includes(d.trim())) {
+        rawWritePaths.push(d.trim());
+      }
+    }
+    const lockOpts =
+      proj.name || rawWritePaths.length > 0
+        ? { projectName: proj.name, writePaths: rawWritePaths }
+        : undefined;
+    const res = await deps.acquireBackendLock(proj.id, req.id, req.title, force, lockOpts);
     if (!res.acquired) {
       if (res.holder) {
         deps.onHolderObserved?.(proj.id, res.holder);

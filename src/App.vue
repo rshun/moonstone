@@ -16,6 +16,7 @@ import ImportProjectsModal from "@/components/ImportProjectsModal.vue";
 import LightboxModal from "@/components/LightboxModal.vue";
 import AppUpdateModal from "@/components/AppUpdateModal.vue";
 import ExternalSendConfirmModal from "@/components/ExternalSendConfirmModal.vue";
+import SafetyGateModal from "@/components/SafetyGateModal.vue";
 import QuickSwitchModal from "@/components/QuickSwitchModal.vue";
 import SettingsModal from "@/components/SettingsModal.vue";
 import PromptPresetModal, { type PresetModalTarget } from "@/components/PromptPresetModal.vue";
@@ -277,6 +278,7 @@ onBeforeUnmount(() => {
     <JudgeModal />
     <AiOnboardingModal />
     <ExternalSendConfirmModal />
+    <SafetyGateModal />
 
     <div v-if="store.toastMessage" class="mf-toast">{{ store.toastMessage }}</div>
     <AppContextMenu />

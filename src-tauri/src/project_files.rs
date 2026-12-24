@@ -674,6 +674,19 @@ pub(crate) fn summarize_readonly_git_head(work_dir: &Path) -> Option<String> {
 }
 
 #[tauri::command]
+pub fn get_readonly_git_head_summary(work_dir: String) -> Option<String> {
+    let trimmed = work_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let root = PathBuf::from(trimmed).canonicalize().ok()?;
+    if !root.is_dir() {
+        return None;
+    }
+    summarize_readonly_git_head(&root)
+}
+
+#[tauri::command]
 pub fn get_git_context(
     work_dir: String,
     kind: String,

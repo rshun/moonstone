@@ -7,6 +7,7 @@ import type { BotConfig, ProjectItem } from "@/types/workbench";
 import { listApiModels, pickLocalDirectory } from "@/utils/nativeBridge";
 import { ICON_CATEGORIES, projectIcon } from "@/utils/icons";
 import { displayBotModelLabel, isDirect, isDirectModelDefault, validateDirectModel } from "@/services/apiChat";
+import { evaluateChannelWriteScope } from "@/services/channelPermissions";
 
 const props = defineProps<{ open: boolean; editingProject?: ProjectItem | null }>();
 const emit = defineEmits<{ (e: "close"): void }>();
@@ -58,6 +59,63 @@ const scopedApiBots = computed<BotConfig[]>(() => {
   }
   return store.groupBots.filter((b) => Boolean(b.api));
 });
+
+const scopedAllBots = computed<BotConfig[]>(() => {
+  if (targetScope.value.startsWith("dm:")) {
+    const botId = targetScope.value.slice(3);
+    const bot = store.bots.find((b) => b.id === botId);
+    return bot ? [bot] : [];
+  }
+  const grp = store.groups.find((g) => g.id === targetScope.value);
+  if (grp) {
+    const allowed = new Set(grp.botIds);
+    return store.bots.filter((b) => allowed.has(b.id));
+  }
+  return store.groupBots;
+});
+
+const draftWriteDirsList = computed<string[]>(() =>
+  writeDirsText.value
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean),
+);
+
+const mcpEnabledForHttp = computed<boolean>(
+  () =>
+    store.extensionsConfig.enableApiMcpTools &&
+    store.mcpServers.some((s) => s.enabled && !s.configError),
+);
+
+function formatDraftChannelPerm(bot: BotConfig): string {
+  const evalRes = evaluateChannelWriteScope({
+    bot,
+    project: {
+      workDir: workDir.value.trim(),
+      writeDirs: draftWriteDirsList.value,
+    },
+    isTopicChat: true,
+    mcpEnabled: mcpEnabledForHttp.value,
+  });
+  if (!evalRes.ok) {
+    if (evalRes.reason === "missing_workdir") {
+      return t("projectModal.permBlockedNoWorkDir");
+    }
+    if (evalRes.reason === "project_read_only") {
+      return t("projectModal.permReadOnly");
+    }
+    return t("projectModal.permBlockedSubdir");
+  }
+  const desc = evalRes.descriptor;
+  if (desc.requestedMode === "read_only") {
+    const mcpSuffix = desc.mcpExternalBoundaryNote ? ` ${t("projectModal.permMcpNote")}` : "";
+    return `${t("projectModal.permReadOnly")}${mcpSuffix}`;
+  }
+  if (desc.granularity === "project_root" && desc.writablePaths[0]) {
+    return t("projectModal.permProjectRoot", { dir: desc.writablePaths[0] });
+  }
+  return t("projectModal.permExplicitDirs", { count: desc.writablePaths.length });
+}
 
 const categoryIcons = computed(() => {
   const found = ICON_CATEGORIES.find((c) => c.id === activeIconCat.value);
@@ -305,6 +363,20 @@ async function handleSave(): Promise<void> {
                 class="mf-textarea-field"
                 :placeholder="t('projectModal.writeDirsPlaceholder')"
               />
+              <div v-if="scopedAllBots.length > 0" class="mf-ops-hint-box" style="margin-top: 6px">
+                <div style="font-weight: 600; margin-bottom: 4px">
+                  {{ t("projectModal.channelPermTitle") }}
+                </div>
+                <div
+                  v-for="bot in scopedAllBots"
+                  :key="`perm_${bot.id}`"
+                  class="mf-muted"
+                  style="display: flex; justify-content: space-between; gap: 8px; padding: 2px 0"
+                >
+                  <span>{{ bot.name }}</span>
+                  <span>{{ formatDraftChannelPerm(bot) }}</span>
+                </div>
+              </div>
             </div>
 
             <div class="mf-field">

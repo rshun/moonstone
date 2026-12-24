@@ -5,6 +5,11 @@ import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n, type I18nKey } from "@/i18n";
 import { isDirect, mentionsApi } from "@/services/apiChat";
 import { CONTEXT_BUDGET_PRESETS, type ContextPlanResult } from "@/services/contextPipeline";
+import {
+  createSingleUseSnapshotApproval,
+  type BotSendSnapshot,
+  type PreviewSourceItem,
+} from "@/services/contextPreview";
 import { BUILT_IN_QUICK_SNIPPETS } from "@/services/workspace";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type {
@@ -94,7 +99,13 @@ const contextPlanPreview = ref<ContextPlanResult | null>(null);
 const contextPopoverOpen = ref(false);
 const contextPopoverRef = ref<HTMLElement | null>(null);
 const contextTriggerRef = ref<HTMLElement | null>(null);
+const previewSelectedBotId = ref("");
+const previewLoading = ref(false);
+const previewRefreshedOnDrift = ref(false);
+const expandedPreviewItemIds = ref<Record<string, boolean>>({});
+const expandedUnverifiedReportId = ref<string | null>(null);
 let contextMeterTimer: number | null = null;
+let previewRefreshSeq = 0;
 
 const gitPopoverOpen = ref(false);
 const gitLoading = ref(false);
@@ -178,6 +189,109 @@ function toggleContextPopover(): void {
   const next = !contextPopoverOpen.value;
   closeAllComposerPopovers(next ? "context" : undefined);
   contextPopoverOpen.value = next;
+  if (next) {
+    previewRefreshedOnDrift.value = false;
+    expandedPreviewItemIds.value = {};
+    expandedUnverifiedReportId.value = null;
+    void refreshImmutableSendPreview(false);
+  } else {
+    store.disposeSendPreviewSession();
+  }
+}
+
+const activePreviewBundle = computed(() => store.activeSendPreviewBundle);
+
+const previewTargetBots = computed<BotSendSnapshot[]>(() => {
+  const b = activePreviewBundle.value;
+  if (!b) return [];
+  return b.targetBotIds.map((id) => b.byBotId[id]).filter(Boolean);
+});
+
+const activeBotSnapshot = computed<BotSendSnapshot | null>(() => {
+  const list = previewTargetBots.value;
+  if (list.length === 0) return null;
+  const matched = list.find((s) => s.botId === previewSelectedBotId.value);
+  return matched ?? list[0];
+});
+
+async function refreshImmutableSendPreview(fromDrift: boolean): Promise<void> {
+  if (!contextPopoverOpen.value || !store.activeChatId) return;
+  const seq = ++previewRefreshSeq;
+  previewLoading.value = true;
+  try {
+    const bundle = await store.openOrRefreshSendPreview({
+      chatId: store.activeChatId,
+      rawText: inputText.value,
+      stagedFiles: [...stagedFiles.value],
+      stagedProjectFiles: [...stagedProjectFiles.value],
+      activeSkillNames:
+        selectedSkillNames.value.length > 0 ? [...selectedSkillNames.value] : undefined,
+      explicitTargetBotIds:
+        isGroupChat.value && selectedGroupBotIds.value.length > 0
+          ? [...selectedGroupBotIds.value]
+          : undefined,
+      dispatchMode: store.multiBotDispatchMode,
+      overridePeerPolicy: overridePeerPolicy.value ?? undefined,
+    });
+    if (seq !== previewRefreshSeq) return;
+    if (bundle && bundle.targetBotIds.length > 0) {
+      if (!bundle.targetBotIds.includes(previewSelectedBotId.value)) {
+        previewSelectedBotId.value = bundle.targetBotIds[0];
+      }
+      if (fromDrift) {
+        previewRefreshedOnDrift.value = true;
+      }
+    }
+  } finally {
+    if (seq === previewRefreshSeq) {
+      previewLoading.value = false;
+    }
+  }
+}
+
+function togglePreviewItemExpand(itemId: string): void {
+  expandedPreviewItemIds.value = {
+    ...expandedPreviewItemIds.value,
+    [itemId]: !expandedPreviewItemIds.value[itemId],
+  };
+}
+
+function previewStatusLabel(item: PreviewSourceItem): string {
+  if (item.required) return t("sendPreview.statusRequired");
+  switch (item.statusTag) {
+    case "included":
+    case "included_full":
+    case "current_turn":
+      return t("sendPreview.statusIncluded");
+    case "included_compacted":
+      return t("sendPreview.statusCompacted");
+    case "excluded_temp_turn":
+    case "excluded_manual":
+      return t("sendPreview.statusExcludedTemp");
+    case "excluded_persistent":
+      return t("sendPreview.statusExcludedPersist");
+    case "excluded_share_scope":
+      return t("sendPreview.statusExcludedScope");
+    case "excluded_peer_policy":
+      return t("sendPreview.statusExcludedPolicy");
+    case "trimmed_budget_tokens":
+      return t("sendPreview.statusTrimmedBudget");
+    case "trimmed_max_messages":
+      return t("sendPreview.statusTrimmedCount");
+    case "trimmed_safe_bytes":
+      return t("sendPreview.statusTrimmedBytes");
+    case "trimmed_quote_only":
+      return t("sendPreview.statusTrimmedQuoteOnly");
+    case "blocked_unverified_report":
+    case "excluded_tainted_source":
+      return t("sendPreview.statusBlockedReport");
+    case "retained_unverified_report":
+      return t("sendPreview.statusRetainedReport");
+    case "pending_generation":
+      return t("sendPreview.pendingSeqBadge", { name: item.label });
+    default:
+      return item.statusTag;
+  }
 }
 
 function insertSnippet(content: string): void {
@@ -276,9 +390,98 @@ watch(
   },
 );
 
+let restoringChatDraft = false;
+let restoreDraftSeq = 0;
+
+function syncCurrentDraftToStore(chatId: string, immediateFlush = false): void {
+  if (!chatId || restoringChatDraft) return;
+  const chatAlive =
+    chatId.startsWith("dm:") || store.requirements.some((r) => r.chatId === chatId);
+  if (!chatAlive) return;
+  store.upsertChatDraft(
+    chatId,
+    {
+      chatId,
+      text: inputText.value,
+      projectFiles: stagedProjectFiles.value.map((pf) => ({ ...pf })),
+      skillNames: [...selectedSkillNames.value],
+      transientLocalFileNames: stagedFiles.value.map((f) => f.name),
+      replyTo: store.replyDraft ? { ...store.replyDraft } : null,
+      overridePeerPolicy: overridePeerPolicy.value,
+      selectedGroupBotIds: isGroupChat.value ? [...selectedGroupBotIds.value] : undefined,
+    },
+    immediateFlush,
+  );
+}
+
+async function restoreDraftForChat(chatId: string): Promise<void> {
+  const seq = ++restoreDraftSeq;
+  if (!chatId) {
+    restoringChatDraft = true;
+    inputText.value = "";
+    cursorPos.value = 0;
+    stagedFiles.value = [];
+    stagedProjectFiles.value = [];
+    selectedSkillNames.value = [];
+    overridePeerPolicy.value = null;
+    restoringChatDraft = false;
+    return;
+  }
+
+  // Fast within-session in-memory check (preserves live `File` handles during normal tab switch)
+  const memDraft = drafts.get(chatId);
+  if (memDraft) {
+    drafts.delete(chatId);
+    restoringChatDraft = true;
+    inputText.value = memDraft.text;
+    cursorPos.value = inputText.value.length;
+    stagedFiles.value = memDraft.files;
+    stagedProjectFiles.value = memDraft.projectFiles;
+    selectedSkillNames.value = memDraft.skillNames;
+    restoringChatDraft = false;
+    return;
+  }
+
+  const restored = await store.restoreValidatedChatDraft(chatId);
+  if (seq !== restoreDraftSeq || store.activeChatId !== chatId) return;
+  restoringChatDraft = true;
+  inputText.value = restored.text;
+  cursorPos.value = inputText.value.length;
+  stagedFiles.value = [];
+  stagedProjectFiles.value = restored.validProjectFiles;
+  selectedSkillNames.value = restored.skillNames;
+  overridePeerPolicy.value = restored.overridePeerPolicy;
+  if (restored.replyTo) {
+    store.replyDraft = restored.replyTo;
+  }
+  if (isGroupChat.value && restored.selectedGroupBotIds.length > 0) {
+    const validBotIds = new Set(store.groupBots.map((b) => b.id));
+    selectedGroupBotIds.value = restored.selectedGroupBotIds.filter((id) => validBotIds.has(id));
+  }
+  restoringChatDraft = false;
+}
+
+watch(
+  [
+    inputText,
+    () => stagedFiles.value.map((f) => f.name).join("|"),
+    () => stagedProjectFiles.value.map((pf) => pf.relPath).join("|"),
+    () => selectedSkillNames.value.join("|"),
+    () => store.replyDraft?.messageId ?? "",
+    () => Boolean(store.replyDraft?.quoteOnly),
+    overridePeerPolicy,
+    () => selectedGroupBotIds.value.join("|"),
+  ],
+  () => {
+    if (restoringChatDraft || !store.activeChatId) return;
+    syncCurrentDraftToStore(store.activeChatId, false);
+  },
+);
+
 watch(() => store.activeChatId, (id, previous) => {
   const prevExists =
-    Boolean(previous) &&
+    typeof previous === "string" &&
+    previous.length > 0 &&
     (previous.startsWith("dm:") || store.requirements.some((r) => r.chatId === previous));
   if (
     previous &&
@@ -294,16 +497,11 @@ watch(() => store.activeChatId, (id, previous) => {
       projectFiles: stagedProjectFiles.value,
       skillNames: selectedSkillNames.value,
     });
+    syncCurrentDraftToStore(previous, true);
   } else if (previous) {
     drafts.delete(previous);
+    store.clearChatDraft(previous, true);
   }
-  const draft = drafts.get(id);
-  drafts.delete(id);
-  inputText.value = draft?.text ?? "";
-  cursorPos.value = inputText.value.length;
-  stagedFiles.value = draft?.files ?? [];
-  stagedProjectFiles.value = draft?.projectFiles ?? [];
-  selectedSkillNames.value = draft?.skillNames ?? [];
   projectFileResults.value = [];
   manualCmdMenuOpen.value = false;
   plusMenuOpen.value = false;
@@ -311,8 +509,8 @@ watch(() => store.activeChatId, (id, previous) => {
   snippetsMenuOpen.value = false;
   contextPopoverOpen.value = false;
   gitPopoverOpen.value = false;
-  overridePeerPolicy.value = null;
-});
+  void restoreDraftForChat(id);
+}, { immediate: true });
 
 const hasApiOrDirectBot = computed(() => store.chatBots.some((b) => Boolean(b.api)));
 const hasLocalAgentBot = computed(() => store.chatBots.some((b) => !b.api));
@@ -426,6 +624,9 @@ watch(
     contextMeterTimer = window.setTimeout(() => {
       contextMeterTimer = null;
       refreshContextMeterNow();
+      if (contextPopoverOpen.value) {
+        void refreshImmutableSendPreview(true);
+      }
     }, 150);
   },
   { immediate: true },
@@ -790,12 +991,18 @@ function startAtMentionFromMenu(): void {
 function clearDraft(): void {
   plusMenuOpen.value = false;
   skillMenuOpen.value = false;
+  restoringChatDraft = true;
   inputText.value = "";
   cursorPos.value = 0;
   stagedFiles.value = [];
   stagedProjectFiles.value = [];
   selectedSkillNames.value = [];
   store.replyDraft = null;
+  restoringChatDraft = false;
+  if (store.activeChatId) {
+    drafts.delete(store.activeChatId);
+    store.clearChatDraft(store.activeChatId, true);
+  }
   textareaRef.value?.focus();
 }
 
@@ -1020,6 +1227,12 @@ async function submit(forceLockOverride = false): Promise<void> {
   }
 
   if (!text && stagedFiles.value.length === 0 && stagedProjectFiles.value.length === 0) return;
+  const approvedFromPreview =
+    contextPopoverOpen.value &&
+    store.activeSendPreviewBundle &&
+    store.activeSendPreviewBundle.shared.chatId === chatId
+      ? createSingleUseSnapshotApproval(store.activeSendPreviewBundle)
+      : undefined;
   isSending.value = true;
   manualCmdMenuOpen.value = false;
   plusMenuOpen.value = false;
@@ -1029,19 +1242,22 @@ async function submit(forceLockOverride = false): Promise<void> {
   gitPopoverOpen.value = false;
   try {
     const clearComposer = () => {
-      if (chatId !== store.activeChatId) {
-        drafts.delete(chatId);
-      } else {
+      drafts.delete(chatId);
+      store.clearChatDraft(chatId, true);
+      if (chatId === store.activeChatId) {
+        restoringChatDraft = true;
         inputText.value = "";
         cursorPos.value = 0;
         stagedFiles.value = [];
         stagedProjectFiles.value = [];
         selectedSkillNames.value = [];
         overridePeerPolicy.value = null;
+        restoringChatDraft = false;
         textareaRef.value?.focus();
       }
     };
     const ok = await store.sendChatMessage(text, [...stagedFiles.value], forceLockOverride, {
+      approvedSnapshot: approvedFromPreview,
       onConfirmed: clearComposer,
       stagedProjectFiles: [...stagedProjectFiles.value],
       activeSkillNames:
@@ -1177,15 +1393,24 @@ watch(
   },
 );
 
+function handleWindowBeforeUnload(): void {
+  if (store.activeChatId) {
+    syncCurrentDraftToStore(store.activeChatId, true);
+  }
+}
+
 onMounted(() => {
   document.addEventListener("mousedown", handleOutsideMouseDown, true);
   window.addEventListener("focus", handleWindowFocusGitRefresh);
+  window.addEventListener("beforeunload", handleWindowBeforeUnload);
 });
 
 onBeforeUnmount(() => {
+  handleWindowBeforeUnload();
   stopComposerResize();
   document.removeEventListener("mousedown", handleOutsideMouseDown, true);
   window.removeEventListener("focus", handleWindowFocusGitRefresh);
+  window.removeEventListener("beforeunload", handleWindowBeforeUnload);
   if (fileSearchTimer !== null) {
     window.clearTimeout(fileSearchTimer);
     fileSearchTimer = null;
@@ -1303,31 +1528,258 @@ onBeforeUnmount(() => {
       {{ t("composer.overLimit", { kb: Math.round(contextPlanPreview.breakdown.estimatedBytes / 1024) }) }}
     </div>
 
-    <!-- Context Breakdown & Budget Switch Popover -->
+    <!-- UX-01 Per-Bot Immutable Send Snapshot Preview Popover -->
     <div
-      v-if="contextPopoverOpen && contextPlanPreview"
+      v-if="contextPopoverOpen"
       ref="contextPopoverRef"
       class="mf-floating-menu mf-ctx-popover"
+      style="width: min(640px, 94vw); max-height: min(560px, 76vh); display: flex; flex-direction: column"
     >
       <div class="mf-cmd-palette-header">
-        <span>{{ t("composer.ctxPopoverTitle") }}</span>
-        <span class="mf-cmd-kbd-hint">
-          ~{{ Math.round(contextPlanPreview.breakdown.estimatedBytes / 1024) }} KB / 512 KB
-        </span>
+        <span>{{ t("sendPreview.title") }}</span>
+        <button
+          v-if="activeBotSnapshot"
+          type="button"
+          class="mf-mini-btn"
+          :title="t('sendPreview.copyVisibleTitle')"
+          @click="void store.copyBotPreviewToClipboard(activeBotSnapshot.botId)"
+        >
+          {{ t("sendPreview.copyVisibleBtn") }}
+        </button>
       </div>
-      <div class="mf-ctx-breakdown-grid">
-        <div>{{ t("composer.ctxRowSystem") }}</div>
-        <code>{{ contextPlanPreview.breakdown.systemTokens }} tok</code>
-        <div>{{ t("composer.ctxRowProjectBg") }}</div>
-        <code>{{ contextPlanPreview.breakdown.projectBgTokens }} tok</code>
-        <div>{{ t("composer.ctxRowAnchor") }}</div>
-        <code>{{ contextPlanPreview.breakdown.anchorSummaryTokens }} tok</code>
-        <div>{{ t("composer.ctxRowHistory", { count: contextPlanPreview.breakdown.historyMessageCount }) }}</div>
-        <code>{{ contextPlanPreview.breakdown.historyTokens }} tok</code>
-        <div>{{ t("composer.ctxRowInput") }}</div>
-        <code>{{ contextPlanPreview.breakdown.currentInputTokens }} tok</code>
+
+      <div
+        v-if="previewRefreshedOnDrift"
+        class="mf-ops-hint-box"
+        style="margin: 6px 10px 2px; font-size: 11px"
+      >
+        {{ t("sendPreview.driftBanner") }}
       </div>
-      <div class="mf-ctx-preset-row">
+
+      <div v-if="previewLoading && !activeBotSnapshot" class="mf-muted" style="padding: 12px">
+        {{ t("sendPreview.loading") }}
+      </div>
+      <div v-else-if="!activeBotSnapshot" class="mf-muted" style="padding: 12px">
+        {{ t("sendPreview.emptyTargets") }}
+      </div>
+      <template v-else>
+        <!-- Per-Bot Target Switcher -->
+        <div
+          v-if="previewTargetBots.length > 1"
+          style="display: flex; gap: 6px; flex-wrap: wrap; padding: 6px 10px 4px; border-bottom: 1px solid var(--mf-border)"
+        >
+          <button
+            v-for="bSnap in previewTargetBots"
+            :key="bSnap.botId"
+            type="button"
+            class="mf-target-chip"
+            :class="{ active: bSnap.botId === activeBotSnapshot.botId }"
+            @click="previewSelectedBotId = bSnap.botId"
+          >
+            <BotAvatar :bot-id="bSnap.botId" />
+            <span>{{ bSnap.botName }}</span>
+            <span class="mf-muted" style="font-size: 10px">
+              ~{{ formatTokenCount(bSnap.byteMetrics.estimatedTokens) }}
+            </span>
+          </button>
+        </div>
+
+        <!-- 3-Layer Bytes & Token Summary + Quick Turn Exclusion Presets -->
+        <div style="padding: 6px 10px; border-bottom: 1px solid var(--mf-border); font-size: 11.5px">
+          <div style="display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px">
+            <span>
+              {{
+                t("sendPreview.bytesLine", {
+                  raw: formatBytes(activeBotSnapshot.byteMetrics.rawTextBytes),
+                  json: formatBytes(activeBotSnapshot.byteMetrics.serializedRequestBytes),
+                  host: formatBytes(activeBotSnapshot.byteMetrics.hostWrappedInputBytes),
+                  limit: formatBytes(activeBotSnapshot.byteMetrics.hardLimitBytes),
+                })
+              }}
+            </span>
+            <code>
+              {{
+                t("sendPreview.tokensLine", {
+                  tokens: formatTokenCount(activeBotSnapshot.byteMetrics.estimatedTokens),
+                  budget: formatTokenCount(activeBotSnapshot.byteMetrics.budgetTokens),
+                })
+              }}
+            </code>
+          </div>
+          <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px">
+            <button
+              type="button"
+              class="mf-mini-btn"
+              :class="{ primary: activeBotSnapshot.exclusions.presetMode === 'only_current' }"
+              @click="store.applyTurnBotExclusionPreset(store.activeChatId, activeBotSnapshot.botId, 'only_current')"
+            >
+              {{ t("sendPreview.presetOnlyCurrent") }}
+            </button>
+            <button
+              v-if="isGroupChat"
+              type="button"
+              class="mf-mini-btn"
+              :class="{ primary: activeBotSnapshot.exclusions.presetMode === 'exclude_peers' }"
+              @click="store.applyTurnBotExclusionPreset(store.activeChatId, activeBotSnapshot.botId, 'exclude_peers')"
+            >
+              {{ t("sendPreview.presetExcludePeers") }}
+            </button>
+            <button
+              type="button"
+              class="mf-mini-btn"
+              @click="store.applyTurnBotExclusionPreset(store.activeChatId, activeBotSnapshot.botId, 'default')"
+            >
+              {{ t("sendPreview.presetReset") }}
+            </button>
+          </div>
+          <div
+            v-if="activeBotSnapshot.exclusions.presetMode === 'only_current'"
+            class="mf-muted"
+            style="margin-top: 6px; font-size: 11px"
+          >
+            {{
+              t("sendPreview.onlyCurrentNotice", {
+                items: activeBotSnapshot.requiredRetainedLabels.join(", "),
+              })
+            }}
+          </div>
+        </div>
+
+        <!-- P-03 / R-16 Tainted or Unverified Legacy/Edited Report Disclosure -->
+        <div
+          v-if="activeBotSnapshot.anchorStatus === 'excluded_tainted_source'"
+          class="mf-ops-hint-box"
+          style="margin: 6px 10px 0; font-size: 11.5px"
+        >
+          {{ t("sendPreview.taintedReportBlocked") }}
+        </div>
+        <div
+          v-if="activeBotSnapshot.unverifiedReport"
+          class="mf-danger-confirm-box"
+          style="margin: 6px 10px 0; font-size: 11.5px"
+        >
+          <div>
+            {{
+              t("sendPreview.unverifiedReportWarn", {
+                title: activeBotSnapshot.unverifiedReport.title,
+              })
+            }}
+          </div>
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 6px">
+            <label class="mf-checkbox-line" style="margin: 0">
+              <input
+                type="checkbox"
+                :checked="activeBotSnapshot.unverifiedReport.retainedForThisBot"
+                @change="
+                  store.setTurnBotRetainUnverifiedReport(
+                    store.activeChatId,
+                    activeBotSnapshot.botId,
+                    activeBotSnapshot.unverifiedReport.reportId,
+                    !activeBotSnapshot.unverifiedReport.retainedForThisBot,
+                  )
+                "
+              />
+              <span>{{ t("sendPreview.retainReportCheckbox") }}</span>
+            </label>
+            <button
+              type="button"
+              class="mf-mini-btn"
+              @click="
+                expandedUnverifiedReportId =
+                  expandedUnverifiedReportId === activeBotSnapshot.unverifiedReport.reportId
+                    ? null
+                    : activeBotSnapshot.unverifiedReport.reportId
+              "
+            >
+              {{
+                expandedUnverifiedReportId === activeBotSnapshot.unverifiedReport.reportId
+                  ? t("sendPreview.hideReportText")
+                  : t("sendPreview.viewReportText")
+              }}
+            </button>
+          </div>
+          <pre
+            v-if="expandedUnverifiedReportId === activeBotSnapshot.unverifiedReport.reportId"
+            style="
+              margin-top: 6px;
+              max-height: 120px;
+              overflow: auto;
+              white-space: pre-wrap;
+              font-size: 11px;
+              padding: 6px;
+              border-radius: 6px;
+              background: rgba(0, 0, 0, 0.06);
+            "
+          >{{ activeBotSnapshot.unverifiedReport.getFullSummary() }}</pre>
+        </div>
+
+        <!-- Source Items List (Lazy On-Demand Full Content Expansion, R-30) -->
+        <div style="overflow-y: auto; flex: 1; padding: 6px 10px; display: flex; flex-direction: column; gap: 5px">
+          <div
+            v-for="item in activeBotSnapshot.sourceItems"
+            :key="item.id"
+            style="border: 1px solid var(--mf-border); border-radius: 7px; padding: 5px 8px; font-size: 11.5px"
+            :style="{ opacity: item.included || item.kind === 'pending_sequential' ? 1 : 0.62 }"
+          >
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+              <input
+                v-if="item.canToggle"
+                type="checkbox"
+                :checked="item.included"
+                @change="store.toggleTurnBotSourceItem(store.activeChatId, activeBotSnapshot.botId, item)"
+              />
+              <strong>{{ item.label }}</strong>
+              <span class="mf-pill-subtle">{{ previewStatusLabel(item) }}</span>
+              <code v-if="item.kind !== 'pending_sequential'" style="margin-left: auto; font-size: 10.5px">
+                ~{{ item.estimatedTokens }} tok · {{ formatBytes(item.rawBytes) }}
+              </code>
+              <button
+                v-if="item.kind !== 'pending_sequential'"
+                type="button"
+                class="mf-ghost-mini-btn"
+                @click="togglePreviewItemExpand(item.id)"
+              >
+                {{
+                  expandedPreviewItemIds[item.id]
+                    ? t("sendPreview.collapseItem")
+                    : t("sendPreview.expandItem")
+                }}
+              </button>
+            </div>
+            <div v-if="!expandedPreviewItemIds[item.id]" class="mf-muted" style="margin-top: 2px">
+              {{ item.snippet }}
+            </div>
+            <pre
+              v-else
+              style="
+                margin: 5px 0 2px;
+                max-height: 150px;
+                overflow: auto;
+                white-space: pre-wrap;
+                word-break: break-word;
+                font-size: 11px;
+                padding: 6px;
+                border-radius: 6px;
+                background: rgba(0, 0, 0, 0.05);
+              "
+            >{{ item.getFullContent() }}</pre>
+          </div>
+
+          <!-- Unknown External Channel Loads (Explicitly Disclosed, Never Zero) -->
+          <div class="mf-ops-hint-box" style="margin-top: 4px; font-size: 11px">
+            <strong>{{ t("sendPreview.unknownSectionTitle") }}</strong>
+            <div
+              v-for="(unk, uIdx) in activeBotSnapshot.unknownItems"
+              :key="`unk_${uIdx}`"
+              style="margin-top: 2px"
+            >
+              • {{ unk }}
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <div class="mf-ctx-preset-row" style="border-top: 1px solid var(--mf-border); padding-top: 6px">
         <span class="mf-muted">{{ t("composer.ctxBudgetLabel") }}</span>
         <button
           v-for="preset in budgetPresetsList"

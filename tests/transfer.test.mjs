@@ -325,3 +325,252 @@ test("buildMarkdownMinutes exports readable Markdown with reasoning toggle and l
   assert.equal(md.includes("SECRET_HIDDEN_REASONING"), false);
   assert.ok(md.includes("审查通过"));
 });
+
+test("R-24 BASE-02: 2,001 & 10,000-message concurrent-modification snapshot exports + 1,000-message (998 normal / 2 degraded) partial export gating", async () => {
+  const { createServer } = await import("vite");
+  const { createPinia, setActivePinia } = await import("pinia");
+  const { buildSyntheticTopicHistory, toStoredMessageDtos } = await import(
+    "./helpers/historyFixtures.mjs"
+  );
+
+  const hadWindow = "window" in globalThis;
+  const prevWindow = globalThis.window;
+  if (!hadWindow) {
+    globalThis.window = {
+      setTimeout: (fn, ms) => {
+        const timer = setTimeout(fn, ms);
+        timer.unref?.();
+        return timer;
+      },
+      clearTimeout: (id) => clearTimeout(id),
+    };
+  }
+
+  const vite = await createServer({
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const nativeBridge = await vite.ssrLoadModule("/src/utils/nativeBridge.ts");
+    const { parseTransferBundle } = await vite.ssrLoadModule("/src/services/transfer.ts");
+    const { useWorkbenchStore } = await vite.ssrLoadModule("/src/stores/workbench.ts");
+
+    // 1. Test 2,001 and 10,000 message exports under concurrent mid-export mutations across Project JSON (with empty topic), Topic JSON, and Topic Markdown
+    for (const sampleSize of [2001, 10_000]) {
+      const chatMain = `req:default:proj_exp:req_${sampleSize}`;
+      const chatEmpty = `req:default:proj_exp:req_empty_${sampleSize}`;
+      const baseHistory = buildSyntheticTopicHistory({
+        chatId: chatMain,
+        totalCount: sampleSize,
+        anchorAtIndex: 40,
+      });
+      nativeBridge.resetFallbackMessageStoreForTests({
+        [chatMain]: toStoredMessageDtos(baseHistory),
+        [chatEmpty]: [],
+      });
+
+      const pinia = createPinia();
+      setActivePinia(pinia);
+      const store = useWorkbenchStore();
+      store.bots = sourceBots;
+      store.groups = [{ id: "default", name: "Group Chats", botIds: ["bot_win_codex", "bot_win_ds"] }];
+      store.projects = [
+        {
+          id: "proj_exp",
+          groupId: "default",
+          name: `ScaleProject_${sampleSize}`,
+          icon: "📦",
+          workDir: "C:\\Dev\\synthetic-repo",
+          background: "Desensitized background",
+          writeDirs: [],
+          archived: false,
+          createdAt: "2026-12-01T00:00:00.000Z",
+          updatedAt: "2026-12-01T00:00:00.000Z",
+        },
+      ];
+      store.requirements = [
+        {
+          id: `req_${sampleSize}`,
+          projectId: "proj_exp",
+          groupId: "default",
+          title: `MainTopic_${sampleSize}`,
+          icon: "💬",
+          status: "active",
+          chatId: chatMain,
+          createdAt: "2026-12-01T00:00:00.000Z",
+          updatedAt: "2026-12-01T00:00:00.000Z",
+        },
+        {
+          id: `req_empty_${sampleSize}`,
+          projectId: "proj_exp",
+          groupId: "default",
+          title: "EmptyCompanionTopic",
+          icon: "💬",
+          status: "active",
+          chatId: chatEmpty,
+          createdAt: "2026-12-01T00:00:00.000Z",
+          updatedAt: "2026-12-01T00:00:00.000Z",
+        },
+      ];
+
+      const concurrentMutator = async () => {
+        // Mid-export concurrent append, edit, and delete on underlying persistence
+        await nativeBridge.persistMessage({
+          id: "msg_concurrent_after",
+          chatId: chatMain,
+          senderType: "user",
+          senderName: "You",
+          text: "POST_SNAPSHOT_INSERT",
+          createdAt: "2099-12-31T00:00:00.000Z",
+        });
+        await nativeBridge.persistMessage({
+          ...baseHistory[700],
+          text: "MUTATED_MID_EXPORT_701",
+        });
+        await nativeBridge.deletePersistedMessagesByIds(chatMain, [baseHistory[1500].id]);
+        await nativeBridge.persistMessage({
+          id: "msg_empty_late",
+          chatId: chatEmpty,
+          senderType: "user",
+          senderName: "You",
+          text: "LATE_EMPTY_INSERT",
+          createdAt: "2099-12-31T00:00:00.000Z",
+        });
+      };
+
+      const savedProj = await store.exportProjectToJson("proj_exp", {
+        onAfterFirstBatchForTests: concurrentMutator,
+      });
+      assert.ok(savedProj);
+      assert.equal(store.pendingPartialExport, null);
+
+      const artifacts = nativeBridge.getExportedArtifactsForTests();
+      assert.equal(artifacts.length, 1);
+      const parsedProj = parseTransferBundle(artifacts[0].content);
+      assert.equal(parsedProj.kind, "project");
+      assert.equal(parsedProj.topics.length, 2, "empty topic must also be included in Project JSON");
+      assert.equal(parsedProj.topics[0].messages.length, sampleSize);
+      assert.equal(parsedProj.topics[1].messages.length, 0);
+      assert.equal(parsedProj.topics[0].messages[700].text, baseHistory[700].text);
+      assert.equal(parsedProj.topics[0].messages[1500].id, baseHistory[1500].id);
+
+      // Re-seed clean sample and verify Topic JSON & Topic Markdown under concurrent mutations
+      nativeBridge.resetFallbackMessageStoreForTests({
+        [chatMain]: toStoredMessageDtos(baseHistory),
+      });
+      const savedTopicJson = await store.exportTopicToJson(`req_${sampleSize}`, {
+        onAfterFirstBatchForTests: concurrentMutator,
+      });
+      assert.ok(savedTopicJson);
+
+      nativeBridge.resetFallbackMessageStoreForTests({
+        [chatMain]: toStoredMessageDtos(baseHistory),
+      });
+      const savedTopicMd = await store.exportTopicToMarkdown(`req_${sampleSize}`, {
+        onAfterFirstBatchForTests: concurrentMutator,
+      });
+      assert.ok(savedTopicMd);
+      const topicArtifacts = nativeBridge.getExportedArtifactsForTests();
+      assert.equal(topicArtifacts.length, 1);
+      assert.ok(topicArtifacts[0].content.includes(`MainTopic_${sampleSize}`));
+      assert.ok(!topicArtifacts[0].content.includes("POST_SNAPSHOT_INSERT"));
+      assert.ok(!topicArtifacts[0].content.includes("MUTATED_MID_EXPORT_701"));
+    }
+
+    // 2. Test 1,000 messages with 2 degraded JSON records (998 normal / 2 degraded):
+    //    - Must NOT report full success or create file without user confirmation
+    //    - Cancel leaves zero finished artifacts
+    //    - Confirm marks both artifact and toast as Partial Export with exact missing/degraded details
+    const chatDeg = "req:default:proj_deg:req_1000";
+    const history1000 = buildSyntheticTopicHistory({
+      chatId: chatDeg,
+      totalCount: 1000,
+    });
+    nativeBridge.resetFallbackMessageStoreForTests({
+      [chatDeg]: toStoredMessageDtos(history1000, [12, 744]),
+    });
+
+    const pinia2 = createPinia();
+    setActivePinia(pinia2);
+    const store2 = useWorkbenchStore();
+    store2.bots = sourceBots;
+    store2.groups = [{ id: "default", name: "Group Chats", botIds: ["bot_win_codex"] }];
+    store2.projects = [
+      {
+        id: "proj_deg",
+        groupId: "default",
+        name: "DegradedSampleProj",
+        icon: "🧪",
+        workDir: "",
+        background: "",
+        writeDirs: [],
+        archived: false,
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      },
+    ];
+    store2.requirements = [
+      {
+        id: "req_1000",
+        projectId: "proj_deg",
+        groupId: "default",
+        title: "DegradedTopic1000",
+        icon: "💬",
+        status: "active",
+        chatId: chatDeg,
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      },
+    ];
+
+    // Attempt Topic JSON export -> blocked awaiting user confirmation (998 normal, 2 degraded)
+    const firstAttempt = await store2.exportTopicToJson("req_1000");
+    assert.equal(firstAttempt, null);
+    assert.ok(store2.pendingPartialExport);
+    assert.equal(store2.pendingPartialExport.summary.normalCount, 998);
+    assert.equal(store2.pendingPartialExport.summary.degradedCount, 2);
+    assert.equal(store2.pendingPartialExport.summary.failedCount, 0);
+    assert.deepEqual(
+      store2.pendingPartialExport.summary.degradedItems.map((d) => d.messageId),
+      ["msg_00012", "msg_00744"],
+    );
+    assert.equal(nativeBridge.getExportedArtifactsForTests().length, 0);
+
+    // User cancels partial export -> zero artifacts created!
+    store2.cancelPendingPartialExport();
+    assert.equal(store2.pendingPartialExport, null);
+    assert.equal(nativeBridge.getExportedArtifactsForTests().length, 0);
+
+    // User triggers again and explicitly confirms partial export (Topic JSON + Topic Markdown)
+    await store2.exportTopicToJson("req_1000");
+    const confirmedJsonPath = await store2.confirmPendingPartialExport();
+    assert.ok(confirmedJsonPath);
+    assert.match(confirmedJsonPath, /partial/);
+    assert.match(store2.toastMessage || "", /998/);
+    assert.match(store2.toastMessage || "", /2/);
+
+    await store2.exportTopicToMarkdown("req_1000");
+    assert.ok(store2.pendingPartialExport);
+    const confirmedMdPath = await store2.confirmPendingPartialExport();
+    assert.ok(confirmedMdPath);
+
+    const partialArtifacts = nativeBridge.getExportedArtifactsForTests();
+    assert.equal(partialArtifacts.length, 2);
+    const rawTopicBundle = JSON.parse(partialArtifacts[0].content);
+    assert.equal(rawTopicBundle.exportStatus, "partial");
+    assert.equal(rawTopicBundle.exportIntegrity.normalCount, 998);
+    assert.equal(rawTopicBundle.exportIntegrity.degradedCount, 2);
+    const degradedRow12 = rawTopicBundle.messages.find((m) => m.id === "msg_00012");
+    assert.equal(degradedRow12.parseDegraded, true);
+    assert.ok(partialArtifacts[1].content.includes("998"));
+    assert.ok(partialArtifacts[1].content.includes("msg_00012"));
+    assert.ok(partialArtifacts[1].content.includes("msg_00744"));
+  } finally {
+    await vite.close();
+    if (!hadWindow) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+  }
+});

@@ -65,10 +65,46 @@ export interface ContextBreakdown {
   quoteOnlyActive: boolean;
 }
 
+export type AnchorResolutionStatus =
+  | "none"
+  | "included"
+  | "excluded_manual"
+  | "excluded_tainted_source"
+  | "blocked_unverified_report"
+  | "retained_unverified_report";
+
+export type CandidateInclusionStatus =
+  | "included_full"
+  | "included_compacted"
+  | "current_turn"
+  | "trimmed_max_messages"
+  | "trimmed_budget_tokens"
+  | "trimmed_safe_bytes"
+  | "trimmed_quote_only"
+  | "excluded_persistent"
+  | "excluded_temp_turn"
+  | "excluded_peer_policy"
+  | "excluded_share_scope";
+
+export interface ContextCandidateTrace {
+  messageId: string;
+  senderType: ChatMessage["senderType"];
+  senderName: string;
+  botId?: string;
+  createdAt: string;
+  snippet: string;
+  estimatedTokens: number;
+  estimatedBytes: number;
+  status: CandidateInclusionStatus;
+}
+
 export interface ContextPlanResult {
   turns: ApiTurnPayload[];
   breakdown: ContextBreakdown;
   anchorMessageId?: string;
+  anchorStatus?: AnchorResolutionStatus;
+  unverifiedReportMessage?: ChatMessage;
+  candidateTraces?: ContextCandidateTrace[];
   cutoffMissing?: boolean;
   cutoffTargetMismatch?: boolean;
   targetUserMessageId?: string;
@@ -206,12 +242,53 @@ function resolveQuoteText(opts: {
   msgById: Map<string, ChatMessage>;
   keptFullIds: Set<string>;
   triggerPromptByBotMsgId: Map<string, string>;
+  tempExcludedIds?: ReadonlySet<string>;
+  excludedIdsAll?: ReadonlySet<string>;
+  confirmedRetainReportIds?: ReadonlySet<string>;
+  excludeReplyQuote?: boolean;
+  onUnverifiedQuotedReport?: (report: ChatMessage) => void;
 }): string {
-  const { msg, isCurrentTurn, msgById, keptFullIds, triggerPromptByBotMsgId } = opts;
+  const {
+    msg,
+    isCurrentTurn,
+    msgById,
+    keptFullIds,
+    triggerPromptByBotMsgId,
+    tempExcludedIds,
+    excludedIdsAll,
+    confirmedRetainReportIds,
+    excludeReplyQuote,
+    onUnverifiedQuotedReport,
+  } = opts;
+  if (isCurrentTurn && excludeReplyQuote) return "";
   const rq = msg.replyTo;
   if (!rq) return "";
 
+  if (rq.messageId && tempExcludedIds?.has(rq.messageId)) {
+    return "";
+  }
+
   const quoted = rq.messageId ? msgById.get(rq.messageId) : undefined;
+  if (!isCurrentTurn && quoted && (quoted.excludeFromContext || tempExcludedIds?.has(quoted.id))) {
+    return "";
+  }
+  if (quoted?.kind === "context_divider") {
+    const hasSourceMap = Array.isArray(quoted.summarySourceIds);
+    const taintedLinked =
+      hasSourceMap &&
+      !quoted.summaryEdited &&
+      quoted.summarySourceIds!.some((id) => excludedIdsAll?.has(id));
+    if (taintedLinked) {
+      return "";
+    }
+    const unverifiedLegacyOrEdited =
+      (!hasSourceMap || Boolean(quoted.summaryEdited)) &&
+      Boolean(excludedIdsAll && excludedIdsAll.size > 0);
+    if (unverifiedLegacyOrEdited && !confirmedRetainReportIds?.has(quoted.id)) {
+      onUnverifiedQuotedReport?.(quoted);
+      return "";
+    }
+  }
   const sender = rq.senderName || quoted?.senderName || msgText("message");
   const selectedText = rq.selectedText?.trim() || "";
 
@@ -285,8 +362,24 @@ export function buildContextPlan(
     draftMessage?: DraftComposerContextInput;
     cutoffMessageId?: string;
     allowCutoffTargetWithoutRecipient?: boolean;
+    tempExcludedMessageIds?: ReadonlySet<string> | readonly string[];
+    excludeAnchorReport?: boolean;
+    confirmedRetainReportIds?: ReadonlySet<string> | readonly string[];
+    excludeReplyQuote?: boolean;
+    trackSourceTrace?: boolean;
   },
 ): ContextPlanResult {
+  const tempExcludedSet: ReadonlySet<string> =
+    opts?.tempExcludedMessageIds instanceof Set
+      ? opts.tempExcludedMessageIds
+      : new Set(opts?.tempExcludedMessageIds ?? []);
+  const confirmedRetainSet: ReadonlySet<string> =
+    opts?.confirmedRetainReportIds instanceof Set
+      ? opts.confirmedRetainReportIds
+      : new Set(opts?.confirmedRetainReportIds ?? []);
+  const isMessageExcluded = (m: ChatMessage): boolean =>
+    Boolean(m.excludeFromContext) || Boolean(m.id && tempExcludedSet.has(m.id));
+
   const scopedBase = history.filter((msg) => msg.chatId === chatId && !msg.deletedAt);
   let scoped = [...scopedBase];
   const hasExplicitCutoff = opts?.cutoffMessageId !== undefined;
@@ -318,8 +411,53 @@ export function buildContextPlan(
   }
 
   const shareGroup = Boolean(opts?.shareGroupContext) && !opts?.isPrivate;
-  const { anchorIndex, anchorSummary, anchorMessage } = findActiveContextAnchor(scoped);
+  const { anchorIndex, anchorSummary: rawAnchorSummary, anchorMessage } = findActiveContextAnchor(scoped);
   const sliceAfterAnchor = scoped.slice(anchorIndex + 1);
+
+  // P-03 / R-16: Prevent excluded messages from re-entering via linked auto-summaries or unverified/edited legacy reports
+  const excludedIdsAll = new Set<string>();
+  for (const m of scoped) {
+    if (m.kind !== "context_divider" && m.id && isMessageExcluded(m)) {
+      excludedIdsAll.add(m.id);
+    }
+  }
+  const excludedIdsUpToAnchor = new Set<string>();
+  if (anchorIndex >= 0) {
+    for (let i = 0; i <= anchorIndex; i += 1) {
+      const m = scoped[i];
+      if (m && m.kind !== "context_divider" && m.id && isMessageExcluded(m)) {
+        excludedIdsUpToAnchor.add(m.id);
+      }
+    }
+  }
+
+  let anchorStatus: AnchorResolutionStatus = "none";
+  let anchorSummary = rawAnchorSummary;
+  let unverifiedReportMessage: ChatMessage | undefined;
+  if (rawAnchorSummary && anchorMessage) {
+    if (opts?.excludeAnchorReport) {
+      anchorStatus = "excluded_manual";
+      anchorSummary = "";
+    } else if (Array.isArray(anchorMessage.summarySourceIds) && !anchorMessage.summaryEdited) {
+      const tainted = anchorMessage.summarySourceIds.some((id) => excludedIdsAll.has(id));
+      if (tainted) {
+        anchorStatus = "excluded_tainted_source";
+        anchorSummary = "";
+      } else {
+        anchorStatus = "included";
+      }
+    } else if (excludedIdsUpToAnchor.size > 0) {
+      unverifiedReportMessage = anchorMessage;
+      if (confirmedRetainSet.has(anchorMessage.id)) {
+        anchorStatus = "retained_unverified_report";
+      } else {
+        anchorStatus = "blocked_unverified_report";
+        anchorSummary = "";
+      }
+    } else {
+      anchorStatus = "included";
+    }
+  }
 
   const msgById = new Map<string, ChatMessage>();
   for (const m of scoped) {
@@ -344,7 +482,7 @@ export function buildContextPlan(
       const prompt = m.triggerMessageId ? promptsInContext.get(m.triggerMessageId) : latestUserPrompt;
       if (
         prompt?.senderType === "user" &&
-        !prompt.excludeFromContext &&
+        !isMessageExcluded(prompt) &&
         (shareGroup ||
           prompt.apiRecipients?.includes(botId) ||
           (m.botId === botId && m.regenerateRecipientId === botId))
@@ -357,6 +495,24 @@ export function buildContextPlan(
   const peerPolicy: PeerReplyContextPolicy = opts?.peerPolicy || "compact";
   const presetSpec = CONTEXT_BUDGET_PRESETS[opts?.budgetPreset || "standard"];
 
+  const trackTrace = Boolean(opts?.trackSourceTrace);
+  const traceMap = new Map<string, ContextCandidateTrace>();
+  const recordTrace = (msg: ChatMessage, status: CandidateInclusionStatus, textForEst?: string) => {
+    if (!trackTrace || !msg.id || msg.id === "__draft__") return;
+    const sample = textForEst ?? msg.text ?? "";
+    traceMap.set(msg.id, {
+      messageId: msg.id,
+      senderType: msg.senderType,
+      senderName: msg.senderName,
+      botId: msg.botId,
+      createdAt: msg.createdAt,
+      snippet: singleLineExcerpt(msg.text || "", 120),
+      estimatedTokens: estimateTextTokens(sample) + 6,
+      estimatedBytes: utf8ByteLength(sample) + 48,
+      status,
+    });
+  };
+
   let excludedCount = 0;
   const candidates: ChatMessage[] = [];
   for (const msg of sliceAfterAnchor) {
@@ -364,6 +520,12 @@ export function buildContextPlan(
     if (msg.senderType !== "user" && msg.senderType !== "bot") continue;
     if (msg.excludeFromContext === true) {
       excludedCount += 1;
+      recordTrace(msg, "excluded_persistent");
+      continue;
+    }
+    if (msg.id && tempExcludedSet.has(msg.id)) {
+      excludedCount += 1;
+      recordTrace(msg, "excluded_temp_turn");
       continue;
     }
     if (shareGroup) {
@@ -378,6 +540,8 @@ export function buildContextPlan(
       (msg.senderType === "bot" && msg.botId === botId)
     ) {
       candidates.push(msg);
+    } else {
+      recordTrace(msg, "excluded_share_scope");
     }
   }
 
@@ -449,6 +613,15 @@ export function buildContextPlan(
 
   // FR-CTX-05: quoteOnly mode (only System + optional Project Bg + Quoted Target + Current User Ask)
   if (targetUserMsg?.replyTo?.quoteOnly) {
+    if (trackTrace) {
+      for (const c of candidates) {
+        if (c === targetUserMsg) {
+          recordTrace(c, "current_turn");
+        } else {
+          recordTrace(c, "trimmed_quote_only");
+        }
+      }
+    }
     const emptySet = new Set<string>();
     const quoteText = resolveQuoteText({
       msg: targetUserMsg,
@@ -456,6 +629,13 @@ export function buildContextPlan(
       msgById,
       keptFullIds: emptySet,
       triggerPromptByBotMsgId,
+      tempExcludedIds: tempExcludedSet,
+      excludedIdsAll,
+      confirmedRetainReportIds: confirmedRetainSet,
+      excludeReplyQuote: opts?.excludeReplyQuote,
+      onUnverifiedQuotedReport: (rep) => {
+        if (!unverifiedReportMessage) unverifiedReportMessage = rep;
+      },
     });
     const userContent = [quoteText, targetUserMsg.text].filter(Boolean).join("\n\n");
     const turns: ApiTurnPayload[] = [];
@@ -476,6 +656,15 @@ export function buildContextPlan(
     return {
       turns,
       anchorMessageId: anchorMessage?.id,
+      anchorStatus,
+      unverifiedReportMessage,
+      ...(trackTrace
+        ? {
+            candidateTraces: sliceAfterAnchor
+              .filter((m) => m.id && traceMap.has(m.id))
+              .map((m) => traceMap.get(m.id)!),
+          }
+        : {}),
       cutoffMissing,
       cutoffTargetMismatch,
       targetUserMessageId: targetUserMsg?.id,
@@ -577,7 +766,10 @@ export function buildContextPlan(
         }
       }
 
-      if (shouldSkip) continue;
+      if (shouldSkip) {
+        recordTrace(msg, "excluded_peer_policy");
+        continue;
+      }
 
       if (shouldCompact) {
         const compacted = compactPeerReplyText(msg.text);
@@ -644,6 +836,7 @@ export function buildContextPlan(
     if (!isProtectedCurrent) {
       if (keptIndices.length >= presetSpec.maxMessages) {
         trimmedCount += 1;
+        recordTrace(entry.rawMsg, "trimmed_max_messages", entry.textBody);
         continue;
       }
       if (
@@ -651,15 +844,26 @@ export function buildContextPlan(
         runningTokens + estTokens > presetSpec.maxTokens
       ) {
         trimmedCount += 1;
+        recordTrace(entry.rawMsg, "trimmed_budget_tokens", entry.textBody);
         continue;
       }
       if (!hasImages && runningBytes + estBytes > SAFE_REQUEST_BODY_BYTES) {
         trimmedCount += 1;
+        recordTrace(entry.rawMsg, "trimmed_safe_bytes", entry.textBody);
         continue;
       }
     }
 
     keptIndices.push(idx);
+    recordTrace(
+      entry.rawMsg,
+      entry.isCurrentTurn
+        ? "current_turn"
+        : entry.wasCompacted
+          ? "included_compacted"
+          : "included_full",
+      entry.textBody,
+    );
     runningTokens += estTokens;
     runningBytes += estBytes;
   }
@@ -691,6 +895,13 @@ export function buildContextPlan(
         msgById,
         keptFullIds,
         triggerPromptByBotMsgId,
+        tempExcludedIds: tempExcludedSet,
+        excludedIdsAll,
+        confirmedRetainReportIds: confirmedRetainSet,
+        excludeReplyQuote: opts?.excludeReplyQuote,
+        onUnverifiedQuotedReport: (rep) => {
+          if (!unverifiedReportMessage) unverifiedReportMessage = rep;
+        },
       });
       const body = quote ? `${quote}\n\n${entry.rawMsg.text}` : entry.rawMsg.text;
       const isDirectCutoffTarget =
@@ -757,6 +968,15 @@ export function buildContextPlan(
   return {
     turns: mergedTurns,
     anchorMessageId: anchorMessage?.id,
+    anchorStatus,
+    unverifiedReportMessage,
+    ...(trackTrace
+      ? {
+          candidateTraces: sliceAfterAnchor
+            .filter((m) => m.id && traceMap.has(m.id))
+            .map((m) => traceMap.get(m.id)!),
+        }
+      : {}),
     cutoffMissing,
     cutoffTargetMismatch,
     targetUserMessageId: targetUserMsg?.id,

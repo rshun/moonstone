@@ -5,15 +5,247 @@ import type {
   LocalProjectPathBinding,
   PeerReplyContextPolicy,
   ProjectItem,
+  QuarantinedSyncEvent,
   RequirementItem,
   SyncConfig,
   SyncDeviceState,
   SyncOpRecord,
   SyncPullResult,
+  SyncStreamPosition,
   SystemPromptPreset,
 } from "@/types/workbench";
 
 export const CLOUD_PINNED_SUBDIR = "moonstone";
+export const SYNC_V2_ISOLATED_SUBDIR = "v2_isolated";
+
+export interface SyncCapabilitySpec {
+  supportedSchemas?: ReadonlySet<string>;
+  supportedOps?: ReadonlySet<string>;
+  extraKnownPatchKeys?: ReadonlySet<string>;
+  extraKnownMessageKeys?: ReadonlySet<string>;
+}
+
+const KNOWN_V1_OP_SCHEMAS = new Set<string>([
+  "moonstone.sync_op.v1",
+  "mayflower.sync_op.v1",
+]);
+
+const KNOWN_V1_OP_TYPES = new Set<string>([
+  "upsert_message",
+  "patch_message",
+  "delete_message",
+  "delete_project",
+  "delete_requirement",
+]);
+
+const KNOWN_V1_OP_TOP_KEYS = new Set<string>([
+  "schema",
+  "opId",
+  "deviceId",
+  "createdAt",
+  "op",
+  "targetId",
+  "chatId",
+  "message",
+  "patch",
+  "deletedAt",
+]);
+
+const KNOWN_V1_PATCH_KEYS = new Set<string>([
+  "excludeFromContext",
+  "summary",
+  "summaryMode",
+  "useAsContextAnchor",
+  "pinned",
+  "updatedAt",
+]);
+
+const KNOWN_V1_MESSAGE_KEYS = new Set<string>([
+  "syncFieldVersions",
+  "apiRecipients",
+  "apiRecipientHandles",
+  "kind",
+  "id",
+  "chatId",
+  "botId",
+  "botHandle",
+  "seqId",
+  "senderType",
+  "senderName",
+  "senderAvatar",
+  "senderColor",
+  "text",
+  "reasoning",
+  "usage",
+  "durationMs",
+  "modelName",
+  "triggerMessageId",
+  "regenerateRecipientId",
+  "replyTo",
+  "buttons",
+  "attachments",
+  "reactions",
+  "excludeFromContext",
+  "summary",
+  "summaryMode",
+  "summarySourceIds",
+  "summaryEdited",
+  "useAsContextAnchor",
+  "compactedCount",
+  "compactedByBotId",
+  "compactedAt",
+  "pinned",
+  "buildDiffSummary",
+  "parseDegraded",
+  "parseDegradedReason",
+  "createdAt",
+  "updatedAt",
+  "deletedAt",
+]);
+
+export type SyncOpCompatibilityResult =
+  | { compatible: true; op: SyncOpRecord }
+  | {
+      compatible: false;
+      reason: "unknown_schema" | "unknown_op" | "unknown_fields";
+      details: string;
+      minRequiredVersion?: string;
+    };
+
+/**
+ * SYNC-01 / P-07: Strictly classifies whether a parsed JSON operation object is 100% understood
+ * by the active protocol spec, detecting unknown schemas, unknown operations, and unknown fields
+ * on top-level ops, patches, or message records so unrecognized data is never silently dropped.
+ */
+export function classifySyncOpCompatibility(
+  rawObj: unknown,
+  spec?: SyncCapabilitySpec,
+): SyncOpCompatibilityResult {
+  if (!rawObj || typeof rawObj !== "object" || Array.isArray(rawObj)) {
+    return { compatible: false, reason: "unknown_schema", details: "non_object_event" };
+  }
+  const rec = rawObj as Record<string, unknown>;
+  const minReq =
+    typeof rec.minReaderVersion === "string" ? rec.minReaderVersion : undefined;
+  const schema = typeof rec.schema === "string" ? rec.schema : "";
+  const schemas = spec?.supportedSchemas ?? KNOWN_V1_OP_SCHEMAS;
+  if (!schemas.has(schema)) {
+    return {
+      compatible: false,
+      reason: "unknown_schema",
+      details: schema || "missing_schema",
+      minRequiredVersion: minReq,
+    };
+  }
+
+  const opName = typeof rec.op === "string" ? rec.op : "";
+  const ops = spec?.supportedOps ?? KNOWN_V1_OP_TYPES;
+  if (!ops.has(opName)) {
+    return {
+      compatible: false,
+      reason: "unknown_op",
+      details: opName || "missing_op",
+      minRequiredVersion: minReq,
+    };
+  }
+
+  const unknownTop = Object.keys(rec).filter((k) => !KNOWN_V1_OP_TOP_KEYS.has(k));
+  if (unknownTop.length > 0) {
+    return {
+      compatible: false,
+      reason: "unknown_fields",
+      details: `op.${unknownTop.join(",")}`,
+      minRequiredVersion: minReq,
+    };
+  }
+
+  if (rec.patch !== undefined) {
+    if (!rec.patch || typeof rec.patch !== "object" || Array.isArray(rec.patch)) {
+      return {
+        compatible: false,
+        reason: "unknown_fields",
+        details: "patch.invalid_object",
+        minRequiredVersion: minReq,
+      };
+    }
+    const unknownPatch = Object.keys(rec.patch as Record<string, unknown>).filter(
+      (k) => !KNOWN_V1_PATCH_KEYS.has(k) && !spec?.extraKnownPatchKeys?.has(k),
+    );
+    if (unknownPatch.length > 0) {
+      return {
+        compatible: false,
+        reason: "unknown_fields",
+        details: `patch.${unknownPatch.join(",")}`,
+        minRequiredVersion: minReq,
+      };
+    }
+  }
+
+  if (rec.message !== undefined) {
+    if (!rec.message || typeof rec.message !== "object" || Array.isArray(rec.message)) {
+      return {
+        compatible: false,
+        reason: "unknown_fields",
+        details: "message.invalid_object",
+        minRequiredVersion: minReq,
+      };
+    }
+    const unknownMsg = Object.keys(rec.message as Record<string, unknown>).filter(
+      (k) => !KNOWN_V1_MESSAGE_KEYS.has(k) && !spec?.extraKnownMessageKeys?.has(k),
+    );
+    if (unknownMsg.length > 0) {
+      return {
+        compatible: false,
+        reason: "unknown_fields",
+        details: `message.${unknownMsg.join(",")}`,
+        minRequiredVersion: minReq,
+      };
+    }
+  }
+
+  return { compatible: true, op: rec as unknown as SyncOpRecord };
+}
+
+/**
+ * Returns an isolated child sync directory (`<syncRoot>/v2_isolated`) that v1.1.1 / v1.1.2
+ * clients never scan (because `sync_pull_remote_changes` only reads `<root>/devices/*` and `<root>/ops/*`).
+ */
+export function resolveIsolatedSyncV2Dir(rawSyncDir: string): string {
+  const norm = normalizeCloudSyncDir(rawSyncDir);
+  if (!norm) return "";
+  const sep = norm.includes("\\") && !norm.includes("/") ? "\\" : "/";
+  const trimmed = norm.replace(/[\\/]+$/, "");
+  return `${trimmed}${sep}${SYNC_V2_ISOLATED_SUBDIR}`;
+}
+
+export function evaluateSyncSpaceFormatIsolation(params: {
+  peerStates: ReadonlyArray<SyncDeviceState | Record<string, unknown>>;
+  requiredMinProtocol?: number;
+}): {
+  canWriteIncompatibleToLegacyRoot: boolean;
+  isolatedSubspaceRequired: boolean;
+  legacyPeerDeviceIds: string[];
+} {
+  const requiredProto = params.requiredMinProtocol ?? 2;
+  const legacyPeers: string[] = [];
+  for (const ps of params.peerStates) {
+    const rec = ps as Record<string, unknown>;
+    const devId = typeof rec.deviceId === "string" ? rec.deviceId : "unknown-peer";
+    const peerProto =
+      typeof rec.protocolVersion === "number" ? rec.protocolVersion : 1;
+    if (peerProto < requiredProto) {
+      legacyPeers.push(devId);
+    }
+  }
+  // P-07: Even with zero visible peers right now, long-offline v1.1.1/v1.1.2 peers cannot be assumed
+  // to obey new declarations in the root v1 space, so incompatible v2 structures always require
+  // an isolated subspace and must never be written into the legacy v1 root!
+  return {
+    canWriteIncompatibleToLegacyRoot: false,
+    isolatedSubspaceRequired: true,
+    legacyPeerDeviceIds: legacyPeers,
+  };
+}
 
 function isDropboxOrOneDriveSegment(seg: string): boolean {
   const lower = seg.trim().toLowerCase();
@@ -183,10 +415,13 @@ export async function prepareSyncOutboxBatch(
     snapshotE2ee: boolean;
     isStillValid: () => boolean;
     passphrase: string;
+    allowIncompatibleInIsolatedSpace?: boolean;
+    capabilitySpec?: SyncCapabilitySpec;
   },
-): Promise<{ sentOpIds: string[]; outLines: string[] }> {
+): Promise<{ sentOpIds: string[]; outLines: string[]; heldLocalOnlyOpIds: string[] }> {
   const sentOpIds: string[] = [];
   const outLines: string[] = [];
+  const heldLocalOnlyOpIds: string[] = [];
   const seenBatchIds = new Set<string>();
   for (const op of outbox) {
     if (!opts.isStillValid()) {
@@ -196,6 +431,15 @@ export async function prepareSyncOutboxBatch(
       sentOpIds.push(op.opId);
       continue;
     }
+    // SYNC-01: Block writing incompatible v2/unknown structures into the legacy v1 sync folder
+    // so v1.1.1 / v1.1.2 peers never see or corrupt incompatible records ("仅本机，尚未同步").
+    if (!opts.allowIncompatibleInIsolatedSpace) {
+      const compat = classifySyncOpCompatibility(op, opts.capabilitySpec);
+      if (!compat.compatible) {
+        if (op.opId) heldLocalOnlyOpIds.push(op.opId);
+        continue;
+      }
+    }
     if (op.opId) seenBatchIds.add(op.opId);
     const opWithDev: SyncOpRecord = { ...op, deviceId: opts.deviceId };
     const rawLine = JSON.stringify(opWithDev);
@@ -203,7 +447,7 @@ export async function prepareSyncOutboxBatch(
     sentOpIds.push(op.opId);
     outLines.push(encoded);
   }
-  return { sentOpIds, outLines };
+  return { sentOpIds, outLines, heldLocalOnlyOpIds };
 }
 
 export function syncOutboxForSpace(queues: Map<string, SyncOpRecord[]>, key: string): SyncOpRecord[] {
@@ -311,6 +555,309 @@ export function isSuppressedByDeletionTombstone(
   return isoNewerOrEqual(tomb, msg.updatedAt || msg.createdAt);
 }
 
+export function assertStreamPositionInvariants(pos: SyncStreamPosition): void {
+  if (
+    !(pos.appliedOffset <= pos.safelySavedOffset && pos.safelySavedOffset <= pos.readOffset)
+  ) {
+    throw new Error(
+      `SYNC-01 invariant violated: applied(${pos.appliedOffset}) <= safelySaved(${pos.safelySavedOffset}) <= read(${pos.readOffset})`,
+    );
+  }
+}
+
+export async function decodeRemoteOpsWithStreamPositions(input: {
+  spaceKey: string;
+  initialWatermarks: Record<string, number>;
+  initialPositions?: Record<string, SyncStreamPosition>;
+  existingQuarantine?: readonly QuarantinedSyncEvent[];
+  pull: Pick<SyncPullResult, "remoteOps" | "remoteOpEntries" | "newWatermarks">;
+  passphrase: string;
+  capabilitySpec?: SyncCapabilitySpec;
+  persistQuarantine?: (events: QuarantinedSyncEvent[]) => Promise<boolean> | boolean;
+}): Promise<{
+  decodedOps: SyncOpRecord[];
+  confirmedWatermarks: Record<string, number>;
+  streamPositions: Record<string, SyncStreamPosition>;
+  quarantinedEvents: QuarantinedSyncEvent[];
+  blockedFiles: string[];
+  hasPausedStreams: boolean;
+  warnings: string[];
+}> {
+  const confirmedWatermarks: Record<string, number> = { ...(input.initialWatermarks || {}) };
+  const streamPositions: Record<string, SyncStreamPosition> = {};
+  for (const [k, p] of Object.entries(input.initialPositions || {})) {
+    streamPositions[k] = { ...p };
+  }
+  const decodedOps: SyncOpRecord[] = [];
+  const blockedSet = new Set<string>();
+  const warningSet = new Set<string>();
+
+  const quarantineList: QuarantinedSyncEvent[] = [...(input.existingQuarantine || [])];
+  const existingQuarantineKeys = new Set(
+    quarantineList.map((q) => `${q.streamKey}@${q.startOffset}:${q.nextOffset}`),
+  );
+  let nextSourceOrder =
+    quarantineList.reduce((max, q) => Math.max(max, q.sourceOrder), 0) + 1;
+
+  const ensurePos = (wmKey: string): SyncStreamPosition => {
+    const baseWm = confirmedWatermarks[wmKey] ?? 0;
+    if (!streamPositions[wmKey]) {
+      streamPositions[wmKey] = {
+        readOffset: baseWm,
+        safelySavedOffset: baseWm,
+        appliedOffset: baseWm,
+      };
+    }
+    return streamPositions[wmKey];
+  };
+
+  // Pre-mark any stream that already has unresolved quarantined events from an earlier run
+  const preQuarantinedByStream = new Map<string, QuarantinedSyncEvent[]>();
+  for (const q of quarantineList) {
+    const arr = preQuarantinedByStream.get(q.streamKey) || [];
+    arr.push(q);
+    preQuarantinedByStream.set(q.streamKey, arr);
+  }
+  for (const [wmKey, qEvents] of preQuarantinedByStream.entries()) {
+    const pos = ensurePos(wmKey);
+    const sortedQ = [...qEvents].sort((a, b) => a.startOffset - b.startOffset);
+    pos.paused = true;
+    pos.backlogCount = sortedQ.length;
+    pos.firstGapOffset = sortedQ[0].startOffset;
+    pos.appliedOffset = Math.min(pos.appliedOffset, sortedQ[0].startOffset);
+    pos.safelySavedOffset = Math.max(
+      pos.safelySavedOffset,
+      sortedQ[sortedQ.length - 1].nextOffset,
+    );
+    pos.readOffset = Math.max(pos.readOffset, pos.safelySavedOffset);
+    pos.pauseReason =
+      pos.pauseReason ||
+      `${sortedQ[0].reason}(${sortedQ[0].detectedDetails})`;
+    assertStreamPositionInvariants(pos);
+  }
+
+  const entries = input.pull.remoteOpEntries;
+  if (Array.isArray(entries) && entries.length > 0) {
+    const pendingQuarantineByStream = new Map<string, QuarantinedSyncEvent[]>();
+    const lastOffsetByStream = new Map<string, number>();
+
+    for (const entry of entries) {
+      const wmKey = entry.watermarkKey;
+      const pos = ensurePos(wmKey);
+      const startOffset = lastOffsetByStream.get(wmKey) ?? pos.safelySavedOffset;
+      lastOffsetByStream.set(wmKey, entry.nextOffset);
+
+      if (blockedSet.has(wmKey)) {
+        continue;
+      }
+
+      pos.readOffset = Math.max(pos.readOffset, entry.nextOffset);
+
+      let line = entry.rawLine;
+      if (isEncryptedSyncEnvelope(line)) {
+        if (!input.passphrase) {
+          pos.readOffset = pos.safelySavedOffset;
+          blockedSet.add(wmKey);
+          warningSet.add(msgText("encryptedMessagesDetectedEnterTheSyncPassphrase"));
+          continue;
+        }
+        try {
+          line = await decryptSyncEnvelope(line, input.passphrase);
+        } catch {
+          pos.readOffset = pos.safelySavedOffset;
+          blockedSet.add(wmKey);
+          warningSet.add(msgText("incorrectPassphraseOrDecryptionFailedForLog", wmKey));
+          continue;
+        }
+      }
+
+      let parsedRaw: unknown;
+      let jsonValid = true;
+      try {
+        parsedRaw = JSON.parse(line);
+      } catch {
+        jsonValid = false;
+      }
+
+      if (!jsonValid) {
+        if (!pos.paused) {
+          pos.safelySavedOffset = entry.nextOffset;
+          pos.appliedOffset = entry.nextOffset;
+          confirmedWatermarks[wmKey] = entry.nextOffset;
+        }
+        assertStreamPositionInvariants(pos);
+        continue;
+      }
+
+      const compat = classifySyncOpCompatibility(parsedRaw, input.capabilitySpec);
+      if (pos.paused || !compat.compatible) {
+        const qReason: QuarantinedSyncEvent["reason"] = !compat.compatible
+          ? compat.reason
+          : "blocked_behind_gap";
+        const qDetails = !compat.compatible ? compat.details : "dependent_after_gap";
+        const qKey = `${wmKey}@${startOffset}:${entry.nextOffset}`;
+        if (!existingQuarantineKeys.has(qKey)) {
+          const qItem: QuarantinedSyncEvent = {
+            streamKey: wmKey,
+            spaceKey: input.spaceKey,
+            sourceOrder: nextSourceOrder++,
+            startOffset,
+            nextOffset: entry.nextOffset,
+            rawLine: line,
+            reason: qReason,
+            detectedDetails: qDetails,
+            ...(!compat.compatible && compat.minRequiredVersion
+              ? { minRequiredVersion: compat.minRequiredVersion }
+              : {}),
+            quarantinedAt: new Date().toISOString(),
+          };
+          const listForStream = pendingQuarantineByStream.get(wmKey) || [];
+          listForStream.push(qItem);
+          pendingQuarantineByStream.set(wmKey, listForStream);
+        }
+        if (!pos.paused) {
+          pos.paused = true;
+          pos.firstGapOffset = pos.appliedOffset;
+          pos.pauseReason = `${qReason}(${qDetails})`;
+          if (!compat.compatible && compat.minRequiredVersion) {
+            pos.minRequiredVersion = compat.minRequiredVersion;
+          }
+        }
+        continue;
+      }
+
+      // Normal compatible event on an unpaused stream
+      decodedOps.push(compat.op);
+      pos.safelySavedOffset = entry.nextOffset;
+      pos.appliedOffset = entry.nextOffset;
+      confirmedWatermarks[wmKey] = entry.nextOffset;
+      assertStreamPositionInvariants(pos);
+    }
+
+    // Persist any newly quarantined events BEFORE advancing safelySavedOffset!
+    for (const [wmKey, newQItems] of pendingQuarantineByStream.entries()) {
+      const pos = ensurePos(wmKey);
+      const proposedList = [...quarantineList, ...newQItems];
+      let savedOk = true;
+      if (input.persistQuarantine) {
+        try {
+          savedOk = Boolean(await input.persistQuarantine(proposedList));
+        } catch {
+          savedOk = false;
+        }
+      }
+      if (!savedOk) {
+        // R-26: Quarantine save failed -> safelySavedOffset and pull watermark MUST NOT advance past last safe offset!
+        blockedSet.add(wmKey);
+        confirmedWatermarks[wmKey] = pos.safelySavedOffset;
+        pos.backlogCount =
+          (preQuarantinedByStream.get(wmKey)?.length || 0) + newQItems.length;
+        warningSet.add(
+          msgText(
+            "syncQuarantineSaveFailed",
+            wmKey,
+            pos.firstGapOffset ?? pos.appliedOffset,
+            pos.safelySavedOffset,
+          ),
+        );
+        assertStreamPositionInvariants(pos);
+        continue;
+      }
+
+      for (const item of newQItems) {
+        const qKey = `${item.streamKey}@${item.startOffset}:${item.nextOffset}`;
+        if (!existingQuarantineKeys.has(qKey)) {
+          existingQuarantineKeys.add(qKey);
+          quarantineList.push(item);
+        }
+      }
+      const maxSaved = newQItems[newQItems.length - 1].nextOffset;
+      pos.safelySavedOffset = Math.max(pos.safelySavedOffset, maxSaved);
+      pos.readOffset = Math.max(pos.readOffset, pos.safelySavedOffset);
+      // appliedOffset stays strictly at firstGapOffset (e.g. event 100 in R-26)!
+      confirmedWatermarks[wmKey] = pos.safelySavedOffset;
+      const totalBacklogForStream = quarantineList.filter((q) => q.streamKey === wmKey).length;
+      pos.backlogCount = totalBacklogForStream;
+      assertStreamPositionInvariants(pos);
+    }
+
+    for (const [wmKey, pos] of Object.entries(streamPositions)) {
+      if (pos.paused && !blockedSet.has(wmKey)) {
+        warningSet.add(
+          msgText(
+            "syncStreamPausedUnknownEvent",
+            wmKey,
+            pos.firstGapOffset ?? pos.appliedOffset,
+            pos.pauseReason || "unknown_event",
+            pos.backlogCount ?? 1,
+          ),
+        );
+      }
+    }
+
+    for (const [wmKey, endOffset] of Object.entries(input.pull.newWatermarks || {})) {
+      const pos = streamPositions[wmKey];
+      if (!blockedSet.has(wmKey) && (!pos || !pos.paused) && typeof endOffset === "number") {
+        confirmedWatermarks[wmKey] = Math.max(confirmedWatermarks[wmKey] ?? 0, endOffset);
+        if (pos) {
+          pos.appliedOffset = Math.max(pos.appliedOffset, confirmedWatermarks[wmKey]);
+          pos.safelySavedOffset = Math.max(pos.safelySavedOffset, pos.appliedOffset);
+          pos.readOffset = Math.max(pos.readOffset, pos.safelySavedOffset);
+          assertStreamPositionInvariants(pos);
+        }
+      }
+    }
+  } else {
+    let hadBlocked = false;
+    for (const rawOpLine of input.pull.remoteOps || []) {
+      let line = rawOpLine;
+      if (isEncryptedSyncEnvelope(line)) {
+        if (!input.passphrase) {
+          hadBlocked = true;
+          warningSet.add(msgText("encryptedMessagesDetectedEnterTheSyncPassphrase"));
+          break;
+        }
+        try {
+          line = await decryptSyncEnvelope(line, input.passphrase);
+        } catch {
+          hadBlocked = true;
+          warningSet.add(msgText("incorrectPassphraseOrRemoteDecryptionFailedSync"));
+          break;
+        }
+      }
+      try {
+        const parsed = JSON.parse(line);
+        const compat = classifySyncOpCompatibility(parsed, input.capabilitySpec);
+        if (!compat.compatible) {
+          hadBlocked = true;
+          warningSet.add(
+            msgText("syncStreamPausedUnknownEvent", "remoteOps", 0, `${compat.reason}(${compat.details})`, 1),
+          );
+          break;
+        }
+        decodedOps.push(compat.op);
+      } catch {
+        // Skip malformed non-encrypted JSON line
+      }
+    }
+    if (!hadBlocked) {
+      Object.assign(confirmedWatermarks, input.pull.newWatermarks || {});
+    }
+  }
+
+  const hasPausedStreams = Object.values(streamPositions).some((p) => Boolean(p.paused));
+
+  return {
+    decodedOps,
+    confirmedWatermarks,
+    streamPositions,
+    quarantinedEvents: quarantineList,
+    blockedFiles: Array.from(blockedSet),
+    hasPausedStreams,
+    warnings: Array.from(warningSet),
+  };
+}
+
 export async function decodeRemoteOpsWithWatermarks(input: {
   initialWatermarks: Record<string, number>;
   pull: Pick<SyncPullResult, "remoteOps" | "remoteOpEntries" | "newWatermarks">;
@@ -321,86 +868,108 @@ export async function decodeRemoteOpsWithWatermarks(input: {
   blockedFiles: string[];
   warnings: string[];
 }> {
-  const confirmedWatermarks: Record<string, number> = { ...(input.initialWatermarks || {}) };
-  const decodedOps: SyncOpRecord[] = [];
-  const blockedSet = new Set<string>();
-  const warningSet = new Set<string>();
+  const res = await decodeRemoteOpsWithStreamPositions({
+    spaceKey: "default",
+    initialWatermarks: input.initialWatermarks,
+    pull: input.pull,
+    passphrase: input.passphrase,
+  });
+  return {
+    decodedOps: res.decodedOps,
+    confirmedWatermarks: res.confirmedWatermarks,
+    blockedFiles: res.blockedFiles,
+    warnings: res.warnings,
+  };
+}
 
-  const entries = input.pull.remoteOpEntries;
-  if (Array.isArray(entries) && entries.length > 0) {
-    for (const entry of entries) {
-      const wmKey = entry.watermarkKey;
-      if (blockedSet.has(wmKey)) {
+/**
+ * SYNC-01 Upgrade Replay: Replays durably quarantined events in exact `(streamKey, sourceOrder)` order
+ * once the upgraded client supports their schema/op/fields, advancing `appliedOffset` contiguously.
+ */
+export function replayQuarantinedSyncEvents(params: {
+  quarantinedEvents: readonly QuarantinedSyncEvent[];
+  streamPositions: Readonly<Record<string, SyncStreamPosition>>;
+  capabilitySpec?: SyncCapabilitySpec;
+}): {
+  readyOps: SyncOpRecord[];
+  remainingQuarantine: QuarantinedSyncEvent[];
+  updatedPositions: Record<string, SyncStreamPosition>;
+} {
+  const updatedPositions: Record<string, SyncStreamPosition> = {};
+  for (const [k, p] of Object.entries(params.streamPositions)) {
+    updatedPositions[k] = { ...p };
+  }
+
+  const byStream = new Map<string, QuarantinedSyncEvent[]>();
+  for (const q of params.quarantinedEvents) {
+    const arr = byStream.get(q.streamKey) || [];
+    arr.push(q);
+    byStream.set(q.streamKey, arr);
+  }
+
+  const readyOps: SyncOpRecord[] = [];
+  const remainingQuarantine: QuarantinedSyncEvent[] = [];
+
+  for (const [streamKey, items] of byStream.entries()) {
+    const ordered = [...items].sort((a, b) => a.sourceOrder - b.sourceOrder);
+    const pos = updatedPositions[streamKey] || {
+      readOffset: ordered[ordered.length - 1]?.nextOffset ?? 0,
+      safelySavedOffset: ordered[ordered.length - 1]?.nextOffset ?? 0,
+      appliedOffset: ordered[0]?.startOffset ?? 0,
+    };
+
+    let hitNewGap = false;
+    const stillHeld: QuarantinedSyncEvent[] = [];
+    for (const item of ordered) {
+      if (hitNewGap) {
+        stillHeld.push({ ...item, reason: "blocked_behind_gap" });
         continue;
       }
-      let line = entry.rawLine;
-      if (isEncryptedSyncEnvelope(line)) {
-        if (!input.passphrase) {
-          blockedSet.add(wmKey);
-          warningSet.add(msgText("encryptedMessagesDetectedEnterTheSyncPassphrase"));
-          continue;
-        }
-        try {
-          line = await decryptSyncEnvelope(line, input.passphrase);
-        } catch {
-          blockedSet.add(wmKey);
-          warningSet.add(msgText("incorrectPassphraseOrDecryptionFailedForLog", wmKey));
-          continue;
-        }
-      }
+      let parsed: unknown;
       try {
-        const op = JSON.parse(line) as SyncOpRecord;
-        if (op?.schema === "moonstone.sync_op.v1" || op?.schema === "mayflower.sync_op.v1") {
-          decodedOps.push(op);
-        }
+        parsed = JSON.parse(item.rawLine);
       } catch {
-        // Malformed plaintext/decrypted JSON object: safe to advance past corrupt non-encrypted line
+        pos.appliedOffset = Math.max(pos.appliedOffset, item.nextOffset);
+        continue;
       }
-      confirmedWatermarks[wmKey] = entry.nextOffset;
+      const compat = classifySyncOpCompatibility(parsed, params.capabilitySpec);
+      if (!compat.compatible) {
+        hitNewGap = true;
+        pos.paused = true;
+        pos.firstGapOffset = item.startOffset;
+        pos.pauseReason = `${compat.reason}(${compat.details})`;
+        pos.minRequiredVersion = compat.minRequiredVersion;
+        stillHeld.push({
+          ...item,
+          reason: compat.reason,
+          detectedDetails: compat.details,
+        });
+        continue;
+      }
+      readyOps.push(compat.op);
+      pos.appliedOffset = Math.max(pos.appliedOffset, item.nextOffset);
     }
 
-    for (const [wmKey, endOffset] of Object.entries(input.pull.newWatermarks || {})) {
-      if (!blockedSet.has(wmKey) && typeof endOffset === "number") {
-        confirmedWatermarks[wmKey] = Math.max(confirmedWatermarks[wmKey] ?? 0, endOffset);
-      }
+    if (!hitNewGap) {
+      pos.paused = false;
+      pos.pauseReason = undefined;
+      pos.backlogCount = 0;
+      pos.firstGapOffset = undefined;
+      pos.minRequiredVersion = undefined;
+      pos.safelySavedOffset = Math.max(pos.safelySavedOffset, pos.appliedOffset);
+      pos.readOffset = Math.max(pos.readOffset, pos.safelySavedOffset);
+    } else {
+      pos.backlogCount = stillHeld.length;
+      remainingQuarantine.push(...stillHeld);
     }
-  } else {
-    let hadUndecryptable = false;
-    for (const rawOpLine of input.pull.remoteOps || []) {
-      let line = rawOpLine;
-      if (isEncryptedSyncEnvelope(line)) {
-        if (!input.passphrase) {
-          hadUndecryptable = true;
-          warningSet.add(msgText("encryptedMessagesDetectedEnterTheSyncPassphrase"));
-          break;
-        }
-        try {
-          line = await decryptSyncEnvelope(line, input.passphrase);
-        } catch {
-          hadUndecryptable = true;
-          warningSet.add(msgText("incorrectPassphraseOrRemoteDecryptionFailedSync"));
-          break;
-        }
-      }
-      try {
-        const op = JSON.parse(line) as SyncOpRecord;
-        if (op?.schema === "moonstone.sync_op.v1" || op?.schema === "mayflower.sync_op.v1") {
-          decodedOps.push(op);
-        }
-      } catch {
-        // Skip malformed non-encrypted JSON line
-      }
-    }
-    if (!hadUndecryptable) {
-      Object.assign(confirmedWatermarks, input.pull.newWatermarks || {});
-    }
+    assertStreamPositionInvariants(pos);
+    updatedPositions[streamKey] = pos;
   }
 
   return {
-    decodedOps,
-    confirmedWatermarks,
-    blockedFiles: Array.from(blockedSet),
-    warnings: Array.from(warningSet),
+    readyOps,
+    remainingQuarantine,
+    updatedPositions,
   };
 }
 
@@ -832,15 +1401,32 @@ export function applySyncPatch(
   return result;
 }
 
-// A full row replay must not erase independent patches received earlier.
+// A full row replay must not erase independent patches or unknown/newer extension fields received earlier (P-07).
+function preserveMissingExtensionFields(winner: ChatMessage, older: ChatMessage): ChatMessage {
+  const wRec = winner as unknown as Record<string, unknown>;
+  const oRec = older as unknown as Record<string, unknown>;
+  let cloned: Record<string, unknown> | null = null;
+  for (const [key, val] of Object.entries(oRec)) {
+    if (key === "regenerateRecipientId" || key === "deletedAt" || key === "syncFieldVersions") {
+      continue;
+    }
+    if (val !== undefined && wRec[key] === undefined) {
+      if (!cloned) cloned = { ...wRec };
+      cloned[key] = val;
+    }
+  }
+  return cloned ? (cloned as unknown as ChatMessage) : winner;
+}
+
 function mergeVersionedFields(base: ChatMessage, other: ChatMessage): ChatMessage {
+  let merged = preserveMissingExtensionFields(base, other);
   for (const key of patchFields) {
     const version = other.syncFieldVersions?.[key];
     if (version) {
-      base = applySyncPatch(base, { [key]: other[key], updatedAt: version.at }, version.opId);
+      merged = applySyncPatch(merged, { [key]: other[key], updatedAt: version.at }, version.opId);
     }
   }
-  return base;
+  return merged;
 }
 
 // Reconcile a remote-merged row against a live in-memory row that may have received
@@ -1034,5 +1620,189 @@ export function mergeSyncMessages(input: {
     deferredPatches: remainingDeferred,
     upsertedMessages: Array.from(upsertedMap.values()),
     deletedIdsByChat,
+  };
+}
+
+/**
+ * R-27 (P-07): Reconciles a sync space after client upgrade when legacy watermarks may have
+ * already crossed an unknown-event gap or when a long-offline legacy peer returns with stale snapshots.
+ * - Branch 1: `availableOpLogs` provided -> full log rescan from offset 0 (idempotent, deletion-priority).
+ * - Branch 2: logs unavailable, `trustedFullState` provided -> full state reconciliation (idempotent, deletion-priority).
+ * - Branch 3: neither available -> preserves existing local data and retains `anomalyRetained: true`, never claiming success.
+ */
+export function recoverSyncSpaceAfterUpgrade(params: {
+  localMessagesByChat: Record<string, ChatMessage[]>;
+  localProjects: ProjectItem[];
+  localRequirements: RequirementItem[];
+  localProjectPaths: Record<string, LocalProjectPathBinding>;
+  deletedMessageTombstones: Record<string, string>;
+  deletedProjects: Record<string, string>;
+  deletedRequirements: Record<string, string>;
+  bots: BotConfig[];
+  availableOpLogs?: readonly SyncOpRecord[] | null;
+  trustedFullState?: {
+    deviceState: SyncDeviceState;
+    messagesByChat: Record<string, ChatMessage[]>;
+    deletedMessageTombstones?: Record<string, string>;
+  } | null;
+}): {
+  status: "converged_from_logs" | "converged_from_full_state" | "blocked_missing_source";
+  anomalyRetained: boolean;
+  warning?: string;
+  projects: ProjectItem[];
+  requirements: RequirementItem[];
+  messagesByChat: Record<string, ChatMessage[]>;
+  deletedMessageTombstones: Record<string, string>;
+  deletedProjects: Record<string, string>;
+  deletedRequirements: Record<string, string>;
+} {
+  const cloneMsgs = (src: Record<string, ChatMessage[]>): Record<string, ChatMessage[]> => {
+    const out: Record<string, ChatMessage[]> = {};
+    for (const [cid, list] of Object.entries(src)) {
+      out[cid] = list
+        .filter((m) => !isSuppressedByDeletionTombstone(m, params.deletedMessageTombstones))
+        .map((m) => ({ ...m }));
+    }
+    return out;
+  };
+
+  const hasLogs = Array.isArray(params.availableOpLogs) && params.availableOpLogs.length > 0;
+  const hasFullState = Boolean(params.trustedFullState && params.trustedFullState.deviceState);
+
+  if (!hasLogs && !hasFullState) {
+    return {
+      status: "blocked_missing_source",
+      anomalyRetained: true,
+      warning: msgText("syncRecoveryMissingSource"),
+      projects: params.localProjects.map((p) => ({ ...p })),
+      requirements: params.localRequirements.map((r) => ({ ...r })),
+      messagesByChat: cloneMsgs(params.localMessagesByChat),
+      deletedMessageTombstones: { ...params.deletedMessageTombstones },
+      deletedProjects: { ...params.deletedProjects },
+      deletedRequirements: { ...params.deletedRequirements },
+    };
+  }
+
+  let nextProjects = params.localProjects.map((p) => ({ ...p }));
+  let nextReqs = params.localRequirements.map((r) => ({ ...r }));
+  let nextDelProj = { ...params.deletedProjects };
+  let nextDelReq = { ...params.deletedRequirements };
+  let nextMsgTombstones = { ...params.deletedMessageTombstones };
+
+  if (params.trustedFullState?.deviceState) {
+    for (const [id, ts] of Object.entries(params.trustedFullState.deletedMessageTombstones || {})) {
+      if (!nextMsgTombstones[id] || isoNewerOrEqual(ts, nextMsgTombstones[id])) {
+        nextMsgTombstones[id] = ts;
+      }
+    }
+    const stateMerged = mergeSyncStates({
+      localProjects: nextProjects,
+      localRequirements: nextReqs,
+      localProjectPaths: params.localProjectPaths,
+      deletedProjects: nextDelProj,
+      deletedRequirements: nextDelReq,
+      chatSystemPrompts: {},
+      includeProjectBgByChat: {},
+      shareGroupContextByChat: {},
+      peerReplyPolicyByChat: {},
+      remoteStates: [params.trustedFullState.deviceState],
+    });
+    nextProjects = stateMerged.projects;
+    nextReqs = stateMerged.requirements;
+    nextDelProj = stateMerged.deletedProjects;
+    nextDelReq = stateMerged.deletedRequirements;
+  }
+
+  const deadChatIds = new Set<string>();
+  const validProjectIds = new Set(nextProjects.map((p) => p.id));
+  nextReqs = nextReqs.filter((r) => {
+    const reqDel = nextDelReq[r.id] && isoNewerOrEqual(nextDelReq[r.id], r.updatedAt);
+    const projDel =
+      !validProjectIds.has(r.projectId) && Boolean(nextDelProj[r.projectId]);
+    if (reqDel || projDel) {
+      deadChatIds.add(r.chatId);
+      return false;
+    }
+    return true;
+  });
+
+  // Collect any topic chatIds explicitly tombstoned even if absent from local requirements
+  for (const r of params.localRequirements) {
+    if (nextDelReq[r.id] || nextDelProj[r.projectId]) {
+      deadChatIds.add(r.chatId);
+    }
+  }
+  for (const r of params.trustedFullState?.deviceState.requirements ?? []) {
+    if (nextDelReq[r.id] || nextDelProj[r.projectId]) {
+      deadChatIds.add(r.chatId);
+    }
+  }
+
+  let workingMessages = cloneMsgs(params.localMessagesByChat);
+  for (const deadCid of deadChatIds) {
+    delete workingMessages[deadCid];
+  }
+
+  if (hasLogs) {
+    const filteredOps = params.availableOpLogs!.filter((op) => {
+      const cid = op.chatId || op.message?.chatId || "";
+      return !cid || !deadChatIds.has(cid);
+    });
+    const merged = mergeSyncMessages({
+      messagesByChat: workingMessages,
+      remoteOps: filteredOps,
+      deletedMessageTombstones: nextMsgTombstones,
+      bots: params.bots,
+    });
+    workingMessages = merged.messagesByChat;
+    nextMsgTombstones = merged.deletedMessageTombstones;
+  } else if (params.trustedFullState) {
+    const syntheticOps: SyncOpRecord[] = [];
+    for (const [cid, rows] of Object.entries(params.trustedFullState.messagesByChat)) {
+      if (deadChatIds.has(cid)) continue;
+      for (const m of rows) {
+        if (isSuppressedByDeletionTombstone(m, nextMsgTombstones)) continue;
+        syntheticOps.push({
+          schema: "moonstone.sync_op.v1",
+          opId: `reconcile:${cid}:${m.id}:${m.updatedAt || m.createdAt}`,
+          deviceId: params.trustedFullState.deviceState.deviceId || "peer",
+          createdAt: m.updatedAt || m.createdAt,
+          op: "upsert_message",
+          targetId: m.id,
+          chatId: cid,
+          message: m,
+        });
+      }
+    }
+    const merged = mergeSyncMessages({
+      messagesByChat: workingMessages,
+      remoteOps: syntheticOps,
+      deletedMessageTombstones: nextMsgTombstones,
+      bots: params.bots,
+    });
+    workingMessages = merged.messagesByChat;
+    nextMsgTombstones = merged.deletedMessageTombstones;
+  }
+
+  // Final tombstone sweep so deleted records never resurrect across repeated runs
+  for (const [cid, list] of Object.entries(workingMessages)) {
+    if (deadChatIds.has(cid)) {
+      delete workingMessages[cid];
+      continue;
+    }
+    workingMessages[cid] = list.filter(
+      (m) => !isSuppressedByDeletionTombstone(m, nextMsgTombstones),
+    );
+  }
+
+  return {
+    status: hasLogs ? "converged_from_logs" : "converged_from_full_state",
+    anomalyRetained: false,
+    projects: nextProjects,
+    requirements: nextReqs,
+    messagesByChat: workingMessages,
+    deletedMessageTombstones: nextMsgTombstones,
+    deletedProjects: nextDelProj,
+    deletedRequirements: nextDelReq,
   };
 }

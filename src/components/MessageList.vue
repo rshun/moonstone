@@ -264,24 +264,173 @@ function handleGlobalReportMenuKeydown(ev: KeyboardEvent): void {
   }
 }
 
-const pinnedMessages = computed(() =>
-  store.activeMessages.filter((m) => Boolean(m.pinned) && m.kind !== "context_divider"),
-);
+const pinnedMessages = computed(() => {
+  const inWindowById = new Map(store.activeMessages.map((m) => [m.id, m]));
+  const outlinePinned = store.activeChatOutline.filter(
+    (n) => Boolean(n.pinned) && n.kind !== "context_divider",
+  );
+  if (outlinePinned.length > 0) {
+    return outlinePinned.map((n) => {
+      const live = inWindowById.get(n.id);
+      if (live) return live;
+      return {
+        id: n.id,
+        chatId: n.chatId,
+        botId: n.botId || undefined,
+        senderType: n.senderType,
+        senderName: n.senderName,
+        text: n.snippet,
+        pinned: true,
+        createdAt: n.createdAt,
+      } satisfies ChatMessage;
+    });
+  }
+  return store.activeMessages.filter((m) => Boolean(m.pinned) && m.kind !== "context_divider");
+});
 const canConsolidatePinned = computed(
   () => store.activeTarget?.kind === "requirement" && Boolean(store.activeProject),
 );
 const canForkTopic = computed(() => store.activeTarget?.kind === "requirement");
 
-function jumpToPinnedMessage(msgId: string): void {
-  stickToBottom.value = false;
-  if (store.highlightedMessageId === msgId) {
-    store.highlightedMessageId = null;
-    void nextTick(() => {
-      store.highlightedMessageId = msgId;
-    });
-  } else {
-    store.highlightedMessageId = msgId;
+function captureCurrentReturnAnchor(): {
+  anchorMessageId: string | null;
+  anchorOffsetPx?: number;
+  anchorCreatedAt?: string;
+  fallbackMessageIds?: string[];
+  scrollTop: number;
+} {
+  const el = containerRef.value;
+  if (!el) return { anchorMessageId: null, scrollTop: 0 };
+  const elRect = el.getBoundingClientRect();
+  let anchorId: string | null = null;
+  let anchorOffsetPx = 0;
+  const fallbackIds: string[] = [];
+  const rows = Array.from(el.querySelectorAll<HTMLElement>("[data-msg-id]"));
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    const rRect = row.getBoundingClientRect();
+    if (rRect.bottom >= elRect.top + 8) {
+      anchorId = row.getAttribute("data-msg-id");
+      anchorOffsetPx = Math.round(rRect.top - elRect.top);
+      const from = Math.max(0, i - 2);
+      const to = Math.min(rows.length, i + 5);
+      for (let j = from; j < to; j += 1) {
+        const fid = rows[j].getAttribute("data-msg-id");
+        if (fid && fid !== anchorId && !fallbackIds.includes(fid)) {
+          fallbackIds.push(fid);
+        }
+      }
+      break;
+    }
   }
+  const anchorMsg = anchorId ? store.activeMessages.find((m) => m.id === anchorId) : undefined;
+  return {
+    anchorMessageId: anchorId,
+    anchorOffsetPx,
+    anchorCreatedAt: anchorMsg?.createdAt,
+    fallbackMessageIds: fallbackIds,
+    scrollTop: el.scrollTop,
+  };
+}
+
+let autoCenterTargetId: string | null = null;
+let autoCenterUntil = 0;
+
+function stopAutoCenterOnUserScroll(): void {
+  autoCenterTargetId = null;
+  autoCenterUntil = 0;
+}
+
+function handleScrollKeyIntent(ev: KeyboardEvent): void {
+  if (
+    ev.key === "ArrowUp" ||
+    ev.key === "ArrowDown" ||
+    ev.key === "PageUp" ||
+    ev.key === "PageDown" ||
+    ev.key === "Home" ||
+    ev.key === "End" ||
+    ev.key === " "
+  ) {
+    stopAutoCenterOnUserScroll();
+  }
+}
+
+function centerMessageNodeInContainer(msgId: string, smooth = false): boolean {
+  const el = containerRef.value;
+  if (!el) return false;
+  const node = el.querySelector<HTMLElement>(`[data-msg-id="${msgId}"]`);
+  if (!node) return false;
+  const elRect = el.getBoundingClientRect();
+  const nodeRect = node.getBoundingClientRect();
+  const nodeTopInScroll = nodeRect.top - elRect.top + el.scrollTop;
+  const targetScrollTop = Math.max(
+    0,
+    Math.round(nodeTopInScroll - Math.max(24, (el.clientHeight - Math.min(nodeRect.height, el.clientHeight * 0.7)) / 2)),
+  );
+  stickToBottom.value = false;
+  if (smooth && typeof el.scrollTo === "function") {
+    el.scrollTo({ top: targetScrollTop, behavior: "smooth" });
+  } else {
+    el.scrollTop = targetScrollTop;
+  }
+  updateScrollIndicators();
+  return true;
+}
+
+function maybeRecenterAfterDeferredLayout(): void {
+  if (!autoCenterTargetId || Date.now() > autoCenterUntil) {
+    autoCenterTargetId = null;
+    return;
+  }
+  centerMessageNodeInContainer(autoCenterTargetId, false);
+}
+
+function handleDeferredMediaLoad(ev: Event): void {
+  const target = ev.target as HTMLElement | null;
+  if (target && target.tagName === "IMG") {
+    maybeRecenterAfterDeferredLayout();
+  }
+}
+
+const hasActiveReadingReturn = computed(() =>
+  Boolean(store.activeChatId && store.readingReturnByChat[store.activeChatId]),
+);
+
+async function handleRestoreReadingReturn(): Promise<void> {
+  if (!store.activeChatId) return;
+  stopAutoCenterOnUserScroll();
+  const res = await store.restoreReadingReturnPosition(store.activeChatId);
+  if (res.status === "none") return;
+  await nextTick();
+  if (res.anchorMessageId) {
+    const idx = filteredMessages.value.findIndex((m) => m.id === res.anchorMessageId);
+    if (idx >= 0 && (idx < visibleStart.value || idx >= visibleStart.value + WINDOW_SIZE)) {
+      visibleStart.value = Math.max(0, idx - Math.floor(WINDOW_SIZE / 3));
+      await nextTick();
+    }
+    const el = containerRef.value;
+    const node = el?.querySelector<HTMLElement>(`[data-msg-id="${res.anchorMessageId}"]`);
+    if (el && node) {
+      const elRect = el.getBoundingClientRect();
+      const nodeRect = node.getBoundingClientRect();
+      const nodeTopInScroll = nodeRect.top - elRect.top + el.scrollTop;
+      stickToBottom.value = false;
+      el.scrollTop = Math.max(0, nodeTopInScroll - res.anchorOffsetPx);
+      updateScrollIndicators();
+      return;
+    }
+  }
+  if (containerRef.value) {
+    stickToBottom.value = false;
+    containerRef.value.scrollTop = Math.max(0, res.scrollTop);
+    updateScrollIndicators();
+  }
+}
+
+async function jumpToPinnedMessage(msgId: string): Promise<void> {
+  if (!store.activeChatId) return;
+  stickToBottom.value = false;
+  await store.locateMessageInChat(store.activeChatId, msgId, captureCurrentReturnAnchor());
 }
 
 function isReportCollapsed(id: string): boolean {
@@ -401,10 +550,21 @@ const isAllSelected = computed(
 const renderedMessages = computed(() => {
   const list = filteredMessages.value;
   if (list.length <= WINDOW_SIZE) return list;
-  const start = Math.max(0, Math.min(visibleStart.value, list.length - WINDOW_SIZE));
+  let start = Math.max(0, Math.min(visibleStart.value, list.length - WINDOW_SIZE));
+  // Snap backward up to 8 items so multi-bot turns are not sliced apart from their user prompt
+  let guard = 0;
+  while (start > 0 && guard < 8 && list[start]?.senderType === "bot" && list[start]?.kind !== "context_divider") {
+    start -= 1;
+    guard += 1;
+  }
   return list.slice(start);
 });
-const hasOlderHidden = computed(() => totalMessages.value > renderedMessages.value.length);
+const hasOlderHidden = computed(
+  () =>
+    totalMessages.value > renderedMessages.value.length ||
+    Boolean(store.activeChatWindowState?.hasMoreBefore),
+);
+const hasNewerHidden = computed(() => Boolean(store.activeChatWindowState?.hasMoreAfter));
 
 const compareDisplayItems = computed<CompareDisplayItem[]>(() =>
   groupMessagesForDisplay(renderedMessages.value, isCompareGridMode.value),
@@ -455,15 +615,72 @@ function syncWindowToBottom(): void {
   visibleStart.value = Math.max(0, filteredMessages.value.length - WINDOW_SIZE);
 }
 
-function loadOlderWindow(): void {
+let pagingInFlight = false;
+
+async function loadOlderWindow(): Promise<void> {
+  if (pagingInFlight) return;
   const el = containerRef.value;
   const prevHeight = el?.scrollHeight || 0;
-  visibleStart.value = Math.max(0, visibleStart.value - 80);
-  void nextTick(() => {
+  const prevScrollTop = el?.scrollTop || 0;
+
+  if (visibleStart.value > 0) {
+    visibleStart.value = Math.max(0, visibleStart.value - 80);
+    await nextTick();
     if (el) {
-      el.scrollTop = el.scrollHeight - prevHeight;
+      el.scrollTop = prevScrollTop + (el.scrollHeight - prevHeight);
     }
-  });
+    return;
+  }
+
+  if (store.activeChatWindowState?.hasMoreBefore) {
+    pagingInFlight = true;
+    try {
+      const added = await store.loadOlderChatMessages();
+      if (added > 0) {
+        visibleStart.value = 0;
+        await nextTick();
+        if (el) {
+          el.scrollTop = prevScrollTop + (el.scrollHeight - prevHeight);
+        }
+      }
+    } finally {
+      pagingInFlight = false;
+    }
+  }
+}
+
+async function loadNewerWindow(): Promise<void> {
+  if (pagingInFlight || !store.activeChatWindowState?.hasMoreAfter) return;
+  pagingInFlight = true;
+  try {
+    await store.loadNewerChatMessages();
+    await nextTick();
+    updateScrollIndicators();
+  } finally {
+    pagingInFlight = false;
+  }
+}
+
+async function jumpToLatestWindow(): Promise<void> {
+  if (pagingInFlight) return;
+  pagingInFlight = true;
+  try {
+    await store.reloadLatestChatWindow();
+    stickToBottom.value = true;
+    syncWindowToBottom();
+    await nextTick();
+    scrollToBottom(true);
+  } finally {
+    pagingInFlight = false;
+  }
+}
+
+async function handleJumpToBottom(): Promise<void> {
+  if (hasNewerHidden.value) {
+    await jumpToLatestWindow();
+    return;
+  }
+  scrollToBottom(true);
 }
 
 const AI_REPLY_SELECTOR =
@@ -543,7 +760,7 @@ async function scrollToPrevAiStart(): Promise<void> {
 
   let targetTop = findPrevTarget();
   if (targetTop === null && hasOlderHidden.value) {
-    visibleStart.value = Math.max(0, visibleStart.value - 80);
+    await loadOlderWindow();
     await nextTick();
     targetTop = findPrevTarget();
   }
@@ -588,7 +805,9 @@ function scheduleRichHydrate(): void {
   if (hydrateRafId !== null) window.cancelAnimationFrame(hydrateRafId);
   hydrateRafId = window.requestAnimationFrame(() => {
     hydrateRafId = null;
-    void hydrateRichMarkdown(containerRef.value);
+    void hydrateRichMarkdown(containerRef.value).then(() => {
+      maybeRecenterAfterDeferredLayout();
+    });
   });
 }
 
@@ -606,7 +825,12 @@ function handleScroll(): void {
   if (!el) return;
   updateScrollIndicators();
   if (el.scrollTop < 120 && hasOlderHidden.value) {
-    loadOlderWindow();
+    void loadOlderWindow();
+  } else if (
+    hasNewerHidden.value &&
+    el.scrollHeight - el.clientHeight - el.scrollTop < 120
+  ) {
+    void loadNewerWindow();
   }
 }
 
@@ -822,19 +1046,17 @@ watch(
   () => store.highlightedMessageId,
   async (msgId) => {
     if (!msgId) return;
-    if (
-      store.activeMessages.some((m) => m.id === msgId) &&
-      !filteredMessages.value.some((m) => m.id === msgId)
-    ) {
-      resetAiFilter();
-    }
     const idx = filteredMessages.value.findIndex((m) => m.id === msgId);
-    if (idx >= 0 && idx < visibleStart.value) {
-      visibleStart.value = Math.max(0, idx - 10);
+    if (idx >= 0) {
+      if (idx < visibleStart.value || idx >= visibleStart.value + WINDOW_SIZE) {
+        visibleStart.value = Math.max(0, idx - Math.floor(WINDOW_SIZE / 3));
+      }
     }
     await nextTick();
-    const node = containerRef.value?.querySelector(`[data-msg-id="${msgId}"]`);
-    node?.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (centerMessageNodeInContainer(msgId, true)) {
+      autoCenterTargetId = msgId;
+      autoCenterUntil = Date.now() + 2600;
+    }
   },
 );
 
@@ -860,8 +1082,13 @@ watch(
 );
 
 onMounted(() => {
+  store.registerScrollAnchorReader(captureCurrentReturnAnchor);
   document.addEventListener("mousedown", handleGlobalReportMenuMouseDown);
   document.addEventListener("keydown", handleGlobalReportMenuKeydown);
+  containerRef.value?.addEventListener("load", handleDeferredMediaLoad, true);
+  containerRef.value?.addEventListener("wheel", stopAutoCenterOnUserScroll, { passive: true });
+  containerRef.value?.addEventListener("touchmove", stopAutoCenterOnUserScroll, { passive: true });
+  containerRef.value?.addEventListener("keydown", handleScrollKeyIntent);
   syncWindowToBottom();
   void nextTick(() => {
     scrollToBottom(true);
@@ -874,7 +1101,9 @@ onMounted(() => {
   }, 1000);
   if (containerRef.value && typeof ResizeObserver !== "undefined") {
     resizeObserver = new ResizeObserver(() => {
-      if (stickToBottom.value) {
+      if (autoCenterTargetId && Date.now() <= autoCenterUntil) {
+        maybeRecenterAfterDeferredLayout();
+      } else if (stickToBottom.value) {
         scrollToBottom(true);
       } else {
         updateScrollIndicators();
@@ -885,8 +1114,13 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  store.registerScrollAnchorReader(null);
   document.removeEventListener("mousedown", handleGlobalReportMenuMouseDown);
   document.removeEventListener("keydown", handleGlobalReportMenuKeydown);
+  containerRef.value?.removeEventListener("load", handleDeferredMediaLoad, true);
+  containerRef.value?.removeEventListener("wheel", stopAutoCenterOnUserScroll);
+  containerRef.value?.removeEventListener("touchmove", stopAutoCenterOnUserScroll);
+  containerRef.value?.removeEventListener("keydown", handleScrollKeyIntent);
   if (tickTimer !== null) window.clearInterval(tickTimer);
   if (scrollRafId !== null) window.cancelAnimationFrame(scrollRafId);
   if (hydrateRafId !== null) window.cancelAnimationFrame(hydrateRafId);
@@ -976,6 +1210,24 @@ onBeforeUnmount(() => {
           {{ t("common.done") }}
         </button>
       </div>
+    </div>
+
+    <div v-if="hasActiveReadingReturn" class="mf-pinned-bar" style="display: flex; align-items: center; justify-content: space-between; padding: 6px 12px">
+      <button
+        type="button"
+        class="mf-mini-btn primary"
+        @click="void handleRestoreReadingReturn()"
+      >
+        {{ t("outline.returnBanner") }}
+      </button>
+      <button
+        type="button"
+        class="mf-icon-btn"
+        :title="t('outline.returnDismissTitle')"
+        @click="store.dismissReadingReturnPosition()"
+      >
+        ✕
+      </button>
     </div>
 
     <div v-if="pinnedMessages.length > 0" class="mf-pinned-bar">
@@ -1868,6 +2120,15 @@ onBeforeUnmount(() => {
     <div v-if="store.activeCancelPhase === 'cancelled'" class="mf-cancelled-pill">
       {{ t("msg.cancelledBanner") }}
     </div>
+
+    <div v-if="hasNewerHidden" class="mf-load-older">
+      <button type="button" class="mf-mini-btn" @click="void loadNewerWindow()">
+        {{ t("msg.loadNewer") }}
+      </button>
+      <button type="button" class="mf-mini-btn primary" @click="void jumpToLatestWindow()">
+        {{ t("msg.jumpToLatest") }}
+      </button>
+    </div>
   </div>
 
   <!-- Right-side Scroll Rail (outside message content viewport) -->
@@ -1902,9 +2163,9 @@ onBeforeUnmount(() => {
     <button
       type="button"
       class="mf-rail-btn"
-      :disabled="stickToBottom || renderedMessages.length === 0"
+      :disabled="(stickToBottom && !hasNewerHidden) || renderedMessages.length === 0"
       :title="t('msg.scrollBottom')"
-      @click="scrollToBottom(true)"
+      @click="void handleJumpToBottom()"
     >
       ⤓
     </button>
