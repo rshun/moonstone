@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
+import TopicOutlinePopover from "@/components/TopicOutlinePopover.vue";
 import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { BotConfig, ProjectItem, ReasoningEffort } from "@/types/workbench";
@@ -33,6 +34,8 @@ const groupModelPickerOpen = ref(false);
 const groupModelPickerWrapRef = ref<HTMLElement | null>(null);
 const aiFilterOpen = ref(false);
 const aiFilterWrapRef = ref<HTMLElement | null>(null);
+const outlineOpen = ref(false);
+const outlineWrapRef = ref<HTMLElement | null>(null);
 const customModelInput = ref("");
 const refreshingModels = ref(false);
 const modelPickerError = ref<string | null>(null);
@@ -200,6 +203,7 @@ watch(
     modelPickerOpen.value = false;
     groupModelPickerOpen.value = false;
     aiFilterOpen.value = false;
+    outlineOpen.value = false;
   },
 );
 
@@ -257,6 +261,14 @@ function toggleAiFilterMenu(): void {
   aiFilterOpen.value = !aiFilterOpen.value;
   modelPickerOpen.value = false;
   groupModelPickerOpen.value = false;
+  outlineOpen.value = false;
+}
+
+function toggleOutlineMenu(): void {
+  outlineOpen.value = !outlineOpen.value;
+  modelPickerOpen.value = false;
+  groupModelPickerOpen.value = false;
+  aiFilterOpen.value = false;
 }
 
 async function applyModelChoice(nextModel: string, asBotGlobal = false): Promise<void> {
@@ -396,6 +408,12 @@ function handleOutsideClick(ev: MouseEvent): void {
     const el = aiFilterWrapRef.value;
     if (el && ev.target instanceof Node && !el.contains(ev.target)) {
       aiFilterOpen.value = false;
+    }
+  }
+  if (outlineOpen.value) {
+    const el = outlineWrapRef.value;
+    if (el && ev.target instanceof Node && !el.contains(ev.target)) {
+      outlineOpen.value = false;
     }
   }
 }
@@ -918,6 +936,23 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
+      </div>
+
+      <div v-if="store.activeTarget" ref="outlineWrapRef" class="mf-ai-filter-header-wrap" style="position: relative">
+        <button
+          type="button"
+          class="mf-header-btn"
+          :class="{ active: outlineOpen }"
+          :title="t('outline.btnTitle')"
+          @click="toggleOutlineMenu"
+        >
+          {{
+            store.activeChatOutline.length > 0
+              ? t("outline.btnCount", { count: store.activeChatOutline.length })
+              : t("outline.btn")
+          }}
+        </button>
+        <TopicOutlinePopover :open="outlineOpen" @close="outlineOpen = false" />
       </div>
 
       <button

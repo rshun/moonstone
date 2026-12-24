@@ -114,6 +114,7 @@ export async function requestApiChat(
   enableMcp?: boolean,
   isCurrent?: () => boolean,
   authorizedWriteDirs?: string[],
+  pinnedGitSummary?: string | null,
 ): Promise<ApiChatResult> {
   if (!isTauriRuntime() || !onChunk) {
     return tauriInvoke<ApiChatResult>("api_chat", {
@@ -122,6 +123,7 @@ export async function requestApiChat(
       requestId,
       workDir: workDir || null,
       authorizedWriteDirs: authorizedWriteDirs ?? null,
+      pinnedGitSummary: pinnedGitSummary ?? null,
       enableMcp: Boolean(enableMcp),
     }, isCurrent);
   }
@@ -141,6 +143,7 @@ export async function requestApiChat(
       requestId,
       workDir: workDir || null,
       authorizedWriteDirs: authorizedWriteDirs ?? null,
+      pinnedGitSummary: pinnedGitSummary ?? null,
       enableMcp: Boolean(enableMcp),
     }, isCurrent);
   } finally {
@@ -194,6 +197,9 @@ export async function listSkillsNative(workDir?: string): Promise<SkillSummary[]
 }
 
 export async function readSkillNative(name: string, workDir?: string): Promise<SkillContent> {
+  if (mockSkillsForTests && name in mockSkillsForTests) {
+    return { ...mockSkillsForTests[name] };
+  }
   if (!isTauriRuntime()) {
     throw new Error(msgText("readingSkillsRequiresMoonstoneDesktop"));
   }
@@ -263,6 +269,15 @@ export async function readProjectFileNative(
   workDir: string,
   relPath: string,
 ): Promise<ProjectFileContent> {
+  const mockKey = `${workDir.trim()}::${relPath.trim()}`;
+  if (mockProjectFilesForTests) {
+    if (mockKey in mockProjectFilesForTests) {
+      return { ...mockProjectFilesForTests[mockKey] };
+    }
+    if (relPath.trim() in mockProjectFilesForTests) {
+      return { ...mockProjectFilesForTests[relPath.trim()] };
+    }
+  }
   if (!isTauriRuntime()) {
     throw new Error(msgText("readingProjectFilesRequiresMoonstoneDesktop"));
   }
@@ -276,6 +291,43 @@ export async function getGitBranchNative(workDir: string): Promise<string | null
   try {
     const branch = await tauriInvoke<string | null>("get_git_branch", { workDir: workDir.trim() });
     return typeof branch === "string" && branch.trim() ? branch.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+let mockReadonlyGitSummaryForTests: Record<string, string | null> | null = null;
+let mockSkillsForTests: Record<string, SkillContent> | null = null;
+let mockProjectFilesForTests: Record<string, ProjectFileContent> | null = null;
+
+export function setNativePreviewMocksForTests(mocks: {
+  gitHeadSummaries?: Record<string, string | null> | null;
+  skills?: Record<string, SkillContent> | null;
+  projectFiles?: Record<string, ProjectFileContent> | null;
+} | null): void {
+  if (!mocks) {
+    mockReadonlyGitSummaryForTests = null;
+    mockSkillsForTests = null;
+    mockProjectFilesForTests = null;
+    return;
+  }
+  mockReadonlyGitSummaryForTests = mocks.gitHeadSummaries ?? null;
+  mockSkillsForTests = mocks.skills ?? null;
+  mockProjectFilesForTests = mocks.projectFiles ?? null;
+}
+
+export async function getReadonlyGitHeadSummaryNative(workDir: string): Promise<string | null> {
+  const clean = (workDir || "").trim();
+  if (!clean) return null;
+  if (mockReadonlyGitSummaryForTests && clean in mockReadonlyGitSummaryForTests) {
+    return mockReadonlyGitSummaryForTests[clean] ?? null;
+  }
+  if (!isTauriRuntime()) return null;
+  try {
+    const res = await tauriInvoke<string | null>("get_readonly_git_head_summary", {
+      workDir: clean,
+    });
+    return typeof res === "string" && res.length > 0 ? res : null;
   } catch {
     return null;
   }

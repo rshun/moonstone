@@ -496,6 +496,8 @@ export interface ChatMessage {
   excludeFromContext?: boolean;
   summary?: string;
   summaryMode?: "meeting_report" | "compact";
+  summarySourceIds?: string[];
+  summaryEdited?: boolean;
   useAsContextAnchor?: boolean;
   compactedCount?: number;
   compactedByBotId?: string;
@@ -570,10 +572,35 @@ export interface ChatOutlineNode {
 export interface ReadingReturnPosition {
   chatId: string;
   anchorMessageId: string | null;
+  anchorOffsetPx?: number;
+  anchorCreatedAt?: string;
+  fallbackMessageIds?: string[];
   scrollTop: number;
   aiFilterBotIds: string[];
   aiFilterIncludeUser: boolean;
   aiFilterOnlyReports: boolean;
+  compareViewActive?: boolean;
+}
+
+export interface PendingLocateViewSwitch {
+  chatId: string;
+  messageId: string;
+  hiddenByFilter: boolean;
+  hiddenByCompareView: boolean;
+  onConfirm: () => Promise<void>;
+  onCancel?: () => void;
+}
+
+export interface TurnBotExclusionState {
+  excludeProjectBg?: boolean;
+  excludeAnchorReport?: boolean;
+  /** P-03 / R-16: Scoped to THIS turn and THIS recipient Bot only when retaining an unverified/edited report. */
+  confirmedRetainReportIds?: string[];
+  excludeReplyQuote?: boolean;
+  excludedMessageIds?: string[];
+  excludedAttachmentIds?: string[];
+  excludedSkillNames?: string[];
+  presetMode?: "default" | "only_current" | "exclude_peers";
 }
 
 export interface ChatExportTopicManifest {

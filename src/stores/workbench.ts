@@ -1,6 +1,6 @@
 import { msgText, ProjectFileMissing, diagnostic } from "../i18n/messages.ts";
 import { defineStore } from "pinia";
-import { computed, reactive, ref } from "vue";
+import { computed, reactive, ref, shallowRef } from "vue";
 import {
   buildAttachmentTextBlock,
   buildSkillSystemSection,
@@ -10,6 +10,7 @@ import {
   computeAutoZoom,
   displayBotModelLabel,
   extractAtFileMentions,
+  filterChatMessagesByBots,
   isDirect,
   isDirectModelDefault,
   isSupportedImageFile,
@@ -47,6 +48,21 @@ import {
   type ContextPlanResult,
   type DraftComposerContextInput,
 } from "@/services/contextPipeline";
+import {
+  applyTurnExclusionPreset,
+  buildBotSendSnapshot,
+  buildSendSnapshotBundle,
+  createSharedPreviewMaterials,
+  createSingleUseSnapshotApproval,
+  formatBotSnapshotForClipboard,
+  normalizeBotExclusions,
+  type BotPreviewTargetSpec,
+  type BotSendSnapshot,
+  type PreviewSourceItem,
+  type SendSnapshotBundle,
+  type SingleUseSnapshotApproval,
+  type SnapshotDriftReason,
+} from "@/services/contextPreview";
 import { buildJudgeVerdictPrompt } from "@/services/compare";
 import {
   acknowledgeSyncOutbox,
@@ -149,6 +165,7 @@ import type {
   McpSourceEntry,
   MultiBotDispatchMode,
   PeerReplyContextPolicy,
+  PendingLocateViewSwitch,
   PersistedWorkbenchState,
   ProjectFileEntry,
   ProjectItem,
@@ -164,6 +181,7 @@ import type {
   SyncDeviceState,
   SyncOpRecord,
   ThemeMode,
+  TurnBotExclusionState,
   UiLocale,
   UiZoomMode,
   UsageUnitPrice,
@@ -192,9 +210,11 @@ import {
   getAppVersionNative,
   getBotCursor,
   getExtensionsConfigNative,
+  getGitBranchNative,
   getGitContextNative,
   getLocalDeviceInfoNative,
   getProjectWriteLocks,
+  getReadonlyGitHeadSummaryNative,
   getWindowZoomMetrics,
   hasSyncPassphraseNative,
   isTauriRuntime,
@@ -405,16 +425,19 @@ interface ConfirmedDispatch {
   images: ApiImageInput[];
   cards: AttachmentMeta[];
   textBlocks: string[];
+  snapshotApproval?: SingleUseSnapshotApproval;
 }
 
 export interface PendingExternalSend {
   dispatch?: ConfirmedDispatch;
+  snapshotBundle?: SendSnapshotBundle;
   chatId: string;
   isGroup: boolean;
   rawText: string;
   stagedFiles: File[];
   stagedProjectFiles?: ProjectFileEntry[];
   activeSkillNames?: string[];
+  turnExclusionsByBotId?: Record<string, TurnBotExclusionState>;
   forceLockOverride: boolean;
   explicitTargetBotIds?: string[];
   dispatchMode?: MultiBotDispatchMode;
@@ -525,6 +548,23 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     onSwitchReadOnly?: () => Promise<void>;
     onReauthorize?: (nextWriteDirs: string[]) => Promise<void>;
   } | null>(null);
+  const pendingLocateViewSwitch = ref<PendingLocateViewSwitch | null>(null);
+  const turnBotExclusionsByChat = reactive<Record<string, Record<string, TurnBotExclusionState>>>({});
+  const activeSendPreviewBundle = shallowRef<SendSnapshotBundle | null>(null);
+  let activeSendPreviewSpecs: BotPreviewTargetSpec[] = [];
+  let activeScrollAnchorReader:
+    | (() => {
+        anchorMessageId: string | null;
+        anchorOffsetPx?: number;
+        anchorCreatedAt?: string;
+        fallbackMessageIds?: string[];
+        scrollTop: number;
+      })
+    | null = null;
+
+  function registerScrollAnchorReader(reader: typeof activeScrollAnchorReader): void {
+    activeScrollAnchorReader = reader;
+  }
   const chatSystemPrompts = reactive<Record<string, string>>({});
   const includeProjectBgByChat = reactive<Record<string, boolean>>({});
   const shareGroupContextByChat = reactive<Record<string, boolean>>({});
@@ -1668,51 +1708,272 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function locateMessageInChat(
     chatId: string,
     messageId: string,
-    returnAnchor?: { anchorMessageId: string | null; scrollTop: number },
-  ): Promise<"in_window" | "loaded_around" | "not_found" | "error"> {
+    returnAnchor?: {
+      anchorMessageId: string | null;
+      anchorOffsetPx?: number;
+      anchorCreatedAt?: string;
+      fallbackMessageIds?: string[];
+      scrollTop: number;
+    },
+    opts?: { bypassViewCheck?: boolean },
+  ): Promise<"in_window" | "loaded_around" | "not_found" | "error" | "prompt_view_switch"> {
     const cleanId = messageId.trim();
     if (!chatId || !cleanId) return "not_found";
-    if (returnAnchor) {
-      readingReturnByChat[chatId] = {
+    const effectiveReturnAnchor =
+      returnAnchor ??
+      (chatId === activeChatId.value && activeScrollAnchorReader
+        ? activeScrollAnchorReader()
+        : undefined);
+
+    const existingInWindow = (messagesByChat[chatId] || []).find(
+      (m) => m.id === cleanId && !m.deletedAt,
+    );
+    let locatedOutcome: Awaited<ReturnType<typeof locateChatMessageWindow>> | null = null;
+    let targetMsg: ChatMessage | undefined = existingInWindow;
+
+    if (!targetMsg) {
+      locatedOutcome = await locateChatMessageWindow(
         chatId,
-        anchorMessageId: returnAnchor.anchorMessageId,
-        scrollTop: returnAnchor.scrollTop,
-        aiFilterBotIds: [...aiFilterBotIds.value],
-        aiFilterIncludeUser: aiFilterIncludeUser.value,
-        aiFilterOnlyReports: aiFilterOnlyReports.value,
-      };
+        cleanId,
+        LOCATE_WINDOW_RADIUS,
+        LOCATE_WINDOW_RADIUS,
+      );
+      if (locatedOutcome.status === "not_found") {
+        showToast(msgText("targetMessageNotFoundOrDeleted"));
+        return "not_found";
+      }
+      if (locatedOutcome.status === "error") {
+        showToast(locatedOutcome.error);
+        return "error";
+      }
+      if (locatedOutcome.status === "loaded_around") {
+        targetMsg = locatedOutcome.page.messages.find((m) => m.id === cleanId && !m.deletedAt);
+      }
+      if (!targetMsg) {
+        showToast(msgText("targetMessageNotFoundOrDeleted"));
+        return "not_found";
+      }
     }
 
-    const inWindow = (messagesByChat[chatId] || []).some((m) => m.id === cleanId && !m.deletedAt);
-    if (inWindow) {
+    const buildSavedReturnPosition = (): ReadingReturnPosition => ({
+      chatId,
+      anchorMessageId: effectiveReturnAnchor?.anchorMessageId ?? null,
+      anchorOffsetPx: effectiveReturnAnchor?.anchorOffsetPx ?? 0,
+      anchorCreatedAt: effectiveReturnAnchor?.anchorCreatedAt,
+      fallbackMessageIds: effectiveReturnAnchor?.fallbackMessageIds
+        ? [...effectiveReturnAnchor.fallbackMessageIds]
+        : undefined,
+      scrollTop: effectiveReturnAnchor?.scrollTop ?? 0,
+      aiFilterBotIds: [...aiFilterBotIds.value],
+      aiFilterIncludeUser: aiFilterIncludeUser.value,
+      aiFilterOnlyReports: aiFilterOnlyReports.value,
+      compareViewActive: isCompareViewActive(chatId),
+    });
+
+    if (!opts?.bypassViewCheck && chatId === activeChatId.value) {
+      const hasActiveFilter = aiFilterOnlyReports.value || aiFilterBotIds.value.length > 0;
+      const hiddenByFilter =
+        hasActiveFilter &&
+        filterChatMessagesByBots([targetMsg], aiFilterBotIds.value, {
+          includeUser: aiFilterIncludeUser.value,
+          onlyReports: aiFilterOnlyReports.value,
+        }).length === 0;
+      const hiddenByCompareView =
+        isCompareViewActive(chatId) && targetMsg.kind !== "context_divider";
+
+      if (hiddenByFilter || hiddenByCompareView) {
+        const savedReturn = effectiveReturnAnchor
+          ? buildSavedReturnPosition()
+          : readingReturnByChat[chatId] ?? buildSavedReturnPosition();
+        pendingLocateViewSwitch.value = {
+          chatId,
+          messageId: cleanId,
+          hiddenByFilter,
+          hiddenByCompareView,
+          onConfirm: async () => {
+            pendingLocateViewSwitch.value = null;
+            readingReturnByChat[chatId] = savedReturn;
+            if (hiddenByFilter) {
+              aiFilterBotIds.value = [];
+              aiFilterIncludeUser.value = false;
+              aiFilterOnlyReports.value = false;
+            }
+            if (hiddenByCompareView) {
+              compareViewByChat[chatId] = false;
+            }
+            if (locatedOutcome && locatedOutcome.status === "loaded_around") {
+              decorateLoadedMessages(locatedOutcome.page.messages);
+              const curState = chatWindowStates[chatId] || createEmptyChatWindowState();
+              const merged = mergeLocatedPageIntoWindow(
+                messagesByChat[chatId] || [],
+                curState,
+                locatedOutcome.page,
+              );
+              messagesByChat[chatId] = merged.messages;
+              chatWindowStates[chatId] = merged.state;
+            }
+            triggerMessageHighlight(cleanId);
+          },
+          onCancel: () => {
+            pendingLocateViewSwitch.value = null;
+          },
+        };
+        return "prompt_view_switch";
+      }
+    }
+
+    if (effectiveReturnAnchor) {
+      readingReturnByChat[chatId] = buildSavedReturnPosition();
+    }
+
+    if (existingInWindow) {
       triggerMessageHighlight(cleanId);
       return "in_window";
     }
 
-    const res = await locateChatMessageWindow(
-      chatId,
-      cleanId,
-      LOCATE_WINDOW_RADIUS,
-      LOCATE_WINDOW_RADIUS,
-    );
-    if (res.status === "not_found") {
-      showToast(msgText("targetMessageNotFoundOrDeleted"));
-      return "not_found";
-    }
-    if (res.status === "error") {
-      showToast(res.error);
-      return "error";
-    }
-    if (res.status === "loaded_around") {
-      decorateLoadedMessages(res.page.messages);
+    if (locatedOutcome && locatedOutcome.status === "loaded_around") {
+      decorateLoadedMessages(locatedOutcome.page.messages);
       const curState = chatWindowStates[chatId] || createEmptyChatWindowState();
-      const merged = mergeLocatedPageIntoWindow(messagesByChat[chatId] || [], curState, res.page);
+      const merged = mergeLocatedPageIntoWindow(
+        messagesByChat[chatId] || [],
+        curState,
+        locatedOutcome.page,
+      );
       messagesByChat[chatId] = merged.messages;
       chatWindowStates[chatId] = merged.state;
       triggerMessageHighlight(cleanId);
       return "loaded_around";
     }
     return "in_window";
+  }
+
+  async function confirmPendingLocateViewSwitch(): Promise<void> {
+    const pending = pendingLocateViewSwitch.value;
+    if (!pending) return;
+    await pending.onConfirm();
+  }
+
+  function cancelPendingLocateViewSwitch(): void {
+    const pending = pendingLocateViewSwitch.value;
+    if (!pending) return;
+    if (pending.onCancel) {
+      pending.onCancel();
+    } else {
+      pendingLocateViewSwitch.value = null;
+    }
+  }
+
+  function dismissReadingReturnPosition(chatId?: string): void {
+    const cid = chatId || activeChatId.value;
+    if (!cid) return;
+    readingReturnByChat[cid] = null;
+  }
+
+  async function restoreReadingReturnPosition(chatId?: string): Promise<{
+    status: "restored" | "nearest_fallback" | "none";
+    anchorMessageId: string | null;
+    anchorOffsetPx: number;
+    scrollTop: number;
+  }> {
+    const cid = chatId || activeChatId.value;
+    if (!cid) {
+      return { status: "none", anchorMessageId: null, anchorOffsetPx: 0, scrollTop: 0 };
+    }
+    const saved = readingReturnByChat[cid];
+    if (!saved) {
+      return { status: "none", anchorMessageId: null, anchorOffsetPx: 0, scrollTop: 0 };
+    }
+    readingReturnByChat[cid] = null;
+
+    aiFilterBotIds.value = [...saved.aiFilterBotIds];
+    aiFilterIncludeUser.value = saved.aiFilterIncludeUser;
+    aiFilterOnlyReports.value = saved.aiFilterOnlyReports;
+    if (typeof saved.compareViewActive === "boolean") {
+      compareViewByChat[cid] = saved.compareViewActive;
+    }
+
+    if (!saved.anchorMessageId) {
+      return {
+        status: "restored",
+        anchorMessageId: null,
+        anchorOffsetPx: saved.anchorOffsetPx ?? 0,
+        scrollTop: saved.scrollTop,
+      };
+    }
+
+    const ensureLoadedById = async (targetId: string): Promise<boolean> => {
+      if ((messagesByChat[cid] || []).some((m) => m.id === targetId && !m.deletedAt)) {
+        return true;
+      }
+      const loc = await locateChatMessageWindow(
+        cid,
+        targetId,
+        LOCATE_WINDOW_RADIUS,
+        LOCATE_WINDOW_RADIUS,
+      );
+      if (loc.status === "loaded_around") {
+        decorateLoadedMessages(loc.page.messages);
+        const curState = chatWindowStates[cid] || createEmptyChatWindowState();
+        const merged = mergeLocatedPageIntoWindow(messagesByChat[cid] || [], curState, loc.page);
+        messagesByChat[cid] = merged.messages;
+        chatWindowStates[cid] = merged.state;
+        return true;
+      }
+      return false;
+    };
+
+    if (await ensureLoadedById(saved.anchorMessageId)) {
+      return {
+        status: "restored",
+        anchorMessageId: saved.anchorMessageId,
+        anchorOffsetPx: saved.anchorOffsetPx ?? 0,
+        scrollTop: saved.scrollTop,
+      };
+    }
+
+    // P-09: Original anchor was deleted; locate nearest surviving message and notify user
+    let nearestId: string | null = null;
+    for (const candidateId of saved.fallbackMessageIds ?? []) {
+      if (candidateId && candidateId !== saved.anchorMessageId && (await ensureLoadedById(candidateId))) {
+        nearestId = candidateId;
+        break;
+      }
+    }
+    if (!nearestId && saved.anchorCreatedAt) {
+      const beforePage = await queryChatMessagesPage(cid, {
+        mode: "before",
+        limit: 1,
+        cursor: { createdAt: saved.anchorCreatedAt, id: saved.anchorMessageId },
+      });
+      if (beforePage.messages.length > 0 && (await ensureLoadedById(beforePage.messages[0].id))) {
+        nearestId = beforePage.messages[0].id;
+      } else {
+        const afterPage = await queryChatMessagesPage(cid, {
+          mode: "after",
+          limit: 1,
+          cursor: { createdAt: saved.anchorCreatedAt, id: saved.anchorMessageId },
+        });
+        if (afterPage.messages.length > 0 && (await ensureLoadedById(afterPage.messages[0].id))) {
+          nearestId = afterPage.messages[0].id;
+        }
+      }
+    }
+    if (!nearestId) {
+      const curVisible = (messagesByChat[cid] || []).filter((m) => !m.deletedAt);
+      if (curVisible.length > 0) {
+        nearestId = curVisible[curVisible.length - 1].id;
+      }
+    }
+    showToast(msgText("returnAnchorDeletedNearestLocated"));
+    if (nearestId) {
+      triggerMessageHighlight(nearestId);
+    }
+    return {
+      status: "nearest_fallback",
+      anchorMessageId: nearestId,
+      anchorOffsetPx: 0,
+      scrollTop: saved.scrollTop,
+    };
   }
 
   function enterMessageSelectMode(initialMsgId?: string): void {
@@ -1956,16 +2217,23 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   async function navigateToChatId(chatId: string, highlightMsgId?: string): Promise<void> {
     const req = requirements.value.find((r) => r.chatId === chatId);
-    if (req) {
-      await selectRequirement(req.id);
-    } else if (chatId.startsWith("dm:")) {
-      const botId = chatId.slice(3);
-      if (bots.value.some((b) => b.id === botId)) {
-        await selectDM(botId);
+    const sameChat = activeChatId.value === chatId;
+    const preJumpAnchor =
+      sameChat && highlightMsgId && activeScrollAnchorReader
+        ? activeScrollAnchorReader()
+        : undefined;
+    if (!sameChat) {
+      if (req) {
+        await selectRequirement(req.id);
+      } else if (chatId.startsWith("dm:")) {
+        const botId = chatId.slice(3);
+        if (bots.value.some((b) => b.id === botId)) {
+          await selectDM(botId);
+        }
       }
     }
     if (highlightMsgId) {
-      await locateMessageInChat(chatId, highlightMsgId);
+      await locateMessageInChat(chatId, highlightMsgId, preJumpAnchor);
     }
   }
 
@@ -2636,12 +2904,498 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
   }
 
+  function formatDriftReasonsLabel(reasons: readonly SnapshotDriftReason[]): string {
+    const map: Record<SnapshotDriftReason, string> = {
+      history_changed: msgText("driftReasonHistory"),
+      attachment_changed: msgText("driftReasonAttachment"),
+      project_file_changed: msgText("driftReasonProjectFile"),
+      skill_changed: msgText("driftReasonSkill"),
+      git_summary_changed: msgText("driftReasonGitSummary"),
+      target_or_config_changed: msgText("driftReasonTargetConfig"),
+      payload_changed: msgText("driftReasonPayload"),
+    };
+    return reasons.map((r) => map[r] || r).join(", ");
+  }
+
+  function getTurnBotExclusions(chatId: string, botId: string): TurnBotExclusionState {
+    if (!chatId || !botId) return normalizeBotExclusions();
+    const byBot = turnBotExclusionsByChat[chatId];
+    return normalizeBotExclusions(byBot?.[botId]);
+  }
+
+  function rebuildSingleBotInActivePreview(chatId: string, botId: string): void {
+    const cur = activeSendPreviewBundle.value;
+    if (!cur || cur.shared.chatId !== chatId) return;
+    const spec = activeSendPreviewSpecs.find((s) => s.bot.id === botId);
+    if (!spec) return;
+    const nextSnap = buildBotSendSnapshot(
+      cur.shared,
+      spec,
+      turnBotExclusionsByChat[chatId]?.[botId],
+    );
+    activeSendPreviewBundle.value = Object.freeze({
+      ...cur,
+      byBotId: Object.freeze({
+        ...cur.byBotId,
+        [botId]: nextSnap,
+      }),
+    });
+  }
+
+  function updateTurnBotExclusions(
+    chatId: string,
+    botId: string,
+    next: TurnBotExclusionState,
+  ): void {
+    if (!chatId || !botId) return;
+    if (!turnBotExclusionsByChat[chatId]) {
+      turnBotExclusionsByChat[chatId] = {};
+    }
+    turnBotExclusionsByChat[chatId][botId] = normalizeBotExclusions(next);
+    rebuildSingleBotInActivePreview(chatId, botId);
+  }
+
+  function applyTurnBotExclusionPreset(
+    chatId: string,
+    botId: string,
+    preset: "default" | "only_current" | "exclude_peers",
+  ): void {
+    if (!chatId || !botId) return;
+    const curBundle = activeSendPreviewBundle.value;
+    if (curBundle && curBundle.shared.chatId === chatId) {
+      const next = applyTurnExclusionPreset(
+        preset,
+        curBundle.shared,
+        botId,
+        turnBotExclusionsByChat[chatId]?.[botId],
+      );
+      updateTurnBotExclusions(chatId, botId, next);
+      return;
+    }
+    const history = getContextSourceMessagesSync(chatId);
+    const tempShared = createSharedPreviewMaterials({
+      chatId,
+      isPrivate: chatId.startsWith("dm:"),
+      isTopicChat: !chatId.startsWith("dm:"),
+      rawUserText: "",
+      projectBgEnabled: isChatProjectBackgroundEnabled(chatId),
+      shareGroupContext: isGroupContextShared(chatId),
+      peerPolicy: getEffectivePeerReplyPolicy(chatId),
+      budgetPreset: contextBudgetPreset.value,
+      dispatchMode: multiBotDispatchMode.value,
+      history,
+    });
+    const next = applyTurnExclusionPreset(
+      preset,
+      tempShared,
+      botId,
+      turnBotExclusionsByChat[chatId]?.[botId],
+    );
+    updateTurnBotExclusions(chatId, botId, next);
+  }
+
+  function toggleTurnBotSourceItem(
+    chatId: string,
+    botId: string,
+    item: PreviewSourceItem,
+  ): void {
+    if (!chatId || !botId || !item.canToggle || !item.toggleTarget) return;
+    const cur = getTurnBotExclusions(chatId, botId);
+    const t = item.toggleTarget;
+    if (t.type === "project_bg") {
+      cur.excludeProjectBg = !cur.excludeProjectBg;
+    } else if (t.type === "anchor_report") {
+      cur.excludeAnchorReport = !cur.excludeAnchorReport;
+    } else if (t.type === "reply_quote") {
+      cur.excludeReplyQuote = !cur.excludeReplyQuote;
+    } else if (t.type === "message") {
+      const set = new Set(cur.excludedMessageIds ?? []);
+      if (set.has(t.messageId)) set.delete(t.messageId);
+      else set.add(t.messageId);
+      cur.excludedMessageIds = Array.from(set);
+    } else if (t.type === "attachment") {
+      const set = new Set(cur.excludedAttachmentIds ?? []);
+      if (set.has(t.attachmentId)) set.delete(t.attachmentId);
+      else set.add(t.attachmentId);
+      cur.excludedAttachmentIds = Array.from(set);
+    } else if (t.type === "skill") {
+      const set = new Set(cur.excludedSkillNames ?? []);
+      if (set.has(t.skillName)) set.delete(t.skillName);
+      else set.add(t.skillName);
+      cur.excludedSkillNames = Array.from(set);
+    }
+    updateTurnBotExclusions(chatId, botId, cur);
+  }
+
+  function setTurnBotRetainUnverifiedReport(
+    chatId: string,
+    botId: string,
+    reportId: string,
+    retain: boolean,
+  ): void {
+    if (!chatId || !botId || !reportId) return;
+    const cur = getTurnBotExclusions(chatId, botId);
+    const set = new Set(cur.confirmedRetainReportIds ?? []);
+    if (retain) {
+      set.add(reportId);
+      cur.excludeAnchorReport = false;
+    } else {
+      set.delete(reportId);
+    }
+    cur.confirmedRetainReportIds = Array.from(set);
+    updateTurnBotExclusions(chatId, botId, cur);
+  }
+
+  function clearTurnBotExclusionsForChat(chatId: string): void {
+    if (!chatId) return;
+    delete turnBotExclusionsByChat[chatId];
+  }
+
+  function disposeSendPreviewSession(): void {
+    activeSendPreviewBundle.value = null;
+    activeSendPreviewSpecs = [];
+  }
+
+  async function buildSendSnapshotForDispatch(params: {
+    chatId?: string;
+    rawText: string;
+    stagedFiles?: File[];
+    stagedProjectFiles?: ProjectFileEntry[];
+    activeSkillNames?: string[];
+    explicitTargetBotIds?: string[];
+    targetBotsOverride?: BotConfig[];
+    dispatchMode?: MultiBotDispatchMode;
+    overridePeerPolicy?: PeerReplyContextPolicy;
+    replyQuoteOverride?: ReplyQuote;
+    exclusionsByBotId?: Readonly<Record<string, TurnBotExclusionState>>;
+    forPreview?: boolean;
+  }): Promise<SendSnapshotBundle | null> {
+    const cid = params.chatId || activeChatId.value;
+    if (!cid) return null;
+    const privateChat = cid.startsWith("dm:");
+    const req = requirements.value.find((r) => r.chatId === cid);
+    const proj = req ? projects.value.find((p) => p.id === req.projectId) ?? null : null;
+    const workDir = proj?.workDir?.trim() || "";
+    const text = (params.rawText || "").trim();
+
+    let resolvedTargets: BotConfig[] = [];
+    if (params.targetBotsOverride && params.targetBotsOverride.length > 0) {
+      resolvedTargets = [...params.targetBotsOverride];
+    } else {
+      const candidates = cid === activeChatId.value
+        ? chatBots.value
+        : privateChat
+          ? bots.value.filter((b) => dmChatId(b.id) === cid)
+          : (() => {
+              const gid = resolveGroupIdForChat(cid);
+              const grp = groups.value.find((g) => g.id === gid);
+              return grp ? bots.value.filter((b) => grp.botIds.includes(b.id)) : [];
+            })();
+      const explicitIds =
+        !privateChat && params.explicitTargetBotIds && params.explicitTargetBotIds.length > 0
+          ? params.explicitTargetBotIds
+          : undefined;
+      if (explicitIds) {
+        resolvedTargets = resolveOrderedTargetBots(candidates, explicitIds);
+      } else {
+        const mentions = extractMentions(text);
+        const mentionedApi = candidates.filter(
+          (b) => b.api && (privateChat || mentionsApi(text, b.api.handle)),
+        );
+        const mentionedLocal = candidates.filter(
+          (b) =>
+            !b.api &&
+            ensureRuntime(b.id).status === "online" &&
+            (!mentionedApi.length ||
+              mentions.includes((ensureRuntime(b.id).botHandle || b.name).toLowerCase())),
+        );
+        const matched = [...mentionedLocal, ...mentionedApi];
+        resolvedTargets =
+          matched.length > 0 ? matched : params.forPreview ? [...candidates] : [];
+      }
+    }
+    if (resolvedTargets.length === 0) return null;
+
+    const history = await getAuthoritativeChatMessages(cid);
+
+    // Collect shared attachments once across all target Bots (R-30)
+    const attachments: Array<{
+      id: string;
+      source: "staged_file" | "project_file";
+      label: string;
+      relPath?: string;
+      mime: string;
+      size: number;
+      isImage: boolean;
+      textContent?: string;
+      imageInput?: ApiImageInput;
+    }> = [];
+    const seenLabels = new Set<string>();
+    const seenContents = new Set<string>();
+    const seenImageKeys = new Set<string>();
+
+    const incomingFiles = params.stagedFiles ?? [];
+    for (let idx = 0; idx < incomingFiles.length; idx += 1) {
+      const f = incomingFiles[idx];
+      if (isSupportedImageFile(f.type)) {
+        if (f.size > 4 * 1024 * 1024) continue;
+        const { base64 } = await readFileAsDataUrl(f);
+        const imgKey = `${base64.length}:${base64.slice(0, 64)}:${base64.slice(-64)}`;
+        if (seenImageKeys.has(imgKey)) continue;
+        seenImageKeys.add(imgKey);
+        attachments.push({
+          id: `staged:${idx}:${f.name}`,
+          source: "staged_file",
+          label: f.name,
+          mime: f.type,
+          size: f.size,
+          isImage: true,
+          imageInput: { mime: f.type, dataBase64: base64, name: f.name },
+        });
+      } else if (isSupportedTextFile(f.name, f.type)) {
+        if (f.size > 128 * 1024) continue;
+        const content = await f.text();
+        const lKey = f.name.trim().toLowerCase();
+        if (seenLabels.has(lKey) || seenContents.has(content)) continue;
+        seenLabels.add(lKey);
+        seenContents.add(content);
+        attachments.push({
+          id: `staged:${idx}:${f.name}`,
+          source: "staged_file",
+          label: f.name,
+          mime: f.type || "text/plain",
+          size: f.size,
+          isImage: false,
+          textContent: content,
+        });
+      }
+    }
+
+    if (workDir) {
+      const knownHandles = resolvedTargets.map((b) =>
+        (b.api?.handle || ensureRuntime(b.id).botHandle || b.name).toLowerCase(),
+      );
+      const projCandidates: Array<{ relPath: string; explicit: boolean }> = [];
+      const seenCandKeys = new Set<string>();
+      for (const pf of params.stagedProjectFiles ?? []) {
+        const k = pf.relPath.trim().toLowerCase();
+        if (k && !seenCandKeys.has(k)) {
+          seenCandKeys.add(k);
+          projCandidates.push({ relPath: pf.relPath, explicit: true });
+        }
+      }
+      for (const rel of extractAtFileMentions(text, knownHandles)) {
+        const k = rel.trim().toLowerCase();
+        if (k && !seenCandKeys.has(k)) {
+          seenCandKeys.add(k);
+          projCandidates.push({ relPath: rel, explicit: false });
+        }
+      }
+      for (const cand of projCandidates) {
+        try {
+          const file = await readProjectFileNative(workDir, cand.relPath);
+          if (file.isImage && file.dataBase64) {
+            const imgKey = `${file.dataBase64.length}:${file.dataBase64.slice(0, 64)}:${file.dataBase64.slice(-64)}`;
+            if (seenImageKeys.has(imgKey)) continue;
+            seenImageKeys.add(imgKey);
+            attachments.push({
+              id: `proj:${file.relPath}`,
+              source: "project_file",
+              label: file.relPath,
+              relPath: file.relPath,
+              mime: file.mime,
+              size: file.size,
+              isImage: true,
+              imageInput: { mime: file.mime, dataBase64: file.dataBase64, name: file.relPath },
+            });
+          } else if (file.textContent != null) {
+            const relKey = file.relPath.trim().toLowerCase();
+            const nameKey = file.name.trim().toLowerCase();
+            if (
+              seenLabels.has(relKey) ||
+              seenLabels.has(nameKey) ||
+              seenContents.has(file.textContent)
+            ) {
+              continue;
+            }
+            seenLabels.add(relKey);
+            seenContents.add(file.textContent);
+            attachments.push({
+              id: `proj:${file.relPath}`,
+              source: "project_file",
+              label: file.relPath,
+              relPath: file.relPath,
+              mime: file.mime || "text/plain",
+              size: file.size,
+              isImage: false,
+              textContent: file.textContent,
+            });
+          }
+        } catch {
+          // Validation errors are surfaced during sendChatMessage preflight
+        }
+      }
+    }
+
+    // Load active Skills once across all target Bots
+    const activeSkillNames = Array.from(new Set(params.activeSkillNames ?? []));
+    const activeSkills: Array<{ name: string; scope: "project" | "global"; content: string }> = [];
+    for (const sName of activeSkillNames) {
+      try {
+        const loaded = await readSkillNative(sName, workDir || undefined);
+        if (loaded.content.trim()) {
+          activeSkills.push({
+            name: loaded.name,
+            scope: loaded.scope,
+            content: loaded.content,
+          });
+        }
+      } catch {
+        // Ignore unavailable skills in snapshot assembly
+      }
+    }
+
+    const needsReadonlyGitHead =
+      Boolean(workDir) &&
+      resolvedTargets.some(
+        (b) => b.api && isDirect(b.api.provider) && b.api.directMode !== "build",
+      );
+    const [readonlyGitHeadSummary, gitBranch] = workDir
+      ? await Promise.all([
+          needsReadonlyGitHead ? getReadonlyGitHeadSummaryNative(workDir) : Promise.resolve(null),
+          getGitBranchNative(workDir),
+        ])
+      : [null, null];
+
+    const autoIndexSkills = extensionsConfig.value.autoInjectSkillIndex
+      ? skills.value.filter((s) => s.enabled)
+      : [];
+
+    const effectiveMode: MultiBotDispatchMode =
+      !privateChat && resolvedTargets.length > 1
+        ? (params.dispatchMode ?? multiBotDispatchMode.value)
+        : "parallel";
+
+    const quote =
+      params.replyQuoteOverride !== undefined
+        ? params.replyQuoteOverride
+        : replyDraft.value
+          ? { ...replyDraft.value }
+          : undefined;
+
+    const shared = createSharedPreviewMaterials({
+      chatId: cid,
+      isPrivate: privateChat,
+      isTopicChat: Boolean(req),
+      rawUserText: text,
+      replyQuote: quote,
+      project: proj,
+      projectBgEnabled: isChatProjectBackgroundEnabled(cid),
+      shareGroupContext: isGroupContextShared(cid),
+      peerPolicy: params.overridePeerPolicy ?? getEffectivePeerReplyPolicy(cid),
+      budgetPreset: contextBudgetPreset.value,
+      dispatchMode: effectiveMode,
+      gitBranch,
+      readonlyGitHeadSummary,
+      autoIndexSkills,
+      activeSkills,
+      attachments,
+      history,
+    });
+
+    const chatGid = resolveGroupIdForChat(cid);
+    const specs: BotPreviewTargetSpec[] = resolvedTargets.map((bot, index) => {
+      const chatPrompt =
+        chatSystemPrompts[cid]?.trim() ||
+        (chatGid ? chatSystemPrompts[chatGid]?.trim() : "") ||
+        bot.api?.systemPrompt?.trim() ||
+        "";
+      const resolvedModel = bot.api ? resolveBotModelForChat(bot, cid, proj?.id) : null;
+      const resolvedEffort = bot.api ? resolveBotReasoningForChat(bot, cid) : { effort: undefined };
+      const resolvedModelId = bot.api
+        ? resolvedModel
+          ? resolvedModel.model
+          : isDirect(bot.api.provider) && isDirectModelDefault(bot.api.model)
+            ? ""
+            : bot.api.model.trim()
+        : bot.engine || "agent-bot";
+      const resolvedModelLabel = bot.api
+        ? resolvedModel
+          ? resolvedModel.displayLabel
+          : displayBotModelLabel(bot.api, uiLocale.value)
+        : bot.engine || "agent-bot";
+      const shouldEnableMcp = Boolean(
+        bot.api &&
+          !isDirect(bot.api.provider) &&
+          extensionsConfig.value.enableApiMcpTools &&
+          mcpServers.value.some((s) => s.enabled && !s.configError),
+      );
+      return {
+        bot,
+        chatSystemPrompt: chatPrompt,
+        resolvedModelId,
+        resolvedModelLabel,
+        resolvedReasoningEffort: resolvedEffort.effort,
+        shouldEnableMcp,
+        sequentialOrderIndex: index,
+        precedingSequentialBots: resolvedTargets
+          .slice(0, index)
+          .map((prev) => ({ id: prev.id, name: prev.name })),
+      };
+    });
+
+    const exclusionsMap =
+      params.exclusionsByBotId ?? turnBotExclusionsByChat[cid] ?? undefined;
+
+    if (params.forPreview) {
+      activeSendPreviewSpecs = specs;
+    }
+
+    return buildSendSnapshotBundle({
+      bundleId: createId("snap"),
+      shared,
+      targets: specs,
+      exclusionsByBotId: exclusionsMap,
+    });
+  }
+
+  async function openOrRefreshSendPreview(params: {
+    chatId?: string;
+    rawText: string;
+    stagedFiles?: File[];
+    stagedProjectFiles?: ProjectFileEntry[];
+    activeSkillNames?: string[];
+    explicitTargetBotIds?: string[];
+    dispatchMode?: MultiBotDispatchMode;
+    overridePeerPolicy?: PeerReplyContextPolicy;
+  }): Promise<SendSnapshotBundle | null> {
+    const bundle = await buildSendSnapshotForDispatch({
+      ...params,
+      forPreview: true,
+    });
+    activeSendPreviewBundle.value = bundle;
+    return bundle;
+  }
+
+  async function copyBotPreviewToClipboard(botId: string): Promise<boolean> {
+    const bundle = activeSendPreviewBundle.value;
+    const snap = bundle?.byBotId[botId];
+    if (!snap) return false;
+    const formatted = formatBotSnapshotForClipboard(snap);
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(formatted);
+    }
+    showToast(msgText("copiedBotPreviewToClipboard", snap.botName), 3800);
+    return true;
+  }
+
   type ApiTurnOptions = {
     latestImages?: ApiImageInput[];
     activeSkillNames?: string[];
     overridePeerPolicy?: PeerReplyContextPolicy;
     cutoffMessageId?: string;
     allowCutoffTargetWithoutRecipient?: boolean;
+    frozenSnapshot?: BotSendSnapshot;
   };
 
   async function prepareApiTurn(
@@ -2681,46 +3435,105 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     const activeSkillNames = Array.from(new Set(opts?.activeSkillNames ?? []));
     const activeSkillsLoaded: Array<{ name: string; content: string }> = [];
-    for (const sName of activeSkillNames) {
-      try {
-        const loaded = await readSkillNative(sName, projectWorkDir);
-        if (loaded.content.trim()) {
-          activeSkillsLoaded.push({ name: loaded.name, content: loaded.content });
+    if (!opts?.frozenSnapshot) {
+      for (const sName of activeSkillNames) {
+        try {
+          const loaded = await readSkillNative(sName, projectWorkDir);
+          if (loaded.content.trim()) {
+            activeSkillsLoaded.push({ name: loaded.name, content: loaded.content });
+          }
+        } catch {
+          // Skip unavailable skill cleanly without blocking chat
         }
-      } catch {
-        // Skip unavailable skill cleanly without blocking chat
       }
     }
-    const skillSystemSection = buildSkillSystemSection({
-      autoIndexSkills: enabledSkills,
-      activeSkills: activeSkillsLoaded,
-    });
-    const combinedSystemPrompt = [chatPrompt, skillSystemSection].filter(Boolean).join("\n\n");
+    const frozenSnap = opts?.frozenSnapshot;
+    const frozenExclusions = frozenSnap?.exclusions;
+    const effectiveSysPromptFromSnap = frozenSnap
+      ? frozenSnap.turns[0]?.role === "system"
+        ? frozenSnap.turns[0].content
+        : undefined
+      : undefined;
+    const skillSystemSection = frozenSnap
+      ? ""
+      : buildSkillSystemSection({
+          autoIndexSkills: enabledSkills,
+          activeSkills: activeSkillsLoaded,
+        });
+    const combinedSystemPrompt = frozenSnap
+      ? (effectiveSysPromptFromSnap ?? "")
+      : [chatPrompt, skillSystemSection].filter(Boolean).join("\n\n");
+    const effectiveProjBg = frozenExclusions?.excludeProjectBg ? "" : projectBackground;
+    const effectiveImages = frozenSnap
+      ? (frozenSnap.includedImages.length > 0 ? [...frozenSnap.includedImages] : undefined)
+      : opts?.latestImages;
+
+    const applyPerBotUserPromptOverride = (rows: readonly ChatMessage[]): ChatMessage[] => {
+      if (!frozenSnap || !opts?.cutoffMessageId) return [...rows];
+      return rows.map((m) =>
+        m.id === opts.cutoffMessageId
+          ? {
+              ...m,
+              text: frozenSnap.combinedUserTextForLocalBot,
+              ...(frozenExclusions?.excludeReplyQuote ? { replyTo: undefined } : {}),
+            }
+          : m,
+      );
+    };
 
     const planOpts = {
-      systemPrompt: combinedSystemPrompt || undefined,
-      projectBackground: projectBackground || undefined,
-      latestImages: opts?.latestImages,
+      systemPrompt: frozenSnap ? undefined : (combinedSystemPrompt || undefined),
+      projectBackground: frozenSnap ? undefined : (effectiveProjBg || undefined),
+      latestImages: effectiveImages,
       shareGroupContext,
       isPrivate: chatId.startsWith("dm:"),
       peerPolicy,
       budgetPreset,
       cutoffMessageId: opts?.cutoffMessageId,
       allowCutoffTargetWithoutRecipient: opts?.allowCutoffTargetWithoutRecipient,
+      tempExcludedMessageIds: frozenExclusions?.excludedMessageIds,
+      excludeAnchorReport: frozenExclusions?.excludeAnchorReport,
+      confirmedRetainReportIds: frozenExclusions?.confirmedRetainReportIds,
+      excludeReplyQuote: frozenExclusions?.excludeReplyQuote,
     };
-    const plan = buildContextPlan(history, bot.id, chatId, planOpts);
+    const attachFrozenSystemHead = (computedPlan: ContextPlanResult): ContextPlanResult => {
+      if (!frozenSnap || !effectiveSysPromptFromSnap) return computedPlan;
+      const withoutSys =
+        computedPlan.turns[0]?.role === "system"
+          ? computedPlan.turns.slice(1)
+          : computedPlan.turns;
+      return {
+        ...computedPlan,
+        turns: [{ role: "system", content: effectiveSysPromptFromSnap }, ...withoutSys],
+      };
+    };
+    const plan = frozenSnap
+      ? attachFrozenSystemHead(
+          buildContextPlan(applyPerBotUserPromptOverride(history), bot.id, chatId, planOpts),
+        )
+      : buildContextPlan(history, bot.id, chatId, planOpts);
     const rebuildPlan = (
       liveHistory?: readonly ChatMessage[],
       deletedIds?: Record<string, string>,
-    ) => buildContextPlan(reconcileSnapshotHistory(history, liveHistory, deletedIds), bot.id, chatId, planOpts);
+    ) => {
+      const reconciled = reconcileSnapshotHistory(history, liveHistory, deletedIds);
+      return frozenSnap
+        ? attachFrozenSystemHead(
+            buildContextPlan(applyPerBotUserPromptOverride(reconciled), bot.id, chatId, planOpts),
+          )
+        : buildContextPlan(reconciled, bot.id, chatId, planOpts);
+    };
     return {
       plan,
       rebuildPlan,
-      projectWorkDir,
-      projectWriteDirs,
-      effectiveProfile,
+      projectWorkDir: frozenSnap ? (frozenSnap.projectWorkDir || undefined) : projectWorkDir,
+      projectWriteDirs: frozenSnap ? [...frozenSnap.projectWriteDirs] : projectWriteDirs,
+      pinnedGitSummary: frozenSnap ? frozenSnap.pinnedGitHeadSummary : null,
+      effectiveProfile: frozenSnap?.effectiveProfile
+        ? { ...frozenSnap.effectiveProfile }
+        : effectiveProfile,
       resolvedModel,
-      shouldEnableMcp,
+      shouldEnableMcp: frozenSnap ? frozenSnap.shouldEnableMcp : shouldEnableMcp,
     };
   }
 
@@ -2830,21 +3643,30 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const {
         projectWorkDir,
         projectWriteDirs,
+        pinnedGitSummary,
         effectiveProfile,
         resolvedModel,
         shouldEnableMcp,
       } = preparedTurn;
       const plan =
-        opts?.prepared && typeof preparedTurn.rebuildPlan === "function"
-          ? preparedTurn.rebuildPlan(
-              typeof getAuthoritativeChatMessages === "function"
-                ? await getAuthoritativeChatMessages(chatId)
-                : typeof messagesByChat !== "undefined"
-                  ? messagesByChat[chatId]
-                  : undefined,
-              typeof deletedMessageTombstones !== "undefined" ? deletedMessageTombstones : undefined,
-            )
-          : preparedTurn.plan;
+        opts?.frozenSnapshot && !opts?.queue
+          ? {
+              turns: [...opts.frozenSnapshot.turns],
+              breakdown: opts.frozenSnapshot.breakdown,
+              targetUserMessageId: opts.cutoffMessageId,
+              cutoffMissing: false,
+              cutoffTargetMismatch: false,
+            }
+          : opts?.prepared && typeof preparedTurn.rebuildPlan === "function"
+            ? preparedTurn.rebuildPlan(
+                typeof getAuthoritativeChatMessages === "function"
+                  ? await getAuthoritativeChatMessages(chatId)
+                  : typeof messagesByChat !== "undefined"
+                    ? messagesByChat[chatId]
+                    : undefined,
+                typeof deletedMessageTombstones !== "undefined" ? deletedMessageTombstones : undefined,
+              )
+            : preparedTurn.plan;
       if (
         plan.cutoffMissing ||
         plan.cutoffTargetMismatch ||
@@ -2920,6 +3742,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         shouldEnableMcp,
         isCurrent,
         projectWriteDirs,
+        pinnedGitSummary,
       );
       if (flushTimer !== null) {
         window.clearTimeout(flushTimer);
@@ -3062,6 +3885,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     forceLockOverride = false,
     opts?: {
       confirmedDispatch?: ConfirmedDispatch;
+      approvedSnapshot?: SingleUseSnapshotApproval;
+      turnExclusionsByBotId?: Record<string, TurnBotExclusionState>;
       onConfirmed?: () => void;
       explicitTargetBotIds?: string[];
       stagedProjectFiles?: ProjectFileEntry[];
@@ -3429,6 +4254,57 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         }
       }
 
+      const incomingExclusionsMap =
+        opts?.turnExclusionsByBotId ??
+        (typeof turnBotExclusionsByChat !== "undefined"
+          ? turnBotExclusionsByChat[target.chatId]
+          : undefined);
+      let activeDispatchBundle: SendSnapshotBundle | null = null;
+      const incomingApproval = opts?.approvedSnapshot ?? confirmed?.snapshotApproval;
+
+      if (typeof buildSendSnapshotForDispatch === "function") {
+        const liveBundle = await buildSendSnapshotForDispatch({
+          chatId: target.chatId,
+          rawText,
+          stagedFiles,
+          stagedProjectFiles: incomingProjectFiles,
+          activeSkillNames: opts?.activeSkillNames,
+          targetBotsOverride: onlineBots,
+          dispatchMode: effectiveDispatchMode,
+          overridePeerPolicy: opts?.overridePeerPolicy,
+          replyQuoteOverride: replyQuote,
+          exclusionsByBotId: incomingExclusionsMap,
+        });
+        if (incomingApproval) {
+          if (!liveBundle) {
+            incomingApproval.dispose();
+            showToast(msgText("chatOrRecipientsChangedConfirmBeforeSending"));
+            return false;
+          }
+          const consumed = incomingApproval.verifyAndConsume(liveBundle);
+          if (!consumed.ok) {
+            if (consumed.reason === "already_consumed" || consumed.reason === "disposed") {
+              showToast(msgText("snapshotAlreadyConsumed"), 4500);
+              return false;
+            }
+            const staleNames =
+              consumed.staleBots?.map((s) => s.botName).join(", ") || msgText("selectedBot");
+            const allReasons = Array.from(
+              new Set((consumed.staleBots ?? []).flatMap((s) => s.reasons)),
+            );
+            const reasonLabel =
+              typeof formatDriftReasonsLabel === "function"
+                ? formatDriftReasonsLabel(allReasons)
+                : allReasons.join(", ");
+            showToast(msgText("snapshotInvalidatedByDrift", staleNames, reasonLabel), 5500);
+            return false;
+          }
+          activeDispatchBundle = consumed.bundle;
+        } else {
+          activeDispatchBundle = liveBundle;
+        }
+      }
+
       if (apiBots.length > 0 && !confirmed) {
         const acked = new Set(externalSendAckBotIds.value);
         const firstTimeBots = apiBots.filter((b) => !acked.has(b.id));
@@ -3450,17 +4326,27 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           }
         }
         if (firstTimeBots.length > 0 || crossBotQuote) {
+          const snapshotApproval =
+            activeDispatchBundle && typeof createSingleUseSnapshotApproval === "function"
+              ? createSingleUseSnapshotApproval(activeDispatchBundle)
+              : undefined;
+          const clonedExclusions = incomingExclusionsMap
+            ? JSON.parse(JSON.stringify(incomingExclusionsMap))
+            : undefined;
           pendingExternalSend.value = {
             chatId: target.chatId,
             isGroup: !privateChat,
             rawText,
+            snapshotBundle: activeDispatchBundle ?? undefined,
             dispatch: {
               target: { ...target }, recipients, quote: replyQuote, workDir: workDirAtSend,
               images: apiImages, cards: apiImageCards, textBlocks: apiTextBlocks,
+              snapshotApproval,
             },
             stagedFiles: [...stagedFiles],
             stagedProjectFiles: incomingProjectFiles.map((file) => ({ ...file })),
             activeSkillNames: opts?.activeSkillNames?.slice(),
+            turnExclusionsByBotId: clonedExclusions,
             forceLockOverride,
             explicitTargetBotIds: opts?.explicitTargetBotIds?.slice(),
             dispatchMode: opts?.dispatchMode ?? multiBotDispatchMode.value,
@@ -3563,15 +4449,20 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           for (const bot of localBots) {
             const conn = connections.get(bot.id);
             if (!conn) continue;
+            const botExclAtts = new Set(
+              activeDispatchBundle?.byBotId[bot.id]?.exclusions.excludedAttachmentIds ?? [],
+            );
             const ids: string[] = [];
             const metas: AttachmentMeta[] = [];
-            for (const f of stagedFiles) {
+            for (let fIdx = 0; fIdx < stagedFiles.length; fIdx += 1) {
+              const f = stagedFiles[fIdx];
+              if (botExclAtts.has(`staged:${fIdx}:${f.name}`)) continue;
               const meta = await conn.uploadAttachment(f);
               ids.push(meta.attachment_id);
               metas.push(meta);
             }
             attachmentsByBot.set(bot.id, ids);
-            if (!displayAttachments) {
+            if (!displayAttachments && metas.length > 0) {
               displayAttachments = metas;
             }
           }
@@ -3647,7 +4538,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         const queuedBots = new Map<string, BotConfig>();
         for (const bot of apiBots) {
           queuedBots.set(bot.id, { ...bot, api: bot.api && { ...bot.api } });
-          const prepared = prepareApiTurn(bot, target.chatId, turnOptions, history);
+          const botFrozenSnap = activeDispatchBundle?.byBotId[bot.id];
+          const prepared = prepareApiTurn(
+            bot,
+            target.chatId,
+            { ...turnOptions, frozenSnapshot: botFrozenSnap },
+            history,
+          );
           // A cancelled or evicted turn may never await its snapshot.
           void prepared.catch(() => {});
           snapshots.set(bot.id, prepared);
@@ -3682,7 +4579,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
               throw new Error(msgText("modelConnectionOrWriteModeChangedSend"));
             }
             await runApiTurn(queuedBot, target.chatId, {
-              ...turnOptions, prepared, queue: queueState,
+              ...turnOptions,
+              frozenSnapshot: activeDispatchBundle?.byBotId[bot.id],
+              prepared,
+              queue: queueState,
               onFailure: (reason) => {
                 failures.set(bot.id, reason);
                 reportFailures();
@@ -3699,6 +4599,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           const done = waitForLocalTurn(queueState, bot.id, messageId);
           enqueueLocalTriggerId(bot.id, target.chatId, messageId);
           try {
+            const localExcludeQuote = Boolean(
+              activeDispatchBundle?.byBotId[bot.id]?.exclusions.excludeReplyQuote,
+            );
             const receipt = await conn.sendMessage({
               chat_id: target.chatId,
               message_id: messageId,
@@ -3706,7 +4609,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
               sender_name: msgText("you"),
               is_group: !privateChat,
               text,
-              reply_to_text: replyQuote?.excerpt,
+              reply_to_text: localExcludeQuote ? undefined : replyQuote?.excerpt,
               mentions: effectiveMentions,
               attachment_ids: attachmentsByBot.get(bot.id),
             });
@@ -3797,6 +4700,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             }
           }
         })();
+        if (typeof clearTurnBotExclusionsForChat === "function") {
+          clearTurnBotExclusionsForChat(target.chatId);
+        }
+        if (typeof disposeSendPreviewSession === "function") {
+          disposeSendPreviewSession();
+        }
         return true;
       }
 
@@ -3804,11 +4713,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const results = await Promise.allSettled(
         onlineBots.map(async (bot) => {
           if (bot.api) {
+            const botFrozenSnap = activeDispatchBundle?.byBotId[bot.id];
             const runPromise = runApiTurn(bot, target.chatId, {
               latestImages: apiImages.length > 0 ? apiImages : undefined,
               activeSkillNames: opts?.activeSkillNames,
               overridePeerPolicy: opts?.overridePeerPolicy,
               cutoffMessageId: localMsg.id,
+              frozenSnapshot: botFrozenSnap,
               onFailure: (reason) => failures.set(bot.id, reason),
             }).catch(() => { failures.set(bot.id, msgText("requestError")); });
             trackedApiPromises.push(runPromise);
@@ -3822,6 +4733,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           if (rollback === null) throw new Error(msgText("botIsBusyTryAgainLater"));
           enqueueLocalTriggerId(bot.id, target.chatId, messageId);
           try {
+            const localExcludeQuote = Boolean(
+              activeDispatchBundle?.byBotId[bot.id]?.exclusions.excludeReplyQuote,
+            );
             const receipt = await conn.sendMessage({
               chat_id: target.chatId,
               message_id: messageId,
@@ -3829,7 +4743,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
               sender_name: msgText("you"),
               is_group: !privateChat,
               text,
-              reply_to_text: replyQuote?.excerpt,
+              reply_to_text: localExcludeQuote ? undefined : replyQuote?.excerpt,
               mentions: effectiveMentions,
               attachment_ids: attachmentsByBot.get(bot.id),
             });
@@ -3867,6 +4781,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         });
       }
       if (failures.size === onlineBots.length) return false;
+      if (typeof clearTurnBotExclusionsForChat === "function") {
+        clearTurnBotExclusionsForChat(target.chatId);
+      }
+      if (typeof disposeSendPreviewSession === "function") {
+        disposeSendPreviewSession();
+      }
       return true;
     } finally {
       if (!queueHandedOff) {
@@ -4497,6 +5417,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       pending.forceLockOverride,
       {
         confirmedDispatch: pending.dispatch,
+        turnExclusionsByBotId: pending.turnExclusionsByBotId,
         explicitTargetBotIds: pending.explicitTargetBotIds,
         stagedProjectFiles: pending.stagedProjectFiles,
         activeSkillNames: pending.activeSkillNames,
@@ -4510,6 +5431,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   function cancelPendingExternalSend(): void {
+    const pending = pendingExternalSend.value;
+    pending?.dispatch?.snapshotApproval?.dispose();
     pendingExternalSend.value = null;
   }
 
@@ -5031,6 +5954,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         text: msgText("messages", isCompact ? msgText("summary") : msgText("reportLabel"), targetMsgs.length),
         summary,
         summaryMode: params.mode,
+        summarySourceIds: targetMsgs.map((m) => m.id),
+        summaryEdited: false,
         useAsContextAnchor: params.useAsAnchor,
         compactedCount: targetMsgs.length,
         compactedByBotId: writerBot.id,
@@ -5138,14 +6063,17 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     if (!msg || msg.kind !== "context_divider") return;
     msg.summary = clean;
+    msg.summaryEdited = true;
     msg.updatedAt = new Date().toISOString();
     const inMem = list.find((m) => m.id === msgId);
     if (inMem && inMem !== msg) {
       inMem.summary = clean;
+      inMem.summaryEdited = true;
       inMem.updatedAt = msg.updatedAt;
     }
     delete authoritativeContextCache[chatId];
     await persistPatch(captureSyncSpace(), msg, { summary: clean, updatedAt: msg.updatedAt });
+    await persistMessage(msg);
     void refreshChatOutline(chatId);
     showToast(msgText("updatedReportFutureChatsWillUseThe"));
   }
@@ -8090,6 +9018,24 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     loadNewerChatMessages,
     reloadLatestChatWindow,
     locateMessageInChat,
+    pendingLocateViewSwitch,
+    confirmPendingLocateViewSwitch,
+    cancelPendingLocateViewSwitch,
+    restoreReadingReturnPosition,
+    dismissReadingReturnPosition,
+    registerScrollAnchorReader,
+    turnBotExclusionsByChat,
+    activeSendPreviewBundle,
+    getTurnBotExclusions,
+    updateTurnBotExclusions,
+    applyTurnBotExclusionPreset,
+    toggleTurnBotSourceItem,
+    setTurnBotRetainUnverifiedReport,
+    clearTurnBotExclusionsForChat,
+    disposeSendPreviewSession,
+    buildSendSnapshotForDispatch,
+    openOrRefreshSendPreview,
+    copyBotPreviewToClipboard,
     activeProgressList,
     activeCancelPhase,
     groupBots,

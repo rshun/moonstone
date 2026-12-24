@@ -11,6 +11,7 @@ import {
   isDirect,
 } from "@/services/apiChat";
 import { describeChannelPermission } from "@/services/channelPermissions";
+import { formatBytes } from "@/utils/id";
 
 const store = useWorkbenchStore();
 const { t, locale } = useI18n();
@@ -110,6 +111,27 @@ async function handleConfirm(): Promise<void> {
                 <span class="mf-pill-subtle">{{ botExecutionPermLabel(bot) }}</span>
               </div>
               <div class="mf-muted">{{ destinationSummary(bot) }}</div>
+              <div
+                v-if="pending.snapshotBundle?.byBotId[bot.id]"
+                class="mf-muted"
+                style="font-size: 11px; margin-top: 2px"
+              >
+                {{
+                  t("extConfirm.snapshotMetrics", {
+                    raw: formatBytes(pending.snapshotBundle.byBotId[bot.id].byteMetrics.rawTextBytes),
+                    json: formatBytes(pending.snapshotBundle.byBotId[bot.id].byteMetrics.serializedRequestBytes),
+                    host: formatBytes(pending.snapshotBundle.byBotId[bot.id].byteMetrics.hostWrappedInputBytes),
+                    tokens: pending.snapshotBundle.byBotId[bot.id].byteMetrics.estimatedTokens,
+                  })
+                }}
+              </div>
+              <div
+                v-if="pending.snapshotBundle?.byBotId[bot.id]?.unknownItems.length"
+                class="mf-muted"
+                style="font-size: 11px; margin-top: 2px"
+              >
+                {{ pending.snapshotBundle.byBotId[bot.id].unknownItems[0] }}
+              </div>
             </div>
           </div>
         </div>

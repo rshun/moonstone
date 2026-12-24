@@ -292,19 +292,139 @@ const canConsolidatePinned = computed(
 );
 const canForkTopic = computed(() => store.activeTarget?.kind === "requirement");
 
-function captureCurrentReturnAnchor(): { anchorMessageId: string | null; scrollTop: number } {
+function captureCurrentReturnAnchor(): {
+  anchorMessageId: string | null;
+  anchorOffsetPx?: number;
+  anchorCreatedAt?: string;
+  fallbackMessageIds?: string[];
+  scrollTop: number;
+} {
   const el = containerRef.value;
   if (!el) return { anchorMessageId: null, scrollTop: 0 };
   const elRect = el.getBoundingClientRect();
   let anchorId: string | null = null;
-  const rows = el.querySelectorAll<HTMLElement>("[data-msg-id]");
-  for (const row of rows) {
-    if (row.getBoundingClientRect().bottom >= elRect.top + 8) {
+  let anchorOffsetPx = 0;
+  const fallbackIds: string[] = [];
+  const rows = Array.from(el.querySelectorAll<HTMLElement>("[data-msg-id]"));
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    const rRect = row.getBoundingClientRect();
+    if (rRect.bottom >= elRect.top + 8) {
       anchorId = row.getAttribute("data-msg-id");
+      anchorOffsetPx = Math.round(rRect.top - elRect.top);
+      const from = Math.max(0, i - 2);
+      const to = Math.min(rows.length, i + 5);
+      for (let j = from; j < to; j += 1) {
+        const fid = rows[j].getAttribute("data-msg-id");
+        if (fid && fid !== anchorId && !fallbackIds.includes(fid)) {
+          fallbackIds.push(fid);
+        }
+      }
       break;
     }
   }
-  return { anchorMessageId: anchorId, scrollTop: el.scrollTop };
+  const anchorMsg = anchorId ? store.activeMessages.find((m) => m.id === anchorId) : undefined;
+  return {
+    anchorMessageId: anchorId,
+    anchorOffsetPx,
+    anchorCreatedAt: anchorMsg?.createdAt,
+    fallbackMessageIds: fallbackIds,
+    scrollTop: el.scrollTop,
+  };
+}
+
+let autoCenterTargetId: string | null = null;
+let autoCenterUntil = 0;
+
+function stopAutoCenterOnUserScroll(): void {
+  autoCenterTargetId = null;
+  autoCenterUntil = 0;
+}
+
+function handleScrollKeyIntent(ev: KeyboardEvent): void {
+  if (
+    ev.key === "ArrowUp" ||
+    ev.key === "ArrowDown" ||
+    ev.key === "PageUp" ||
+    ev.key === "PageDown" ||
+    ev.key === "Home" ||
+    ev.key === "End" ||
+    ev.key === " "
+  ) {
+    stopAutoCenterOnUserScroll();
+  }
+}
+
+function centerMessageNodeInContainer(msgId: string, smooth = false): boolean {
+  const el = containerRef.value;
+  if (!el) return false;
+  const node = el.querySelector<HTMLElement>(`[data-msg-id="${msgId}"]`);
+  if (!node) return false;
+  const elRect = el.getBoundingClientRect();
+  const nodeRect = node.getBoundingClientRect();
+  const nodeTopInScroll = nodeRect.top - elRect.top + el.scrollTop;
+  const targetScrollTop = Math.max(
+    0,
+    Math.round(nodeTopInScroll - Math.max(24, (el.clientHeight - Math.min(nodeRect.height, el.clientHeight * 0.7)) / 2)),
+  );
+  stickToBottom.value = false;
+  if (smooth && typeof el.scrollTo === "function") {
+    el.scrollTo({ top: targetScrollTop, behavior: "smooth" });
+  } else {
+    el.scrollTop = targetScrollTop;
+  }
+  updateScrollIndicators();
+  return true;
+}
+
+function maybeRecenterAfterDeferredLayout(): void {
+  if (!autoCenterTargetId || Date.now() > autoCenterUntil) {
+    autoCenterTargetId = null;
+    return;
+  }
+  centerMessageNodeInContainer(autoCenterTargetId, false);
+}
+
+function handleDeferredMediaLoad(ev: Event): void {
+  const target = ev.target as HTMLElement | null;
+  if (target && target.tagName === "IMG") {
+    maybeRecenterAfterDeferredLayout();
+  }
+}
+
+const hasActiveReadingReturn = computed(() =>
+  Boolean(store.activeChatId && store.readingReturnByChat[store.activeChatId]),
+);
+
+async function handleRestoreReadingReturn(): Promise<void> {
+  if (!store.activeChatId) return;
+  stopAutoCenterOnUserScroll();
+  const res = await store.restoreReadingReturnPosition(store.activeChatId);
+  if (res.status === "none") return;
+  await nextTick();
+  if (res.anchorMessageId) {
+    const idx = filteredMessages.value.findIndex((m) => m.id === res.anchorMessageId);
+    if (idx >= 0 && (idx < visibleStart.value || idx >= visibleStart.value + WINDOW_SIZE)) {
+      visibleStart.value = Math.max(0, idx - Math.floor(WINDOW_SIZE / 3));
+      await nextTick();
+    }
+    const el = containerRef.value;
+    const node = el?.querySelector<HTMLElement>(`[data-msg-id="${res.anchorMessageId}"]`);
+    if (el && node) {
+      const elRect = el.getBoundingClientRect();
+      const nodeRect = node.getBoundingClientRect();
+      const nodeTopInScroll = nodeRect.top - elRect.top + el.scrollTop;
+      stickToBottom.value = false;
+      el.scrollTop = Math.max(0, nodeTopInScroll - res.anchorOffsetPx);
+      updateScrollIndicators();
+      return;
+    }
+  }
+  if (containerRef.value) {
+    stickToBottom.value = false;
+    containerRef.value.scrollTop = Math.max(0, res.scrollTop);
+    updateScrollIndicators();
+  }
 }
 
 async function jumpToPinnedMessage(msgId: string): Promise<void> {
@@ -685,7 +805,9 @@ function scheduleRichHydrate(): void {
   if (hydrateRafId !== null) window.cancelAnimationFrame(hydrateRafId);
   hydrateRafId = window.requestAnimationFrame(() => {
     hydrateRafId = null;
-    void hydrateRichMarkdown(containerRef.value);
+    void hydrateRichMarkdown(containerRef.value).then(() => {
+      maybeRecenterAfterDeferredLayout();
+    });
   });
 }
 
@@ -924,12 +1046,6 @@ watch(
   () => store.highlightedMessageId,
   async (msgId) => {
     if (!msgId) return;
-    if (
-      store.activeMessages.some((m) => m.id === msgId) &&
-      !filteredMessages.value.some((m) => m.id === msgId)
-    ) {
-      resetAiFilter();
-    }
     const idx = filteredMessages.value.findIndex((m) => m.id === msgId);
     if (idx >= 0) {
       if (idx < visibleStart.value || idx >= visibleStart.value + WINDOW_SIZE) {
@@ -937,8 +1053,10 @@ watch(
       }
     }
     await nextTick();
-    const node = containerRef.value?.querySelector(`[data-msg-id="${msgId}"]`);
-    node?.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (centerMessageNodeInContainer(msgId, true)) {
+      autoCenterTargetId = msgId;
+      autoCenterUntil = Date.now() + 2600;
+    }
   },
 );
 
@@ -964,8 +1082,13 @@ watch(
 );
 
 onMounted(() => {
+  store.registerScrollAnchorReader(captureCurrentReturnAnchor);
   document.addEventListener("mousedown", handleGlobalReportMenuMouseDown);
   document.addEventListener("keydown", handleGlobalReportMenuKeydown);
+  containerRef.value?.addEventListener("load", handleDeferredMediaLoad, true);
+  containerRef.value?.addEventListener("wheel", stopAutoCenterOnUserScroll, { passive: true });
+  containerRef.value?.addEventListener("touchmove", stopAutoCenterOnUserScroll, { passive: true });
+  containerRef.value?.addEventListener("keydown", handleScrollKeyIntent);
   syncWindowToBottom();
   void nextTick(() => {
     scrollToBottom(true);
@@ -978,7 +1101,9 @@ onMounted(() => {
   }, 1000);
   if (containerRef.value && typeof ResizeObserver !== "undefined") {
     resizeObserver = new ResizeObserver(() => {
-      if (stickToBottom.value) {
+      if (autoCenterTargetId && Date.now() <= autoCenterUntil) {
+        maybeRecenterAfterDeferredLayout();
+      } else if (stickToBottom.value) {
         scrollToBottom(true);
       } else {
         updateScrollIndicators();
@@ -989,8 +1114,13 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  store.registerScrollAnchorReader(null);
   document.removeEventListener("mousedown", handleGlobalReportMenuMouseDown);
   document.removeEventListener("keydown", handleGlobalReportMenuKeydown);
+  containerRef.value?.removeEventListener("load", handleDeferredMediaLoad, true);
+  containerRef.value?.removeEventListener("wheel", stopAutoCenterOnUserScroll);
+  containerRef.value?.removeEventListener("touchmove", stopAutoCenterOnUserScroll);
+  containerRef.value?.removeEventListener("keydown", handleScrollKeyIntent);
   if (tickTimer !== null) window.clearInterval(tickTimer);
   if (scrollRafId !== null) window.cancelAnimationFrame(scrollRafId);
   if (hydrateRafId !== null) window.cancelAnimationFrame(hydrateRafId);
@@ -1080,6 +1210,24 @@ onBeforeUnmount(() => {
           {{ t("common.done") }}
         </button>
       </div>
+    </div>
+
+    <div v-if="hasActiveReadingReturn" class="mf-pinned-bar" style="display: flex; align-items: center; justify-content: space-between; padding: 6px 12px">
+      <button
+        type="button"
+        class="mf-mini-btn primary"
+        @click="void handleRestoreReadingReturn()"
+      >
+        {{ t("outline.returnBanner") }}
+      </button>
+      <button
+        type="button"
+        class="mf-icon-btn"
+        :title="t('outline.returnDismissTitle')"
+        @click="store.dismissReadingReturnPosition()"
+      >
+        ✕
+      </button>
     </div>
 
     <div v-if="pinnedMessages.length > 0" class="mf-pinned-bar">

@@ -41,14 +41,15 @@ test("workbench components render in both languages with the same store", async 
       onConfirm: async () => null,
     };
     for (const name of [
-      "PromptPresetModal", "AppUpdateModal", "SafetyGateModal", "BotModal", "SettingsModal", "QuickSwitchModal",
+      "PromptPresetModal", "AppUpdateModal", "SafetyGateModal", "TopicOutlinePopover", "BotModal", "SettingsModal", "QuickSwitchModal",
       "ProjectModal", "Sidebar", "Composer", "MessageList",
     ]) {
       const { default: component } = await vite.ssrLoadModule(`/src/components/${name}.vue`);
       for (const locale of ["en", "zh-CN"]) {
         setLocale(locale);
         const props =
-          name.endsWith("Modal") && name !== "AppUpdateModal" && name !== "SafetyGateModal"
+          (name.endsWith("Modal") && name !== "AppUpdateModal" && name !== "SafetyGateModal") ||
+          name === "TopicOutlinePopover"
             ? { open: true }
             : {};
         if (name === "PromptPresetModal") props.target = { scope: "topic", chatId: "test", title: "Demo" };

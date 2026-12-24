@@ -1233,6 +1233,7 @@ pub fn run() {
             project_files::list_project_files,
             project_files::read_project_file,
             project_files::get_git_branch,
+            project_files::get_readonly_git_head_summary,
             project_files::get_git_context,
             extensions::get_extensions_config,
             extensions::save_extensions_config,

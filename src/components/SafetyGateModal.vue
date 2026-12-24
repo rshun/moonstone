@@ -8,6 +8,19 @@ const { t } = useI18n();
 
 const partialExport = computed(() => store.pendingPartialExport);
 const permBlock = computed(() => store.pendingPermissionBlock);
+const locateSwitch = computed(() => store.pendingLocateViewSwitch);
+
+const locateSwitchLeadText = computed(() => {
+  const ls = locateSwitch.value;
+  if (!ls) return "";
+  if (ls.hiddenByFilter && ls.hiddenByCompareView) {
+    return t("safetyGate.locateSwitchBothLead");
+  }
+  if (ls.hiddenByCompareView) {
+    return t("safetyGate.locateSwitchCompareLead");
+  }
+  return t("safetyGate.locateSwitchFilterLead");
+});
 
 const permReasonText = computed(() => {
   const b = permBlock.value;
@@ -161,6 +174,45 @@ const permReasonText = computed(() => {
           @click="void store.reauthorizeBlockedProjectScopeAndRetry()"
         >
           {{ t("safetyGate.permReauthorizeBtn") }}
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. UX-04 / P-09 / R-21 Temporary Filter / Compare-View Switch Gate -->
+  <div
+    v-else-if="locateSwitch"
+    class="mf-modal-backdrop mf-modal-backdrop-confirm"
+    @click.self="store.cancelPendingLocateViewSwitch()"
+  >
+    <div class="mf-modal">
+      <div class="mf-modal-header">
+        <h3>{{ t("safetyGate.locateSwitchTitle") }}</h3>
+        <button type="button" class="mf-icon-btn" @click="store.cancelPendingLocateViewSwitch()">
+          ✕
+        </button>
+      </div>
+
+      <div class="mf-modal-body">
+        <div class="mf-danger-confirm-box">
+          <div>{{ locateSwitchLeadText }}</div>
+        </div>
+        <div class="mf-ops-hint-box">
+          {{ t("safetyGate.locateSwitchHint") }}
+        </div>
+      </div>
+
+      <div class="mf-modal-footer">
+        <div class="mf-spacer" />
+        <button type="button" class="mf-btn" @click="store.cancelPendingLocateViewSwitch()">
+          {{ t("common.cancel") }}
+        </button>
+        <button
+          type="button"
+          class="mf-btn primary"
+          @click="void store.confirmPendingLocateViewSwitch()"
+        >
+          {{ t("safetyGate.locateSwitchConfirmBtn") }}
         </button>
       </div>
     </div>

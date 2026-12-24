@@ -891,6 +891,7 @@ fn complete(
     data_dir: &Path,
     work_dir: Option<&str>,
     authorized_write_dirs: Option<&[String]>,
+    pinned_git_summary: Option<&str>,
     enable_mcp: bool,
     app: Option<&AppHandle>,
 ) -> Result<ApiChatResult, String> {
@@ -909,6 +910,7 @@ fn complete(
             Some(data_dir),
             work_dir,
             authorized_write_dirs,
+            pinned_git_summary,
             app,
         );
     }
@@ -1695,6 +1697,7 @@ pub async fn api_chat(
     request_id: String,
     work_dir: Option<String>,
     authorized_write_dirs: Option<Vec<String>>,
+    pinned_git_summary: Option<String>,
     enable_mcp: Option<bool>,
 ) -> Result<ApiChatResult, String> {
     let data_dir = state.data_dir.clone();
@@ -1707,6 +1710,7 @@ pub async fn api_chat(
             &data_dir,
             work_dir.as_deref(),
             authorized_write_dirs.as_deref(),
+            pinned_git_summary.as_deref(),
             mcp_enabled,
             Some(&app),
         )
@@ -2692,6 +2696,7 @@ mod tests {
             }],
             req_id,
             &std::env::temp_dir(),
+            None,
             None,
             None,
             false,
