@@ -1594,6 +1594,32 @@ onBeforeUnmount(() => {
               <div v-if="store.syncStatusMessage" class="mf-muted" style="font-size: 12px; color: var(--warning-text)">
                 {{ diagnostic(store.syncStatusMessage) }}
               </div>
+              <div
+                v-if="store.activeSyncPausedStreams.length > 0"
+                class="mf-danger-confirm-box"
+                style="margin-top: 8px; font-size: 11.5px"
+              >
+                <div><strong>{{ t("sync.pausedStreamsTitle") }}</strong></div>
+                <div
+                  v-for="ps in store.activeSyncPausedStreams"
+                  :key="ps.streamKey"
+                  style="margin-top: 3px"
+                >
+                  {{
+                    t("sync.pausedStreamLine", {
+                      stream: ps.streamKey,
+                      applied: ps.position.appliedOffset,
+                      saved: ps.position.safelySavedOffset,
+                      read: ps.position.readOffset,
+                      backlog: ps.position.backlogCount ?? 1,
+                      reason: ps.position.pauseReason || "unknown_event",
+                    })
+                  }}
+                </div>
+                <div class="mf-muted" style="margin-top: 4px">
+                  {{ t("sync.pausedUpgradeHint") }}
+                </div>
+              </div>
               <div v-if="syncActionNotice" class="mf-muted" style="font-size: 12px; margin-top: 4px">
                 {{ syncActionNotice }}
               </div>

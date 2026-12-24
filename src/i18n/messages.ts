@@ -457,6 +457,11 @@ export const messages = {
   "snapshotAlreadyConsumed": ["This send confirmation was already used. Review and confirm again before sending.", "该发送确认已消费，请重新核对后再发起发送。"],
   "returnAnchorDeletedNearestLocated": ["Original reading anchor was deleted. Located the nearest remaining message.", "原阅读位置的消息已删除，已定位到最近仍存在的消息。"],
   "copiedBotPreviewToClipboard": ["Copied visible send payload for {0} to system clipboard (excluded items, secrets and unknown external loads omitted).", "已将 {0} 的可见发送内容复制到系统剪贴板（已跳过排除项、凭据、二进制附件及未知外部项）。"],
+  "syncStreamPausedUnknownEvent": ["Sync stream {0} paused at offset {1} ({2}; {3} event(s) queued). Upgrade Moonstone to process newer sync events.", "同步数据流 {0} 已在偏移 {1} 处暂停（原因：{2}；积压 {3} 条事件）。请升级 Moonstone 客户端以继续处理新版本同步事件。"],
+  "syncQuarantineSaveFailed": ["Sync stream {0} paused: could not safely save isolated event at offset {1}. Safe position kept at {2} for retry.", "同步数据流 {0} 已暂停：无法在偏移 {1} 安全落盘隔离事件，安全位置保持在 {2} 等待重试。"],
+  "syncLocalOnlyIncompatibleHeld": ["{0} local record(s) use newer features and remain local-only (not written to the v1 sync folder).", "有 {0} 条本机新格式记录处于「仅本机，尚未同步」保护状态（未向旧版 v1 同步空间写入）。"],
+  "syncRecoveryMissingSource": ["Sync upgrade reconciliation paused: neither complete operation logs nor a trusted full state snapshot is available. Local data was preserved unchanged.", "同步升级对账已暂停：缺少可用的完整操作日志与可信状态快照，已原样保留本机数据与异常标记。"],
+  "draftMissingAttachmentsToast": ["Restored unsent draft. Please re-select unavailable attachment(s): {0}", "已恢复未发送草稿；以下附件在重启或目录变更后已失效，请重新选择：{0}"],
 } as const;
 
 export function msgText(key: keyof typeof messages, ...args: unknown[]): string {

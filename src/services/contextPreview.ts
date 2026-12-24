@@ -1216,6 +1216,20 @@ export function createSingleUseSnapshotApproval(
   };
 }
 
+function scrubClipboardSecrets(raw: string): string {
+  if (!raw) return "";
+  return raw
+    .replace(/(Authorization\s*:\s*Bearer\s+)[^\s"'`]+/gi, "$1[REDACTED]")
+    .replace(/\b(sk-[A-Za-z0-9]{16,})\b/g, "sk-****[REDACTED]")
+    .replace(/\b(ghp_[A-Za-z0-9]{20,})\b/g, "ghp_****[REDACTED]")
+    .replace(/\b(AIza[A-Za-z0-9_-]{20,})\b/g, "AIza****[REDACTED]")
+    .replace(/\b(DESKTOP_TOKEN\s*=\s*)[^\s"'`]+/gi, "$1[REDACTED]")
+    .replace(
+      /-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |OPENSSH |EC )?PRIVATE KEY-----/g,
+      "[REDACTED_PRIVATE_KEY]",
+    );
+}
+
 /**
  * UX-12: Formats ONLY the visible, included, verifiable text payload for a single Bot
  * for explicit clipboard copy (never copies excluded items, secrets, binary/image bytes, or unknown external items).
@@ -1230,7 +1244,7 @@ export function formatBotSnapshotForClipboard(snapshot: BotSendSnapshot): string
       sections.push(`## [Attachment Meta] ${item.label}\n${item.snippet} (binary omitted)`);
       continue;
     }
-    sections.push(`## [${item.kind}] ${item.label}\n${item.getFullContent()}`);
+    sections.push(`## [${item.kind}] ${item.label}\n${scrubClipboardSecrets(item.getFullContent())}`);
   }
   return sections.join("\n\n");
 }

@@ -72,7 +72,7 @@ import {
   computeSyncSpaceKey,
   detectRemoteEncryptionRequirement,
   syncOutboxForSpace,
-  decodeRemoteOpsWithWatermarks,
+  decodeRemoteOpsWithStreamPositions,
   decryptSyncEnvelope,
   encodeSyncPayloadForWrite,
   isEncryptedSyncEnvelope,
@@ -84,11 +84,20 @@ import {
   normalizeE2eeKeyEpoch,
   prepareSyncOutboxBatch,
   reconcileConcurrentMessageUpdate,
+  replayQuarantinedSyncEvents,
   resolveSyncConfigUpdate,
   sanitizeMessageForSync,
   shouldPausePlaintextUpload,
   SyncEpochAbortedError,
 } from "@/services/syncEngine";
+import {
+  mergePersistedAndEmergencyDrafts,
+  readEmergencyDraftsMirror,
+  sanitizePersistedChatDraft,
+  validateRestoredChatDraft,
+  writeEmergencyDraftsMirror,
+  type ValidatedRestoredDraft,
+} from "@/services/composerDrafts";
 import {
   buildForkedTopicMessages,
   buildPinnedSummaryMarkdown,
@@ -166,10 +175,12 @@ import type {
   MultiBotDispatchMode,
   PeerReplyContextPolicy,
   PendingLocateViewSwitch,
+  PersistedChatDraft,
   PersistedWorkbenchState,
   ProjectFileEntry,
   ProjectItem,
   ProjectWriteLock,
+  QuarantinedSyncEvent,
   QuickSnippet,
   ReadingReturnPosition,
   ReasoningEffort,
@@ -180,6 +191,7 @@ import type {
   SyncConfig,
   SyncDeviceState,
   SyncOpRecord,
+  SyncStreamPosition,
   ThemeMode,
   TurnBotExclusionState,
   UiLocale,
@@ -596,6 +608,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   // Only pre-journal operations depend on the workbench snapshot for recovery.
   const legacyOutboxes = new Map<string, SyncOpRecord[]>();
   const deferredSyncPatches = new Map<string, SyncOpRecord[]>();
+  const quarantinedSyncEvents = new Map<string, QuarantinedSyncEvent[]>();
+  const chatDraftsByChat = reactive<Record<string, PersistedChatDraft>>({});
+  const activeSyncPausedStreams = computed<Array<{ streamKey: string; position: SyncStreamPosition }>>(() => {
+    const spaceKey = computeSyncSpaceKey(syncConfig.value.syncDir);
+    if (!spaceKey) return [];
+    const byStream = syncConfig.value.streamPositionsByDir?.[spaceKey] || {};
+    return Object.entries(byStream)
+      .filter(([, pos]) => Boolean(pos?.paused))
+      .map(([streamKey, position]) => ({ streamKey, position }));
+  });
   let unassignedOps: SyncOpRecord[] = [];
   let syncPushTimer: number | null = null;
   let syncInFlight = false;
@@ -1064,6 +1086,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       pendingSyncOps: unassignedOps,
       syncOutboxes: Object.fromEntries(legacyOutboxes),
       deferredSyncPatches: Object.fromEntries(deferredSyncPatches),
+      quarantinedSyncEventsBySpace: Object.fromEntries(quarantinedSyncEvents),
+      chatDraftsByChat: JSON.parse(JSON.stringify(chatDraftsByChat)),
       localProjectPaths: JSON.parse(JSON.stringify(localProjectPaths)),
       deletedProjectTombstones: { ...deletedProjectTombstones },
       deletedRequirementTombstones: { ...deletedRequirementTombstones },
@@ -1155,6 +1179,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       if (nextSpaceKey) {
         loadedWatermarksByDir[nextSpaceKey] = { ...effectiveWatermarks };
       }
+      const loadedPositionsByDir: Record<string, Record<string, SyncStreamPosition>> = {};
+      for (const [k, posMap] of Object.entries(loaded.syncConfig.streamPositionsByDir || {})) {
+        if (posMap && typeof posMap === "object") {
+          const cleanPosMap: Record<string, SyncStreamPosition> = {};
+          for (const [sk, pos] of Object.entries(posMap)) {
+            if (pos && typeof pos === "object") {
+              cleanPosMap[sk] = { ...pos };
+            }
+          }
+          loadedPositionsByDir[k] = cleanPosMap;
+        }
+      }
       syncConfig.value = {
         enabled: Boolean(loaded.syncConfig.enabled),
         syncDir: normalizedLoadedDir,
@@ -1168,6 +1204,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         devRoots: Array.isArray(loaded.syncConfig.devRoots) ? [...loaded.syncConfig.devRoots] : [],
         watermarks: effectiveWatermarks,
         watermarksByDir: loadedWatermarksByDir,
+        streamPositionsByDir: loadedPositionsByDir,
         lastSyncedAt: sameActualFolder ? loaded.syncConfig.lastSyncedAt : undefined,
       };
     }
@@ -1186,6 +1223,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     deferredSyncPatches.clear();
     for (const [key, ops] of Object.entries(loaded.deferredSyncPatches || {})) {
       if (Array.isArray(ops)) deferredSyncPatches.set(computeSyncSpaceKey(key) || key, ops);
+    }
+    quarantinedSyncEvents.clear();
+    for (const [key, qEvents] of Object.entries(loaded.quarantinedSyncEventsBySpace || {})) {
+      if (Array.isArray(qEvents)) {
+        quarantinedSyncEvents.set(computeSyncSpaceKey(key) || key, qEvents.map((q) => ({ ...q })));
+      }
     }
     if (loaded.deletedMessageTombstones) {
       Object.assign(deletedMessageTombstones, loaded.deletedMessageTombstones);
@@ -1398,6 +1441,20 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     Object.assign(unreadByChat, loaded.unreadByChat || {});
     activeTarget.value = loaded.activeTarget;
+
+    // UX-11: Restore chat-isolated drafts, merging SQLite state with emergency crash-recovery mirror
+    for (const k of Object.keys(chatDraftsByChat)) {
+      delete chatDraftsByChat[k];
+    }
+    const validReqChats = new Set(requirements.value.map((r) => r.chatId));
+    const validBotDms = new Set(bots.value.map((b) => dmChatId(b.id)));
+    const mergedDrafts = mergePersistedAndEmergencyDrafts({
+      persisted: loaded.chatDraftsByChat,
+      emergency: readEmergencyDraftsMirror(),
+      isAliveChatId: (cid) => validReqChats.has(cid) || validBotDms.has(cid),
+    });
+    Object.assign(chatDraftsByChat, mergedDrafts);
+    writeEmergencyDraftsMirror(chatDraftsByChat);
 
     // Load persisted seq_id watermarks before opening WebSocket connections
     for (const bot of bots.value) {
@@ -8035,15 +8092,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const spaceKey = computeSyncSpaceKey(syncConfig.value.syncDir);
     if (spaceKey) {
       deferredSyncPatches.delete(spaceKey);
+      quarantinedSyncEvents.delete(spaceKey);
     }
     const nextMap = { ...(syncConfig.value.watermarksByDir || {}) };
+    const nextPosMap = { ...(syncConfig.value.streamPositionsByDir || {}) };
     if (spaceKey) {
       nextMap[spaceKey] = {};
+      nextPosMap[spaceKey] = {};
     }
     syncConfig.value = {
       ...syncConfig.value,
       watermarks: {},
       watermarksByDir: nextMap,
+      streamPositionsByDir: nextPosMap,
       lastSyncedAt: undefined,
     };
     await saveState();
@@ -8186,16 +8247,41 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         Object.assign(peerReplyPolicyByChat, mergedState.peerReplyPolicyByChat);
       }
 
-      // Decode & merge remote incremental message ops WITHOUT advancing watermarks past undecryptable lines
+      // SYNC-01: First replay any previously quarantined events that this version now understands,
+      // then decode new remote incremental ops with 3-position tracking (applied <= safelySaved <= read).
+      const priorQuarantine = quarantinedSyncEvents.get(snapshotSpaceKey) || [];
+      const priorStreamPositions =
+        syncConfig.value.streamPositionsByDir?.[snapshotSpaceKey] || {};
+      const replayed = replayQuarantinedSyncEvents({
+        quarantinedEvents: priorQuarantine,
+        streamPositions: priorStreamPositions,
+      });
+
       const {
-        decodedOps,
+        decodedOps: newlyDecodedOps,
         confirmedWatermarks,
+        streamPositions,
+        quarantinedEvents: nextQuarantineForSpace,
+        hasPausedStreams,
         warnings: opWarnings,
-      } = await decodeRemoteOpsWithWatermarks({
+      } = await decodeRemoteOpsWithStreamPositions({
+        spaceKey: snapshotSpaceKey,
         initialWatermarks: snapshotWatermarks,
+        initialPositions: replayed.updatedPositions,
+        existingQuarantine: replayed.remainingQuarantine,
         pull,
         passphrase,
+        persistQuarantine: async (events) => {
+          quarantinedSyncEvents.set(
+            snapshotSpaceKey,
+            events.map((ev) => ({ ...ev })),
+          );
+          await saveState();
+          return true;
+        },
       });
+      quarantinedSyncEvents.set(snapshotSpaceKey, nextQuarantineForSpace);
+      const decodedOps = [...replayed.readyOps, ...newlyDecodedOps];
       for (const w of opWarnings) {
         if (!pullWarnings.includes(w)) pullWarnings.push(w);
       }
@@ -8362,11 +8448,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       if (uploadGuard.blocked) {
         if (!pullWarnings.includes(uploadGuard.reason)) pullWarnings.push(uploadGuard.reason);
         const nextWatermarksByDir = { ...(syncConfig.value.watermarksByDir || {}) };
+        const nextPositionsByDir = { ...(syncConfig.value.streamPositionsByDir || {}) };
         if (snapshotSpaceKey) {
           nextWatermarksByDir[snapshotSpaceKey] = { ...confirmedWatermarks };
+          nextPositionsByDir[snapshotSpaceKey] = { ...streamPositions };
         }
         syncConfig.value.watermarks = { ...confirmedWatermarks };
         syncConfig.value.watermarksByDir = nextWatermarksByDir;
+        syncConfig.value.streamPositionsByDir = nextPositionsByDir;
         await saveState();
         syncStatus.value = "warning";
         syncStatusMessage.value = pullWarnings.join("；");
@@ -8381,12 +8470,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           ym,
           snapshotE2ee ? syncConfig.value.e2eeKeyEpoch : undefined,
         );
-        const { sentOpIds, outLines } = await prepareSyncOutboxBatch(batchSnapshot, {
+        const { sentOpIds, outLines, heldLocalOnlyOpIds } = await prepareSyncOutboxBatch(batchSnapshot, {
           deviceId,
           snapshotE2ee,
           isStillValid: isRunStillValid,
           passphrase,
         });
+        if (heldLocalOnlyOpIds.length > 0) {
+          const heldWarn = msgText("syncLocalOnlyIncompatibleHeld", heldLocalOnlyOpIds.length);
+          if (!pullWarnings.includes(heldWarn)) pullWarnings.push(heldWarn);
+        }
         if (!isRunStillValid()) {
           syncQueuedAfterFlight = true;
           return;
@@ -8442,15 +8535,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
 
       const nextWatermarksByDir = { ...(syncConfig.value.watermarksByDir || {}) };
+      const nextPositionsByDir = { ...(syncConfig.value.streamPositionsByDir || {}) };
       if (snapshotSpaceKey) {
         nextWatermarksByDir[snapshotSpaceKey] = { ...confirmedWatermarks };
+        nextPositionsByDir[snapshotSpaceKey] = { ...streamPositions };
       }
       syncConfig.value.watermarks = { ...confirmedWatermarks };
       syncConfig.value.watermarksByDir = nextWatermarksByDir;
+      syncConfig.value.streamPositionsByDir = nextPositionsByDir;
       syncConfig.value.lastSyncedAt = new Date().toISOString();
       await saveState();
 
-      if (pullWarnings.length > 0) {
+      if (pullWarnings.length > 0 || hasPausedStreams) {
         syncStatus.value = "warning";
         syncStatusMessage.value = pullWarnings.join("；");
       } else {
@@ -8493,6 +8589,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     delete peerReplyPolicyByChat[req.chatId];
     delete topicModelOverrides[req.chatId];
     delete topicReasoningOverrides[req.chatId];
+    delete chatDraftsByChat[req.chatId];
+    writeEmergencyDraftsMirror(chatDraftsByChat);
     writeLockCoordinator.discardRequirementState(req.projectId, req.id, req.chatId);
     if (projectLocks[req.projectId]?.requirement_id === req.id) {
       await releaseProjectWriteLock(req.projectId, req.id);
@@ -8975,6 +9073,131 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
   }
 
+  let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function scheduleDraftStateFlush(): void {
+    if (draftSaveTimer !== null) {
+      clearTimeout(draftSaveTimer);
+    }
+    draftSaveTimer = setTimeout(() => {
+      draftSaveTimer = null;
+      void saveState();
+    }, 350);
+  }
+
+  function upsertChatDraft(
+    chatId: string,
+    draftInput: Partial<PersistedChatDraft>,
+    immediateFlush = false,
+  ): void {
+    const cid = (chatId || "").trim();
+    if (!cid) return;
+    const normalized = sanitizePersistedChatDraft(
+      {
+        ...draftInput,
+        chatId: cid,
+        updatedAt: new Date().toISOString(),
+      },
+      cid,
+    );
+    if (!normalized) {
+      if (cid in chatDraftsByChat) {
+        delete chatDraftsByChat[cid];
+        writeEmergencyDraftsMirror(chatDraftsByChat);
+        if (immediateFlush) {
+          void saveState();
+        } else {
+          scheduleDraftStateFlush();
+        }
+      }
+      return;
+    }
+    chatDraftsByChat[cid] = normalized;
+    writeEmergencyDraftsMirror(chatDraftsByChat);
+    if (immediateFlush) {
+      if (draftSaveTimer !== null) {
+        clearTimeout(draftSaveTimer);
+        draftSaveTimer = null;
+      }
+      void saveState();
+    } else {
+      scheduleDraftStateFlush();
+    }
+  }
+
+  function clearChatDraft(chatId: string, immediateFlush = false): void {
+    const cid = (chatId || "").trim();
+    if (!cid || !(cid in chatDraftsByChat)) return;
+    delete chatDraftsByChat[cid];
+    writeEmergencyDraftsMirror(chatDraftsByChat);
+    if (immediateFlush) {
+      if (draftSaveTimer !== null) {
+        clearTimeout(draftSaveTimer);
+        draftSaveTimer = null;
+      }
+      void saveState();
+    } else {
+      scheduleDraftStateFlush();
+    }
+  }
+
+  async function restoreValidatedChatDraft(chatId: string): Promise<ValidatedRestoredDraft> {
+    const cid = (chatId || "").trim();
+    const rawDraft = cid ? chatDraftsByChat[cid] : undefined;
+    const req = requirements.value.find((r) => r.chatId === cid);
+    const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
+    const workDir = proj?.workDir?.trim() || "";
+    const enabledSet = new Set(skills.value.filter((s) => s.enabled).map((s) => s.name));
+
+    const validated = await validateRestoredChatDraft({
+      draft: rawDraft,
+      projectWorkDir: workDir,
+      enabledSkillNames: skills.value.length > 0 ? enabledSet : undefined,
+      verifyProjectFile: async (dir, relPath) => {
+        if (!isTauriRuntime()) {
+          try {
+            await readProjectFileNative(dir, relPath);
+            return true;
+          } catch (err) {
+            if (err instanceof ProjectFileMissing) return false;
+            // In pure browser preview without mocks, keep the reference unless workDir was unlinked
+            return Boolean(dir);
+          }
+        }
+        try {
+          await readProjectFileNative(dir, relPath);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    });
+
+    if (validated.missingAttachmentNames.length > 0 && cid) {
+      // Prune stale transient/missing attachments from the stored record so we only alert once
+      upsertChatDraft(
+        cid,
+        {
+          chatId: cid,
+          text: validated.text,
+          projectFiles: validated.validProjectFiles,
+          skillNames: validated.skillNames,
+          transientLocalFileNames: [],
+          replyTo: validated.replyTo,
+          overridePeerPolicy: validated.overridePeerPolicy,
+          selectedGroupBotIds: validated.selectedGroupBotIds,
+        },
+        true,
+      );
+      showToast(
+        msgText("draftMissingAttachmentsToast", validated.missingAttachmentNames.join(", ")),
+        5000,
+      );
+    }
+
+    return validated;
+  }
+
   return {
     themeMode,
     colorPalette,
@@ -9091,11 +9314,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     syncStatus,
     syncStatusMessage,
     syncHasPassphrase,
+    activeSyncPausedStreams,
     configureSync,
     setSyncPassphrase,
     clearSyncPassphrase,
     resetSyncWatermarks,
     syncNow,
+    chatDraftsByChat,
+    upsertChatDraft,
+    clearChatDraft,
+    restoreValidatedChatDraft,
     multiBotDispatchMode,
     dmGroupFolded,
     groupFolded,

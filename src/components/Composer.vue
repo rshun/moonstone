@@ -390,9 +390,98 @@ watch(
   },
 );
 
+let restoringChatDraft = false;
+let restoreDraftSeq = 0;
+
+function syncCurrentDraftToStore(chatId: string, immediateFlush = false): void {
+  if (!chatId || restoringChatDraft) return;
+  const chatAlive =
+    chatId.startsWith("dm:") || store.requirements.some((r) => r.chatId === chatId);
+  if (!chatAlive) return;
+  store.upsertChatDraft(
+    chatId,
+    {
+      chatId,
+      text: inputText.value,
+      projectFiles: stagedProjectFiles.value.map((pf) => ({ ...pf })),
+      skillNames: [...selectedSkillNames.value],
+      transientLocalFileNames: stagedFiles.value.map((f) => f.name),
+      replyTo: store.replyDraft ? { ...store.replyDraft } : null,
+      overridePeerPolicy: overridePeerPolicy.value,
+      selectedGroupBotIds: isGroupChat.value ? [...selectedGroupBotIds.value] : undefined,
+    },
+    immediateFlush,
+  );
+}
+
+async function restoreDraftForChat(chatId: string): Promise<void> {
+  const seq = ++restoreDraftSeq;
+  if (!chatId) {
+    restoringChatDraft = true;
+    inputText.value = "";
+    cursorPos.value = 0;
+    stagedFiles.value = [];
+    stagedProjectFiles.value = [];
+    selectedSkillNames.value = [];
+    overridePeerPolicy.value = null;
+    restoringChatDraft = false;
+    return;
+  }
+
+  // Fast within-session in-memory check (preserves live `File` handles during normal tab switch)
+  const memDraft = drafts.get(chatId);
+  if (memDraft) {
+    drafts.delete(chatId);
+    restoringChatDraft = true;
+    inputText.value = memDraft.text;
+    cursorPos.value = inputText.value.length;
+    stagedFiles.value = memDraft.files;
+    stagedProjectFiles.value = memDraft.projectFiles;
+    selectedSkillNames.value = memDraft.skillNames;
+    restoringChatDraft = false;
+    return;
+  }
+
+  const restored = await store.restoreValidatedChatDraft(chatId);
+  if (seq !== restoreDraftSeq || store.activeChatId !== chatId) return;
+  restoringChatDraft = true;
+  inputText.value = restored.text;
+  cursorPos.value = inputText.value.length;
+  stagedFiles.value = [];
+  stagedProjectFiles.value = restored.validProjectFiles;
+  selectedSkillNames.value = restored.skillNames;
+  overridePeerPolicy.value = restored.overridePeerPolicy;
+  if (restored.replyTo) {
+    store.replyDraft = restored.replyTo;
+  }
+  if (isGroupChat.value && restored.selectedGroupBotIds.length > 0) {
+    const validBotIds = new Set(store.groupBots.map((b) => b.id));
+    selectedGroupBotIds.value = restored.selectedGroupBotIds.filter((id) => validBotIds.has(id));
+  }
+  restoringChatDraft = false;
+}
+
+watch(
+  [
+    inputText,
+    () => stagedFiles.value.map((f) => f.name).join("|"),
+    () => stagedProjectFiles.value.map((pf) => pf.relPath).join("|"),
+    () => selectedSkillNames.value.join("|"),
+    () => store.replyDraft?.messageId ?? "",
+    () => Boolean(store.replyDraft?.quoteOnly),
+    overridePeerPolicy,
+    () => selectedGroupBotIds.value.join("|"),
+  ],
+  () => {
+    if (restoringChatDraft || !store.activeChatId) return;
+    syncCurrentDraftToStore(store.activeChatId, false);
+  },
+);
+
 watch(() => store.activeChatId, (id, previous) => {
   const prevExists =
-    Boolean(previous) &&
+    typeof previous === "string" &&
+    previous.length > 0 &&
     (previous.startsWith("dm:") || store.requirements.some((r) => r.chatId === previous));
   if (
     previous &&
@@ -408,16 +497,11 @@ watch(() => store.activeChatId, (id, previous) => {
       projectFiles: stagedProjectFiles.value,
       skillNames: selectedSkillNames.value,
     });
+    syncCurrentDraftToStore(previous, true);
   } else if (previous) {
     drafts.delete(previous);
+    store.clearChatDraft(previous, true);
   }
-  const draft = drafts.get(id);
-  drafts.delete(id);
-  inputText.value = draft?.text ?? "";
-  cursorPos.value = inputText.value.length;
-  stagedFiles.value = draft?.files ?? [];
-  stagedProjectFiles.value = draft?.projectFiles ?? [];
-  selectedSkillNames.value = draft?.skillNames ?? [];
   projectFileResults.value = [];
   manualCmdMenuOpen.value = false;
   plusMenuOpen.value = false;
@@ -425,8 +509,8 @@ watch(() => store.activeChatId, (id, previous) => {
   snippetsMenuOpen.value = false;
   contextPopoverOpen.value = false;
   gitPopoverOpen.value = false;
-  overridePeerPolicy.value = null;
-});
+  void restoreDraftForChat(id);
+}, { immediate: true });
 
 const hasApiOrDirectBot = computed(() => store.chatBots.some((b) => Boolean(b.api)));
 const hasLocalAgentBot = computed(() => store.chatBots.some((b) => !b.api));
@@ -907,12 +991,18 @@ function startAtMentionFromMenu(): void {
 function clearDraft(): void {
   plusMenuOpen.value = false;
   skillMenuOpen.value = false;
+  restoringChatDraft = true;
   inputText.value = "";
   cursorPos.value = 0;
   stagedFiles.value = [];
   stagedProjectFiles.value = [];
   selectedSkillNames.value = [];
   store.replyDraft = null;
+  restoringChatDraft = false;
+  if (store.activeChatId) {
+    drafts.delete(store.activeChatId);
+    store.clearChatDraft(store.activeChatId, true);
+  }
   textareaRef.value?.focus();
 }
 
@@ -1152,15 +1242,17 @@ async function submit(forceLockOverride = false): Promise<void> {
   gitPopoverOpen.value = false;
   try {
     const clearComposer = () => {
-      if (chatId !== store.activeChatId) {
-        drafts.delete(chatId);
-      } else {
+      drafts.delete(chatId);
+      store.clearChatDraft(chatId, true);
+      if (chatId === store.activeChatId) {
+        restoringChatDraft = true;
         inputText.value = "";
         cursorPos.value = 0;
         stagedFiles.value = [];
         stagedProjectFiles.value = [];
         selectedSkillNames.value = [];
         overridePeerPolicy.value = null;
+        restoringChatDraft = false;
         textareaRef.value?.focus();
       }
     };
@@ -1301,15 +1393,24 @@ watch(
   },
 );
 
+function handleWindowBeforeUnload(): void {
+  if (store.activeChatId) {
+    syncCurrentDraftToStore(store.activeChatId, true);
+  }
+}
+
 onMounted(() => {
   document.addEventListener("mousedown", handleOutsideMouseDown, true);
   window.addEventListener("focus", handleWindowFocusGitRefresh);
+  window.addEventListener("beforeunload", handleWindowBeforeUnload);
 });
 
 onBeforeUnmount(() => {
+  handleWindowBeforeUnload();
   stopComposerResize();
   document.removeEventListener("mousedown", handleOutsideMouseDown, true);
   window.removeEventListener("focus", handleWindowFocusGitRefresh);
+  window.removeEventListener("beforeunload", handleWindowBeforeUnload);
   if (fileSearchTimer !== null) {
     window.clearTimeout(fileSearchTimer);
     fileSearchTimer = null;

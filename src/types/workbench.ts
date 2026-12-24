@@ -24,6 +24,33 @@ export interface CloudSyncCandidate {
   path: string;
 }
 
+export interface SyncStreamPosition {
+  /** Highest byte offset read and framed (`已读取`). */
+  readOffset: number;
+  /** Highest contiguous offset either applied or durably quarantined (`已安全保存`). */
+  safelySavedOffset: number;
+  /** Highest contiguous offset business-applied and persisted (`已应用`). */
+  appliedOffset: number;
+  paused?: boolean;
+  pauseReason?: string;
+  backlogCount?: number;
+  firstGapOffset?: number;
+  minRequiredVersion?: string;
+}
+
+export interface QuarantinedSyncEvent {
+  streamKey: string;
+  spaceKey: string;
+  sourceOrder: number;
+  startOffset: number;
+  nextOffset: number;
+  rawLine: string;
+  reason: "unknown_schema" | "unknown_op" | "unknown_fields" | "blocked_behind_gap";
+  detectedDetails: string;
+  minRequiredVersion?: string;
+  quarantinedAt: string;
+}
+
 export interface SyncConfig {
   enabled: boolean;
   syncDir: string;
@@ -34,6 +61,7 @@ export interface SyncConfig {
   devRoots: string[];
   watermarks: Record<string, number>;
   watermarksByDir?: Record<string, Record<string, number>>;
+  streamPositionsByDir?: Record<string, Record<string, SyncStreamPosition>>;
   lastSyncedAt?: string;
 }
 
@@ -652,6 +680,18 @@ export interface DiscoveredAiProject {
   suggested_background: string;
 }
 
+export interface PersistedChatDraft {
+  chatId: string;
+  text: string;
+  projectFiles: ProjectFileEntry[];
+  skillNames: string[];
+  transientLocalFileNames: string[];
+  replyTo?: ReplyQuote | null;
+  overridePeerPolicy?: PeerReplyContextPolicy | null;
+  selectedGroupBotIds?: string[];
+  updatedAt: string;
+}
+
 export interface PersistedWorkbenchState {
   locale?: UiLocale;
   themeMode?: ThemeMode;
@@ -686,6 +726,8 @@ export interface PersistedWorkbenchState {
   pendingSyncOps?: SyncOpRecord[]; // Legacy, ownership unknown
   syncOutboxes?: Record<string, SyncOpRecord[]>;
   deferredSyncPatches?: Record<string, SyncOpRecord[]>;
+  quarantinedSyncEventsBySpace?: Record<string, QuarantinedSyncEvent[]>;
+  chatDraftsByChat?: Record<string, PersistedChatDraft>;
   localProjectPaths?: Record<string, LocalProjectPathBinding>;
   deletedProjectTombstones?: Record<string, string>;
   deletedRequirementTombstones?: Record<string, string>;

@@ -1161,4 +1161,7 @@ export const zhCN = {
   "safetyGate.locateSwitchHint": "确认后将自动保存当前筛选、视图和滚动位置，临时切换视图并高亮目标消息；浏览后可随时一键返回原位置。",
   "safetyGate.locateSwitchConfirmBtn": "临时切换并定位",
   "extConfirm.snapshotMetrics": "快照体积：原文 {raw} · 请求 {json} · 宿主输入 {host}（~{tokens} tok）",
+  "sync.pausedStreamsTitle": "⚠️ 部分同步数据流已暂停（保护未识别的新版事件）",
+  "sync.pausedStreamLine": "• {stream}：已应用 {applied} / 已安全保存 {saved} / 已读取 {read}（积压 {backlog} 条 · {reason}）",
+  "sync.pausedUpgradeHint": "未识别事件已无损隔离保存；升级至支持该格式的客户端版本后将按原顺序自动重放对账。",
 } as const;

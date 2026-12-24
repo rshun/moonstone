@@ -1163,4 +1163,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "safetyGate.locateSwitchHint": "Confirming saves your current filter, view and scroll position, switches view temporarily to highlight the target, and lets you return in one click.",
   "safetyGate.locateSwitchConfirmBtn": "Switch Temporarily & Locate",
   "extConfirm.snapshotMetrics": "Snapshot size: Raw {raw} · JSON {json} · Host {host} (~{tokens} tok)",
+  "sync.pausedStreamsTitle": "⚠️ Sync stream(s) paused to protect unrecognized newer events",
+  "sync.pausedStreamLine": "• {stream}: applied {applied} / safely saved {saved} / read {read} (backlog {backlog} · {reason})",
+  "sync.pausedUpgradeHint": "Unrecognized events are safely quarantined on disk and will replay in original order after upgrading Moonstone.",
 };
