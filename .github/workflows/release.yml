@@ -15,11 +15,17 @@ jobs:
       matrix:
         include:
           - platform: windows-latest
-            args: ""
+            target: x86_64-pc-windows-msvc
+            args: "--target x86_64-pc-windows-msvc --bundles nsis,msi"
+          - platform: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            args: "--target aarch64-pc-windows-msvc --bundles nsis,msi"
           - platform: macos-latest
-            args: "--target aarch64-apple-darwin"
-          - platform: macos-latest
-            args: "--target x86_64-apple-darwin"
+            target: aarch64-apple-darwin
+            args: "--target aarch64-apple-darwin --bundles dmg"
+          - platform: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            args: "--target x86_64-unknown-linux-gnu --bundles deb,rpm"
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -31,11 +37,17 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.target }}
 
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
+
+      - name: Install Linux Tauri system dependencies
+        if: startsWith(matrix.platform, 'ubuntu-')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf rpm
 
       - name: Install frontend dependencies
         run: npm install
@@ -46,7 +58,7 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Moonstone ${{ github.ref_name }}"
-          releaseBody: "Cross-platform multi-bot desktop workbench for agent-bot (Windows & macOS)."
+          releaseBody: "Cross-platform multi-bot desktop workbench for Moonstone (Windows x86-64/Arm64, macOS Arm64, Linux x86-64)."
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

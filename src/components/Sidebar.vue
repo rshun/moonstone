@@ -420,19 +420,6 @@ function statusBadgeLabel(status: RequirementStatus): string {
         </span>
         <span>Moonstone</span>
         <button
-          type="button"
-          class="mf-badge-v1 clickable"
-          :disabled="store.checkingAppUpdate"
-          :title="
-            store.checkingAppUpdate
-              ? t('sidebar.checkingUpdate')
-              : t('sidebar.verTooltip', { ver: store.appVersion })
-          "
-          @click="store.checkAppUpdate({ silent: false })"
-        >
-          {{ store.checkingAppUpdate ? t("sidebar.checkingUpdate") : `V${store.appVersion}` }}
-        </button>
-        <button
           v-if="store.appUpdateInfo?.update_available"
           type="button"
           class="mf-update-pill"
@@ -559,15 +546,6 @@ function statusBadgeLabel(status: RequirementStatus): string {
           </span>
         </span>
         <div class="mf-header-actions mf-group-header-actions" @click.stop>
-          <button
-            v-if="grp && scope === store.groups[0]?.id"
-            type="button"
-            class="mf-mini-btn"
-            :title="t('sidebar.menu.newGroupTitle')"
-            @click.stop="emit('open-group-modal', null)"
-          >
-            {{ t("sidebar.menu.newGroup") }}
-          </button>
           <button
             v-if="bot"
             type="button"

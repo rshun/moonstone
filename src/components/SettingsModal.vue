@@ -2,6 +2,7 @@
 import { diagnostic, sourceLabel } from "@/i18n/messages";
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useI18n, type I18nKey } from "@/i18n";
+import { BUILT_IN_QUICK_SNIPPETS } from "@/services/workspace";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type {
   CloudSyncCandidate,
@@ -9,6 +10,7 @@ import type {
   DetectedExtensionPathItem,
   McpServerSummary,
   McpSourceEntry,
+  QuickSnippet,
   ThemeMode,
   UsageLedgerSummary,
   UsageTotals,
@@ -25,7 +27,7 @@ const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const store = useWorkbenchStore();
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const PALETTE_I18N: Record<ColorPalette, { nameKey: I18nKey; descKey: I18nKey }> = {
   ocean: { nameKey: "palette.ocean.name", descKey: "palette.ocean.desc" },
   emerald: { nameKey: "palette.emerald.name", descKey: "palette.emerald.desc" },
@@ -35,7 +37,18 @@ const PALETTE_I18N: Record<ColorPalette, { nameKey: I18nKey; descKey: I18nKey }>
   graphite: { nameKey: "palette.graphite.name", descKey: "palette.graphite.desc" },
 };
 
-const activeTab = ref<"general" | "skills" | "mcp" | "usage" | "sync">("general");
+type SettingsTab =
+  | "general"
+  | "appearance"
+  | "shortcuts"
+  | "skills"
+  | "mcp"
+  | "snippets"
+  | "sync"
+  | "usage"
+  | "about";
+
+const activeTab = ref<SettingsTab>("general");
 const newSkillsDirInput = ref("");
 const skillSearch = ref("");
 const customMcpPathInput = ref("");
@@ -45,17 +58,194 @@ const probingServer = reactive<Record<string, boolean>>({});
 const expandedMcpTools = reactive<Record<string, boolean>>({});
 const zoomPercentDraft = ref<string>("100");
 const fontSizeDraft = ref<string>("14");
-const shortcutDraft = ref<string>("");
+const aiTimeoutDraft = ref<string>("");
 
-watch(
-  () => [props.open, store.globalShortcut] as const,
-  ([isOpen, curShortcut]) => {
-    if (isOpen) {
-      shortcutDraft.value = curShortcut || "";
-    }
+// Shortcuts tab state
+const editingShortcutId = ref<string | null>(null);
+const editingShortcutDraft = ref<string>("");
+
+interface ShortcutRow {
+  id: string;
+  labelKey: I18nKey;
+  current: string;
+  defaultBinding: string;
+  isGlobal?: boolean;
+}
+
+const shortcutRows = computed<ShortcutRow[]>(() => [
+  {
+    id: "globalWake",
+    labelKey: "settings.shortcutCmdGlobalWake",
+    current: store.globalShortcut || "",
+    defaultBinding: "",
+    isGlobal: true,
   },
-  { immediate: true },
-);
+  {
+    id: "quickSwitch",
+    labelKey: "settings.shortcutCmdQuickSwitch",
+    current: store.customShortcuts.quickSwitch || store.DEFAULT_APP_SHORTCUTS.quickSwitch,
+    defaultBinding: store.DEFAULT_APP_SHORTCUTS.quickSwitch,
+  },
+  {
+    id: "toggleSidebar",
+    labelKey: "settings.shortcutCmdToggleSidebar",
+    current: store.customShortcuts.toggleSidebar || store.DEFAULT_APP_SHORTCUTS.toggleSidebar,
+    defaultBinding: store.DEFAULT_APP_SHORTCUTS.toggleSidebar,
+  },
+  {
+    id: "zoomIn",
+    labelKey: "settings.shortcutCmdZoomIn",
+    current: store.customShortcuts.zoomIn || store.DEFAULT_APP_SHORTCUTS.zoomIn,
+    defaultBinding: store.DEFAULT_APP_SHORTCUTS.zoomIn,
+  },
+  {
+    id: "zoomOut",
+    labelKey: "settings.shortcutCmdZoomOut",
+    current: store.customShortcuts.zoomOut || store.DEFAULT_APP_SHORTCUTS.zoomOut,
+    defaultBinding: store.DEFAULT_APP_SHORTCUTS.zoomOut,
+  },
+  {
+    id: "zoomReset",
+    labelKey: "settings.shortcutCmdZoomReset",
+    current: store.customShortcuts.zoomReset || store.DEFAULT_APP_SHORTCUTS.zoomReset,
+    defaultBinding: store.DEFAULT_APP_SHORTCUTS.zoomReset,
+  },
+]);
+
+function startEditShortcut(row: ShortcutRow): void {
+  editingShortcutId.value = row.id;
+  editingShortcutDraft.value = row.current;
+}
+
+function cancelEditShortcut(): void {
+  editingShortcutId.value = null;
+  editingShortcutDraft.value = "";
+}
+
+function formatCapturedShortcut(ev: KeyboardEvent): string | null {
+  if (ev.key === "Escape") {
+    cancelEditShortcut();
+    return null;
+  }
+  if (["Control", "Shift", "Alt", "Meta"].includes(ev.key)) return null;
+  const parts: string[] = [];
+  if (ev.ctrlKey || ev.metaKey) parts.push("Ctrl");
+  if (ev.altKey) parts.push("Alt");
+  if (ev.shiftKey) parts.push("Shift");
+  if (parts.length === 0) return null;
+  let keyLabel = ev.key;
+  if (keyLabel === " ") keyLabel = "Space";
+  else if (keyLabel.length === 1) keyLabel = keyLabel.toUpperCase();
+  parts.push(keyLabel);
+  return parts.join("+");
+}
+
+function handleShortcutCaptureKeydown(ev: KeyboardEvent, row: ShortcutRow): void {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    void saveEditingShortcut(row);
+    return;
+  }
+  if (ev.key === "Escape") {
+    ev.preventDefault();
+    cancelEditShortcut();
+    return;
+  }
+  if (ev.key === "Backspace" && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+    return;
+  }
+  const captured = formatCapturedShortcut(ev);
+  if (captured) {
+    ev.preventDefault();
+    editingShortcutDraft.value = captured;
+  }
+}
+
+async function saveEditingShortcut(row: ShortcutRow): Promise<void> {
+  const val = editingShortcutDraft.value.trim();
+  if (row.isGlobal) {
+    const ok = await store.setGlobalShortcut(val);
+    if (ok) cancelEditShortcut();
+    return;
+  }
+  await store.setCustomShortcut(row.id, val);
+  cancelEditShortcut();
+}
+
+async function resetSingleShortcut(row: ShortcutRow): Promise<void> {
+  if (row.isGlobal) {
+    await store.setGlobalShortcut("");
+    if (editingShortcutId.value === row.id) cancelEditShortcut();
+    return;
+  }
+  await store.setCustomShortcut(row.id, "");
+  if (editingShortcutId.value === row.id) cancelEditShortcut();
+}
+
+async function handleResetAllShortcuts(): Promise<void> {
+  cancelEditShortcut();
+  await store.resetAllShortcuts();
+}
+
+// Snippets CRUD state
+const snippetSearch = ref("");
+const editingSnippetId = ref<string | null>(null);
+const snippetTitleDraft = ref("");
+const snippetContentDraft = ref("");
+
+const filteredCustomSnippets = computed<QuickSnippet[]>(() => {
+  const q = snippetSearch.value.trim().toLowerCase();
+  if (!q) return store.quickSnippets;
+  return store.quickSnippets.filter(
+    (s) => s.title.toLowerCase().includes(q) || s.content.toLowerCase().includes(q),
+  );
+});
+
+const filteredBuiltinSnippets = computed(() => {
+  const q = snippetSearch.value.trim().toLowerCase();
+  return BUILT_IN_QUICK_SNIPPETS.map((s) => ({
+    id: s.id,
+    title: locale.value === "en" ? s.titleEn : s.titleZh,
+    content: s.content,
+  })).filter(
+    (s) => !q || s.title.toLowerCase().includes(q) || s.content.toLowerCase().includes(q),
+  );
+});
+
+function startEditSnippet(sn: QuickSnippet): void {
+  editingSnippetId.value = sn.id;
+  snippetTitleDraft.value = sn.title;
+  snippetContentDraft.value = sn.content;
+}
+
+function cancelEditSnippet(): void {
+  editingSnippetId.value = null;
+  snippetTitleDraft.value = "";
+  snippetContentDraft.value = "";
+}
+
+async function handleSaveSnippet(): Promise<void> {
+  const title = snippetTitleDraft.value.trim();
+  const content = snippetContentDraft.value.trim();
+  if (!title || !content) return;
+  await store.saveQuickSnippet({
+    id: editingSnippetId.value || undefined,
+    title,
+    content,
+  });
+  cancelEditSnippet();
+}
+
+async function handleDeleteSnippet(id: string): Promise<void> {
+  if (editingSnippetId.value === id) {
+    cancelEditSnippet();
+  }
+  await store.deleteQuickSnippet(id);
+}
+
+async function copyBuiltinSnippetToMine(title: string, content: string): Promise<void> {
+  await store.saveQuickSnippet({ title, content });
+}
 
 // Usage stats tab state (FR-OBS-01)
 const usageRangeDays = ref<number | undefined>(30);
@@ -70,6 +260,7 @@ const priceDraftOutput = ref("0");
 // Cloud Sync tab state (FR-SYNC-01)
 const syncDirDraft = ref("");
 const syncDevRootsDraft = ref("");
+const syncIntervalDraft = ref("");
 const syncCandidates = ref<CloudSyncCandidate[]>([]);
 const detectingCloudDirs = ref(false);
 const syncPassphraseDraft = ref("");
@@ -78,10 +269,17 @@ const syncActionNotice = ref("");
 watch(
   () => [props.open, activeTab.value] as const,
   ([isOpen, tab]) => {
-    if (!isOpen || tab !== "sync") return;
-    syncDirDraft.value = store.syncConfig.syncDir || "";
-    syncDevRootsDraft.value = (store.syncConfig.devRoots || []).join("\n");
-    syncActionNotice.value = "";
+    if (!isOpen) return;
+    if (tab === "sync") {
+      syncDirDraft.value = store.syncConfig.syncDir || "";
+      syncDevRootsDraft.value = (store.syncConfig.devRoots || []).join("\n");
+      syncIntervalDraft.value = store.syncConfig.syncIntervalMinutes
+        ? String(store.syncConfig.syncIntervalMinutes)
+        : "";
+      syncActionNotice.value = "";
+    } else if (tab === "usage") {
+      void refreshUsageSummary();
+    }
   },
   { immediate: true },
 );
@@ -108,15 +306,57 @@ async function handlePickSyncDir(): Promise<void> {
   syncActionNotice.value = t("sync.noticeSavedConfig");
 }
 
+function parseOptionalPositiveMinutes(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  return Math.round(num);
+}
+
 async function saveSyncFolderAndRoots(): Promise<void> {
   if (store.syncStatus === "syncing") return;
   const roots = syncDevRootsDraft.value
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean);
-  await store.configureSync({ syncDir: syncDirDraft.value.trim(), devRoots: roots });
+  const mins = parseOptionalPositiveMinutes(syncIntervalDraft.value);
+  await store.configureSync({
+    syncDir: syncDirDraft.value.trim(),
+    devRoots: roots,
+    syncIntervalMinutes: mins,
+  });
   syncDirDraft.value = store.syncConfig.syncDir;
+  syncIntervalDraft.value = store.syncConfig.syncIntervalMinutes
+    ? String(store.syncConfig.syncIntervalMinutes)
+    : "";
   syncActionNotice.value = t("sync.noticeSavedConfig");
+}
+
+async function commitSyncInterval(): Promise<void> {
+  if (store.syncStatus === "syncing") return;
+  const mins = parseOptionalPositiveMinutes(syncIntervalDraft.value);
+  await store.configureSync({ syncIntervalMinutes: mins });
+  syncIntervalDraft.value = store.syncConfig.syncIntervalMinutes
+    ? String(store.syncConfig.syncIntervalMinutes)
+    : "";
+}
+
+async function resetSyncIntervalDefault(): Promise<void> {
+  if (store.syncStatus === "syncing") return;
+  syncIntervalDraft.value = "";
+  await store.configureSync({ syncIntervalMinutes: undefined });
+}
+
+async function commitAiTimeout(): Promise<void> {
+  const mins = parseOptionalPositiveMinutes(aiTimeoutDraft.value);
+  await store.setAiTimeoutMinutes(mins);
+  aiTimeoutDraft.value = store.aiTimeoutMinutes ? String(store.aiTimeoutMinutes) : "";
+}
+
+async function resetAiTimeoutDefault(): Promise<void> {
+  aiTimeoutDraft.value = "";
+  await store.setAiTimeoutMinutes(undefined);
 }
 
 async function handleSavePassphrase(): Promise<void> {
@@ -217,7 +457,12 @@ async function refreshUsageSummary(days = usageRangeDays.value): Promise<void> {
   try {
     usageSummary.value = await getUsageLedgerSummaryNative(days);
   } catch (err) {
-    usageError.value = err instanceof Error ? err.message : typeof err === "string" ? err : t("settings.msg.usageReadFailed");
+    usageError.value =
+      err instanceof Error
+        ? err.message
+        : typeof err === "string"
+          ? err
+          : t("settings.msg.usageReadFailed");
   } finally {
     loadingUsage.value = false;
   }
@@ -291,6 +536,8 @@ watch(
     if (isOpen) {
       zoomPercentDraft.value = String(Math.round(store.effectiveUiZoom * 100));
       fontSizeDraft.value = String(store.messageFontSize);
+      aiTimeoutDraft.value = store.aiTimeoutMinutes ? String(store.aiTimeoutMinutes) : "";
+      cancelEditShortcut();
       void store.refreshExtensions(store.activeProject?.workDir);
       if (activeTab.value === "usage") {
         void refreshUsageSummary();
@@ -298,12 +545,6 @@ watch(
     }
   },
 );
-
-watch(activeTab, (tab) => {
-  if (tab === "usage" && props.open) {
-    void refreshUsageSummary();
-  }
-});
 
 watch(
   () => store.effectiveUiZoom,
@@ -403,7 +644,9 @@ async function togglePresetMcpSource(item: DetectedExtensionPathItem): Promise<v
   if (existing) {
     await store.toggleMcpSourceEnabled(existing.id);
     store.showToast(
-      existing.enabled ? t("settings.msg.mcpSourcePaused", { label: sourceLabel(existing.label) }) : t("settings.msg.mcpSourceEnabled", { label: sourceLabel(existing.label) }),
+      existing.enabled
+        ? t("settings.msg.mcpSourcePaused", { label: sourceLabel(existing.label) })
+        : t("settings.msg.mcpSourceEnabled", { label: sourceLabel(existing.label) }),
     );
     return;
   }
@@ -465,7 +708,8 @@ async function addCustomMcpSource(): Promise<void> {
     return;
   }
   const baseName = nextPath.split(/[\\/]/).filter(Boolean).pop() || "custom";
-  const label = customMcpLabelInput.value.trim() || t("settings.msg.mcpCustomLabel", { name: baseName });
+  const label =
+    customMcpLabelInput.value.trim() || t("settings.msg.mcpCustomLabel", { name: baseName });
   const inferredId = `custom-${baseName.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_-]/g, "-").toLowerCase() || "src"}`;
   await store.upsertMcpSource({
     id: inferredId,
@@ -500,21 +744,24 @@ async function handleProbeMcp(srv: McpServerSummary): Promise<void> {
     const res = await store.probeMcpServer(srv.key);
     if (res.ok) {
       expandedMcpTools[srv.key] = true;
-      store.showToast(
-        t("settings.msg.mcpProbeOk", { source: sourceLabel(srv.sourceLabel), name: srv.name, count: res.tools.length, latency: res.latencyMs }),
-      );
-    } else {
-      store.showToast(t("settings.msg.mcpProbeFailed", { name: srv.name, error: res.error || t("settings.msg.connectionError") }), 4500);
     }
   } catch (err) {
-    store.showToast(err instanceof Error ? err.message : String(err), 4500);
+    store.mcpProbeResults[srv.key] = {
+      ok: false,
+      serverKey: srv.key,
+      serverName: srv.name,
+      transport: srv.transport,
+      tools: [],
+      latencyMs: 0,
+      error: err instanceof Error ? err.message : String(err),
+    };
   } finally {
     probingServer[srv.key] = false;
   }
 }
 
 function handleKeydown(ev: KeyboardEvent): void {
-  if (props.open && ev.key === "Escape") {
+  if (props.open && ev.key === "Escape" && !editingShortcutId.value) {
     emit("close");
   }
 }
@@ -536,1114 +783,1480 @@ onBeforeUnmount(() => {
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
       </div>
 
-      <div class="mf-settings-tabs" role="tablist" :aria-label="t('settings.title')">
-        <button
-          type="button"
-          class="mf-settings-tab"
-          :class="{ active: activeTab === 'general' }"
-          @click="activeTab = 'general'"
-        >
-          {{ t("settings.tabGeneral") }}
-        </button>
-        <button
-          type="button"
-          class="mf-settings-tab"
-          :class="{ active: activeTab === 'skills' }"
-          @click="activeTab = 'skills'"
-        >
-          {{ t("settings.tabSkills", { count: store.skills.filter((s) => s.enabled).length }) }}
-        </button>
-        <button
-          type="button"
-          class="mf-settings-tab"
-          :class="{ active: activeTab === 'mcp' }"
-          @click="activeTab = 'mcp'"
-        >
-          {{ t("settings.tabMcp", { count: store.mcpServers.filter((s) => s.enabled && !s.configError).length }) }}
-        </button>
-        <button
-          type="button"
-          class="mf-settings-tab"
-          :class="{ active: activeTab === 'usage' }"
-          @click="activeTab = 'usage'"
-        >
-          {{ t("settings.tabUsage") }}
-        </button>
-        <button
-          type="button"
-          class="mf-settings-tab"
-          :class="{ active: activeTab === 'sync' }"
-          @click="activeTab = 'sync'"
-        >
-          {{ t("settings.tabSync") }}
-        </button>
-      </div>
-
-      <div v-if="activeTab === 'general'" class="mf-modal-body mf-settings-body">
-        <!-- 0. Language (FR-I18N-01) -->
-        <section class="mf-settings-section">
-          <div class="mf-settings-row">
-            <div>
-              <div class="mf-settings-section-title">{{ t("settings.languageLabel") }}</div>
-              <div class="mf-muted">{{ t("settings.languageHint") }}</div>
-            </div>
-            <div class="mf-theme-switch mf-lang-switch" role="group" aria-label="Interface Language">
-              <button
-                type="button"
-                :class="{ active: store.uiLocale === 'zh-CN' }"
-                @click="store.setUiLocale('zh-CN')"
-              >
-                {{ t("settings.languageZh") }}
-              </button>
-              <button
-                type="button"
-                :class="{ active: store.uiLocale === 'en' }"
-                @click="store.setUiLocale('en')"
-              >
-                {{ t("settings.languageEn") }}
-              </button>
-            </div>
-          </div>
-        </section>
-
-        <!-- 1. Light / Dark / System -->
-        <section class="mf-settings-section">
-          <div class="mf-settings-row">
-            <div>
-              <div class="mf-settings-section-title">{{ t("settings.themeMode") }}</div>
-              <div class="mf-muted">{{ t("settings.themeModeDesc") }}</div>
-            </div>
-            <div class="mf-theme-switch" role="group" :aria-label="t('settings.themeMode')">
-              <button
-                type="button"
-                :class="{ active: store.themeMode === 'light' }"
-                @click="switchTheme('light')"
-              >
-                {{ t("settings.themeLight") }}
-              </button>
-              <button
-                type="button"
-                :class="{ active: store.themeMode === 'dark' }"
-                @click="switchTheme('dark')"
-              >
-                {{ t("settings.themeDark") }}
-              </button>
-              <button
-                type="button"
-                :class="{ active: store.themeMode === 'system' }"
-                @click="switchTheme('system')"
-              >
-                {{ t("settings.themeSystem") }}
-              </button>
-            </div>
-          </div>
-        </section>
-
-        <!-- 2. Theme Color Palette -->
-        <section class="mf-settings-section">
-          <div class="mf-settings-section-title">{{ t("settings.palette") }}</div>
-          <div class="mf-settings-palette-grid">
+      <div class="mf-settings-layout">
+        <!-- Left Navigation Sidebar -->
+        <nav class="mf-settings-nav" role="tablist" :aria-label="t('settings.title')">
+          <!-- Group 1: Settings -->
+          <div class="mf-settings-nav-group">
+            <div class="mf-settings-nav-group-label">{{ t("settings.groupSettings") }}</div>
             <button
-              v-for="pal in THEME_PALETTES"
-              :key="pal.id"
               type="button"
-              class="mf-settings-palette-card"
-              :class="{ active: store.colorPalette === pal.id }"
-              @click="selectPalette(pal.id)"
+              role="tab"
+              class="mf-settings-nav-item"
+              :class="{ active: activeTab === 'general' }"
+              :aria-selected="activeTab === 'general'"
+              @click="activeTab = 'general'"
             >
-              <span class="mf-palette-swatch" :style="{ backgroundColor: pal.swatch }" />
-              <div class="mf-settings-palette-info">
-                <div class="mf-palette-name">{{ t(PALETTE_I18N[pal.id].nameKey) }}</div>
-                <div class="mf-palette-desc">{{ t(PALETTE_I18N[pal.id].descKey) }}</div>
+              <span class="mf-settings-nav-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="4" y1="6" x2="20" y2="6" />
+                  <circle cx="9" cy="6" r="2" />
+                  <line x1="4" y1="12" x2="20" y2="12" />
+                  <circle cx="15" cy="12" r="2" />
+                  <line x1="4" y1="18" x2="20" y2="18" />
+                  <circle cx="11" cy="18" r="2" />
+                </svg>
+              </span>
+              <span>{{ t("settings.tabGeneral") }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="mf-settings-nav-item"
+              :class="{ active: activeTab === 'appearance' }"
+              :aria-selected="activeTab === 'appearance'"
+              @click="activeTab = 'appearance'"
+            >
+              <span class="mf-settings-nav-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="9" />
+                  <circle cx="9.5" cy="9.5" r="1.2" fill="currentColor" stroke="none" />
+                  <circle cx="14.5" cy="9.5" r="1.2" fill="currentColor" stroke="none" />
+                  <circle cx="8.5" cy="13.5" r="1.2" fill="currentColor" stroke="none" />
+                  <path d="M14.5 14a2.5 2.5 0 0 0 2.5 2.5h1.5" />
+                </svg>
+              </span>
+              <span>{{ t("settings.tabAppearance") }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="mf-settings-nav-item"
+              :class="{ active: activeTab === 'shortcuts' }"
+              :aria-selected="activeTab === 'shortcuts'"
+              @click="activeTab = 'shortcuts'"
+            >
+              <span class="mf-settings-nav-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="2" y="5" width="20" height="14" rx="2.5" />
+                  <path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M9 15h6" />
+                </svg>
+              </span>
+              <span>{{ t("settings.tabShortcuts") }}</span>
+            </button>
+          </div>
+
+          <!-- Group 2: Features -->
+          <div class="mf-settings-nav-group">
+            <div class="mf-settings-nav-group-label">{{ t("settings.groupFeatures") }}</div>
+            <button
+              type="button"
+              role="tab"
+              class="mf-settings-nav-item"
+              :class="{ active: activeTab === 'skills' }"
+              :aria-selected="activeTab === 'skills'"
+              @click="activeTab = 'skills'"
+            >
+              <span class="mf-settings-nav-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
+                  <path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z" />
+                </svg>
+              </span>
+              <span>{{ t("settings.tabSkills") }}</span>
+              <span class="mf-settings-nav-badge">{{ store.skills.filter((s) => s.enabled).length }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="mf-settings-nav-item"
+              :class="{ active: activeTab === 'mcp' }"
+              :aria-selected="activeTab === 'mcp'"
+              @click="activeTab = 'mcp'"
+            >
+              <span class="mf-settings-nav-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0V8zM12 17v4" />
+                </svg>
+              </span>
+              <span>{{ t("settings.tabMcp") }}</span>
+              <span class="mf-settings-nav-badge">
+                {{ store.mcpServers.filter((s) => s.enabled && !s.configError).length }}
+              </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="mf-settings-nav-item"
+              :class="{ active: activeTab === 'snippets' }"
+              :aria-selected="activeTab === 'snippets'"
+              @click="activeTab = 'snippets'"
+            >
+              <span class="mf-settings-nav-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <polygon points="13 2 4 14 12 14 11 22 20 10 12 10 13 2" />
+                </svg>
+              </span>
+              <span>{{ t("settings.tabSnippets") }}</span>
+              <span class="mf-settings-nav-badge">{{ store.quickSnippets.length }}</span>
+            </button>
+          </div>
+
+          <!-- Group 3: Data -->
+          <div class="mf-settings-nav-group">
+            <div class="mf-settings-nav-group-label">{{ t("settings.groupData") }}</div>
+            <button
+              type="button"
+              role="tab"
+              class="mf-settings-nav-item"
+              :class="{ active: activeTab === 'sync' }"
+              :aria-selected="activeTab === 'sync'"
+              @click="activeTab = 'sync'"
+            >
+              <span class="mf-settings-nav-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M20 16.2A4.5 4.5 0 0 0 17.5 8h-1.8A7 7 0 1 0 4 14.9" />
+                  <path d="M8 16l4-4 4 4M12 12v9" />
+                </svg>
+              </span>
+              <span>{{ t("settings.tabSync") }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="mf-settings-nav-item"
+              :class="{ active: activeTab === 'usage' }"
+              :aria-selected="activeTab === 'usage'"
+              @click="activeTab = 'usage'"
+            >
+              <span class="mf-settings-nav-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="18" y1="20" x2="18" y2="10" />
+                  <line x1="12" y1="20" x2="12" y2="4" />
+                  <line x1="6" y1="20" x2="6" y2="14" />
+                </svg>
+              </span>
+              <span>{{ t("settings.tabUsage") }}</span>
+            </button>
+          </div>
+
+          <!-- Group 4: About -->
+          <div class="mf-settings-nav-group">
+            <div class="mf-settings-nav-group-label">{{ t("settings.groupAbout") }}</div>
+            <button
+              type="button"
+              role="tab"
+              class="mf-settings-nav-item"
+              :class="{ active: activeTab === 'about' }"
+              :aria-selected="activeTab === 'about'"
+              @click="activeTab = 'about'"
+            >
+              <span class="mf-settings-nav-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="9" />
+                  <line x1="12" y1="16" x2="12" y2="12" />
+                  <line x1="12" y1="8" x2="12.01" y2="8" />
+                </svg>
+              </span>
+              <span>{{ t("settings.tabAbout") }}</span>
+            </button>
+          </div>
+        </nav>
+
+        <!-- Right Detail Content -->
+        <div class="mf-settings-content">
+          <!-- 1. General (Regular + Notifications) -->
+          <template v-if="activeTab === 'general'">
+            <h4 class="mf-settings-group-heading">{{ t("settings.generalRegularTitle") }}</h4>
+            <section class="mf-settings-section">
+              <!-- Language -->
+              <div class="mf-settings-row">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("settings.languageLabel") }}</div>
+                  <div class="mf-muted">{{ t("settings.languageHint") }}</div>
+                </div>
+                <div class="mf-theme-switch mf-lang-switch" role="group" aria-label="Interface Language">
+                  <button
+                    type="button"
+                    :class="{ active: store.uiLocale === 'zh-CN' }"
+                    @click="store.setUiLocale('zh-CN')"
+                  >
+                    {{ t("settings.languageZh") }}
+                  </button>
+                  <button
+                    type="button"
+                    :class="{ active: store.uiLocale === 'en' }"
+                    @click="store.setUiLocale('en')"
+                  >
+                    {{ t("settings.languageEn") }}
+                  </button>
+                </div>
               </div>
-            </button>
-          </div>
-        </section>
 
-        <!-- 3. Font Size & UI Zoom -->
-        <section class="mf-settings-section">
-          <div class="mf-settings-row">
-            <div>
-              <div class="mf-settings-section-title">{{ t("settings.zoom") }}</div>
-              <div class="mf-muted">{{ t("settings.zoomDesc") }}</div>
-            </div>
-            <div class="mf-theme-switch mf-zoom-control" role="group" :aria-label="t('settings.zoom')">
-              <button type="button" title="Ctrl+-" @click="store.adjustUiZoom(-0.05)">
-                A-
-              </button>
-              <label class="mf-zoom-input-wrap">
-                <input
-                  v-model="zoomPercentDraft"
-                  type="number"
-                  min="85"
-                  max="150"
-                  step="5"
-                  class="mf-zoom-number-input"
-                  :aria-label="t('settings.zoom')"
-                  @keydown.enter.prevent="commitZoomInput"
-                  @blur="commitZoomInput"
-                />
-                <span class="mf-zoom-unit">%</span>
-              </label>
-              <button type="button" title="Ctrl++" @click="store.adjustUiZoom(0.05)">
-                A+
-              </button>
-              <button
-                type="button"
-                :class="{ active: store.uiZoomMode === 'auto' }"
-                @click="store.resetUiZoomAuto()"
-              >
-                {{ t("settings.zoomAuto") }}
-              </button>
-            </div>
-          </div>
-
-          <div class="mf-settings-row mf-settings-row-sub">
-            <div>
-              <div class="mf-settings-section-title">{{ t("settings.fontSize") }}</div>
-              <div class="mf-muted">{{ t("settings.fontSizeDesc") }}</div>
-            </div>
-            <div class="mf-theme-switch mf-zoom-control" role="group" :aria-label="t('settings.fontSize')">
-              <button
-                type="button"
-                @click="store.setMessageFontSize(store.messageFontSize - 1)"
-              >
-                -
-              </button>
-              <label class="mf-zoom-input-wrap">
-                <input
-                  v-model="fontSizeDraft"
-                  type="number"
-                  min="12"
-                  max="24"
-                  step="1"
-                  class="mf-zoom-number-input"
-                  :aria-label="t('settings.fontSize')"
-                  @keydown.enter.prevent="commitFontSizeInput"
-                  @blur="commitFontSizeInput"
-                />
-                <span class="mf-zoom-unit">px</span>
-              </label>
-              <button
-                type="button"
-                @click="store.setMessageFontSize(store.messageFontSize + 1)"
-              >
-                +
-              </button>
-              <button
-                type="button"
-                :class="{ active: store.messageFontSize === 14 }"
-                @click="store.setMessageFontSize(14)"
-              >
-                {{ t("settings.fontSizeDefault") }}
-              </button>
-            </div>
-          </div>
-        </section>
-
-        <!-- 4. Desktop Push Notifications -->
-        <section class="mf-settings-section">
-          <div class="mf-settings-row">
-            <div>
-              <div class="mf-settings-section-title">{{ t("settings.notifications") }}</div>
-              <div class="mf-muted">{{ t("settings.notificationsDesc") }}</div>
-            </div>
-            <button
-              type="button"
-              class="mf-btn"
-              :class="{ primary: store.desktopNotifications }"
-              @click="store.toggleDesktopNotifications()"
-            >
-              {{ store.desktopNotifications ? t("settings.notificationsOn") : t("settings.notificationsOff") }}
-            </button>
-          </div>
-        </section>
-
-        <!-- 5. App Updates -->
-        <section class="mf-settings-section">
-          <div class="mf-settings-row">
-            <div>
-              <div class="mf-settings-section-title">{{ t("settings.updatesTitle") }}</div>
-              <div class="mf-muted">
-                {{
-                  store.autoCheckUpdates
-                    ? t("settings.updatesAutoDesc", { ver: store.appVersion })
-                    : t("settings.updatesManualDesc", { ver: store.appVersion })
-                }}
+              <!-- UI Zoom -->
+              <div class="mf-settings-row mf-settings-row-sub">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("settings.zoom") }}</div>
+                  <div class="mf-muted">{{ t("settings.zoomDesc") }}</div>
+                </div>
+                <div class="mf-theme-switch mf-zoom-control" role="group" :aria-label="t('settings.zoom')">
+                  <button type="button" title="Ctrl+-" @click="store.adjustUiZoom(-0.05)">
+                    A-
+                  </button>
+                  <label class="mf-zoom-input-wrap">
+                    <input
+                      v-model="zoomPercentDraft"
+                      type="number"
+                      min="85"
+                      max="150"
+                      step="5"
+                      class="mf-zoom-number-input"
+                      :aria-label="t('settings.zoom')"
+                      @keydown.enter.prevent="commitZoomInput"
+                      @blur="commitZoomInput"
+                    />
+                    <span class="mf-zoom-unit">%</span>
+                  </label>
+                  <button type="button" title="Ctrl++" @click="store.adjustUiZoom(0.05)">
+                    A+
+                  </button>
+                  <button
+                    type="button"
+                    :class="{ active: store.uiZoomMode === 'auto' }"
+                    @click="store.resetUiZoomAuto()"
+                  >
+                    {{ t("settings.zoomAuto") }}
+                  </button>
+                </div>
               </div>
-            </div>
-            <div class="mf-settings-actions-inline">
-              <button
-                type="button"
-                class="mf-btn"
-                :class="{ primary: store.autoCheckUpdates }"
-                @click="store.toggleAutoCheckUpdates()"
-              >
-                {{ store.autoCheckUpdates ? t("settings.autoUpdatesOn") : t("settings.autoUpdatesOff") }}
-              </button>
-              <button
-                v-if="store.appUpdateInfo?.update_available"
-                type="button"
-                class="mf-btn primary"
-                @click="
-                  emit('close');
-                  store.openAppUpdateModal();
-                "
-              >
-                {{ t("settings.updateNow", { ver: store.appUpdateInfo.latest_version }) }}
-              </button>
-              <button
-                v-else
-                type="button"
-                class="mf-btn"
-                :disabled="store.checkingAppUpdate"
-                @click="store.checkAppUpdate({ silent: false })"
-              >
-                {{
-                  store.checkingAppUpdate
-                    ? t("sidebar.checkingUpdate")
-                    : store.appUpdateLastStatus === "latest"
-                      ? t("settings.updateLatest")
-                      : t("settings.checkUpdateBtn")
-                }}
-              </button>
-            </div>
-          </div>
-        </section>
 
-        <!-- 6. Desktop Tray & Global Shortcut (FR-DESK-01) -->
-        <section class="mf-settings-section">
-          <div class="mf-settings-section-title">{{ t("settings.trayTitle") }}</div>
+              <!-- Message Font Size -->
+              <div class="mf-settings-row mf-settings-row-sub">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("settings.fontSize") }}</div>
+                  <div class="mf-muted">{{ t("settings.fontSizeDesc") }}</div>
+                </div>
+                <div class="mf-theme-switch mf-zoom-control" role="group" :aria-label="t('settings.fontSize')">
+                  <button
+                    type="button"
+                    @click="store.setMessageFontSize(store.messageFontSize - 1)"
+                  >
+                    -
+                  </button>
+                  <label class="mf-zoom-input-wrap">
+                    <input
+                      v-model="fontSizeDraft"
+                      type="number"
+                      min="12"
+                      max="24"
+                      step="1"
+                      class="mf-zoom-number-input"
+                      :aria-label="t('settings.fontSize')"
+                      @keydown.enter.prevent="commitFontSizeInput"
+                      @blur="commitFontSizeInput"
+                    />
+                    <span class="mf-zoom-unit">px</span>
+                  </label>
+                  <button
+                    type="button"
+                    @click="store.setMessageFontSize(store.messageFontSize + 1)"
+                  >
+                    +
+                  </button>
+                  <button
+                    type="button"
+                    :class="{ active: store.messageFontSize === 14 }"
+                    @click="store.setMessageFontSize(14)"
+                  >
+                    {{ t("settings.fontSizeDefault") }}
+                  </button>
+                </div>
+              </div>
 
-          <div class="mf-settings-row">
-            <div>
-              <div>{{ t("settings.closeToTray") }}</div>
-              <div class="mf-muted">{{ t("settings.closeToTrayDesc") }}</div>
-            </div>
-            <button
-              type="button"
-              class="mf-btn"
-              :class="{ primary: store.closeToTray }"
-              @click="void store.setCloseToTray(!store.closeToTray)"
-            >
-              {{ store.closeToTray ? t("settings.closeToTrayOn") : t("settings.closeToTrayOff") }}
-            </button>
-          </div>
+              <!-- AI Timeout (minutes) -->
+              <div class="mf-settings-row mf-settings-row-sub">
+                <div style="flex: 1; min-width: 200px">
+                  <div class="mf-settings-section-title">{{ t("settings.aiTimeoutLabel") }}</div>
+                  <div class="mf-muted">{{ t("settings.aiTimeoutDesc") }}</div>
+                </div>
+                <div class="mf-settings-actions-inline">
+                  <label class="mf-zoom-input-wrap" style="border: 1px solid var(--border); border-radius: 8px; padding: 2px 8px">
+                    <input
+                      v-model="aiTimeoutDraft"
+                      type="number"
+                      min="1"
+                      max="120"
+                      step="1"
+                      class="mf-zoom-number-input"
+                      style="width: 64px"
+                      :placeholder="t('settings.aiTimeoutPlaceholder')"
+                      :aria-label="t('settings.aiTimeoutLabel')"
+                      @keydown.enter.prevent="commitAiTimeout"
+                      @blur="commitAiTimeout"
+                    />
+                    <span class="mf-zoom-unit">{{ t("settings.aiTimeoutUnit") }}</span>
+                  </label>
+                  <button
+                    v-if="store.aiTimeoutMinutes"
+                    type="button"
+                    class="mf-mini-btn"
+                    @click="resetAiTimeoutDefault"
+                  >
+                    {{ t("settings.aiTimeoutDefaultBtn") }}
+                  </button>
+                </div>
+              </div>
 
-          <div class="mf-settings-row mf-shortcut-row">
-            <div>
-              <div>{{ t("settings.globalShortcut") }}</div>
-              <div class="mf-muted">{{ t("settings.globalShortcutDesc") }}</div>
-            </div>
-            <div class="mf-shortcut-controls">
-              <div class="mf-settings-actions-inline">
-                <input
-                  v-model="shortcutDraft"
-                  type="text"
-                  class="mf-input mf-shortcut-input"
-                  :placeholder="t('settings.globalShortcutPlaceholder')"
-                  @keydown.enter.prevent="void store.setGlobalShortcut(shortcutDraft)"
-                />
+              <!-- Close to Tray -->
+              <div class="mf-settings-row mf-settings-row-sub">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("settings.closeToTray") }}</div>
+                  <div class="mf-muted">{{ t("settings.closeToTrayDesc") }}</div>
+                </div>
                 <button
-                  type="button"
-                  class="mf-btn primary"
-                  @click="void store.setGlobalShortcut(shortcutDraft)"
-                >
-                  {{ t("settings.globalShortcutApply") }}
-                </button>
-                <button
-                  v-if="store.globalShortcut || shortcutDraft"
                   type="button"
                   class="mf-btn"
-                  @click="
-                    shortcutDraft = '';
-                    void store.setGlobalShortcut('');
-                  "
+                  :class="{ primary: store.closeToTray }"
+                  @click="void store.setCloseToTray(!store.closeToTray)"
                 >
-                  {{ t("settings.globalShortcutClear") }}
+                  {{ store.closeToTray ? t("settings.closeToTrayOn") : t("settings.closeToTrayOff") }}
                 </button>
               </div>
-              <div class="mf-shortcut-presets">
+            </section>
+
+            <h4 class="mf-settings-group-heading">{{ t("settings.generalNotificationsTitle") }}</h4>
+            <section class="mf-settings-section">
+              <div class="mf-settings-row">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("settings.notifications") }}</div>
+                  <div class="mf-muted">{{ t("settings.notificationsDesc") }}</div>
+                </div>
                 <button
-                  v-for="preset in ['Ctrl+Shift+M', 'Alt+Space', 'Ctrl+Alt+M']"
-                  :key="preset"
                   type="button"
-                  class="mf-mini-btn"
-                  :class="{ primary: store.globalShortcut === preset }"
-                  @click="
-                    shortcutDraft = preset;
-                    void store.setGlobalShortcut(preset);
-                  "
+                  class="mf-btn"
+                  :class="{ primary: store.desktopNotifications }"
+                  @click="store.toggleDesktopNotifications()"
                 >
-                  {{ preset }}
+                  {{ store.desktopNotifications ? t("settings.notificationsOn") : t("settings.notificationsOff") }}
                 </button>
               </div>
+            </section>
+          </template>
+
+          <!-- 2. Appearance (Theme + Palette) -->
+          <template v-else-if="activeTab === 'appearance'">
+            <section class="mf-settings-section">
+              <div class="mf-settings-row">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("settings.themeMode") }}</div>
+                  <div class="mf-muted">{{ t("settings.themeModeDesc") }}</div>
+                </div>
+                <div class="mf-theme-switch" role="group" :aria-label="t('settings.themeMode')">
+                  <button
+                    type="button"
+                    :class="{ active: store.themeMode === 'light' }"
+                    @click="switchTheme('light')"
+                  >
+                    {{ t("settings.themeLight") }}
+                  </button>
+                  <button
+                    type="button"
+                    :class="{ active: store.themeMode === 'dark' }"
+                    @click="switchTheme('dark')"
+                  >
+                    {{ t("settings.themeDark") }}
+                  </button>
+                  <button
+                    type="button"
+                    :class="{ active: store.themeMode === 'system' }"
+                    @click="switchTheme('system')"
+                  >
+                    {{ t("settings.themeSystem") }}
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <section class="mf-settings-section">
+              <div class="mf-settings-section-title">{{ t("settings.palette") }}</div>
+              <div class="mf-settings-palette-grid">
+                <button
+                  v-for="pal in THEME_PALETTES"
+                  :key="pal.id"
+                  type="button"
+                  class="mf-settings-palette-card"
+                  :class="{ active: store.colorPalette === pal.id }"
+                  @click="selectPalette(pal.id)"
+                >
+                  <span class="mf-palette-swatch" :style="{ backgroundColor: pal.swatch }" />
+                  <div class="mf-settings-palette-info">
+                    <div class="mf-palette-name">{{ t(PALETTE_I18N[pal.id].nameKey) }}</div>
+                    <div class="mf-palette-desc">{{ t(PALETTE_I18N[pal.id].descKey) }}</div>
+                  </div>
+                </button>
+              </div>
+            </section>
+          </template>
+
+          <!-- 3. Shortcuts (Reset Default + Command / Key / Action list) -->
+          <template v-else-if="activeTab === 'shortcuts'">
+            <section class="mf-settings-section">
+              <div class="mf-settings-row">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("settings.shortcutsTitle") }}</div>
+                  <div class="mf-muted">{{ t("settings.shortcutsDesc") }}</div>
+                </div>
+                <button type="button" class="mf-btn" @click="handleResetAllShortcuts">
+                  {{ t("settings.shortcutsResetAll") }}
+                </button>
+              </div>
+
               <div v-if="store.globalShortcutError" class="mf-error-text">
                 {{ diagnostic(store.globalShortcutError) }}
               </div>
-            </div>
-          </div>
-        </section>
-      </div>
 
-      <!-- Tab 2: Skills -->
-      <div v-else-if="activeTab === 'skills'" class="mf-modal-body mf-settings-body">
-        <section class="mf-settings-section">
-          <div class="mf-settings-row">
-            <div>
-              <div class="mf-settings-section-title">{{ t("settings.skillsConfigTitle") }}</div>
-              <div class="mf-muted">
-                {{ t("settings.skillsConfigFile") }} <code>{{ store.detectedExtensionPaths.configPath }}</code>
+              <div class="mf-shortcuts-table-wrap">
+                <table class="mf-shortcuts-table">
+                  <thead>
+                    <tr>
+                      <th>{{ t("settings.shortcutsColCommand") }}</th>
+                      <th>{{ t("settings.shortcutsColKey") }}</th>
+                      <th style="width: 170px">{{ t("settings.shortcutsColAction") }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="row in shortcutRows" :key="row.id">
+                      <td>{{ t(row.labelKey) }}</td>
+                      <td>
+                        <template v-if="editingShortcutId === row.id">
+                          <input
+                            v-model="editingShortcutDraft"
+                            type="text"
+                            class="mf-input"
+                            data-shortcut-capture="1"
+                            style="max-width: 190px; padding: 4px 8px"
+                            :placeholder="t('settings.shortcutsPressHint')"
+                            @keydown="handleShortcutCaptureKeydown($event, row)"
+                          />
+                        </template>
+                        <template v-else>
+                          <kbd v-if="row.current" class="mf-shortcut-kbd">{{ row.current }}</kbd>
+                          <span v-else class="mf-muted">{{ t("settings.shortcutsNotSet") }}</span>
+                        </template>
+                      </td>
+                      <td>
+                        <div class="mf-settings-actions-inline">
+                          <template v-if="editingShortcutId === row.id">
+                            <button
+                              type="button"
+                              class="mf-mini-btn primary"
+                              @click="void saveEditingShortcut(row)"
+                            >
+                              {{ t("settings.shortcutsSave") }}
+                            </button>
+                            <button
+                              type="button"
+                              class="mf-mini-btn"
+                              @click="cancelEditShortcut"
+                            >
+                              {{ t("common.cancel") }}
+                            </button>
+                          </template>
+                          <template v-else>
+                            <button
+                              type="button"
+                              class="mf-mini-btn"
+                              @click="startEditShortcut(row)"
+                            >
+                              {{ t("settings.shortcutsEdit") }}
+                            </button>
+                            <button
+                              v-if="row.current !== row.defaultBinding"
+                              type="button"
+                              class="mf-mini-btn"
+                              @click="void resetSingleShortcut(row)"
+                            >
+                              {{ t("settings.shortcutsReset") }}
+                            </button>
+                          </template>
+                        </div>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
               </div>
-            </div>
-            <div class="mf-settings-actions-inline">
-              <button
-                type="button"
-                class="mf-mini-btn"
-                @click="store.openExtensionPath('extensions_config')"
-              >
-                {{ t("settings.openConfig") }}
-              </button>
-              <button
-                type="button"
-                class="mf-mini-btn"
-                :disabled="store.loadingExtensions"
-                @click="store.refreshExtensions(store.activeProject?.workDir)"
-              >
-                {{ store.loadingExtensions ? t("sidebar.scanning") : t("settings.rescan") }}
-              </button>
-            </div>
-          </div>
+            </section>
+          </template>
 
-          <div class="mf-ext-toggles">
-            <label class="mf-checkbox-line">
-              <input
-                type="checkbox"
-                :checked="store.extensionsConfig.autoInjectSkillIndex"
-                @change="toggleExtFlag('autoInjectSkillIndex')"
-              />
-              <span>{{ t("settings.autoInjectSkillIndex") }}</span>
-            </label>
-            <label class="mf-checkbox-line">
-              <input
-                type="checkbox"
-                :checked="store.extensionsConfig.includeProjectSkills"
-                @change="toggleExtFlag('includeProjectSkills')"
-              />
-              <span>{{ t("settings.includeProjectSkills") }}</span>
-            </label>
-          </div>
-        </section>
-
-        <section class="mf-settings-section">
-          <div class="mf-settings-section-title">{{ t("settings.skillsDirsTitle") }}</div>
-          <div class="mf-ext-dir-list">
-            <div v-for="dir in store.extensionsConfig.skillsDirs" :key="dir" class="mf-ext-dir-row">
-              <code class="mf-ext-dir-path">{{ dir }}</code>
-              <div class="mf-settings-actions-inline">
-                <button
-                  type="button"
-                  class="mf-mini-btn"
-                  @click="store.openExtensionPath('skills_dir', dir)"
-                >
-                  {{ t("common.open") }}
-                </button>
-                <button type="button" class="mf-mini-btn danger" @click="removeSkillsDir(dir)">
-                  {{ t("common.remove") }}
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div class="mf-inline-row" style="margin-top: 8px">
-            <input
-              v-model="newSkillsDirInput"
-              type="text"
-              class="mf-input"
-              :placeholder="t('settings.skillsDirPlaceholder')"
-              @keydown.enter.prevent="addSkillsDir()"
-            />
-            <button type="button" class="mf-mini-btn" @click="browseAndAddSkillsDir">{{ t("common.browse") }}</button>
-            <button type="button" class="mf-mini-btn primary" @click="addSkillsDir()">{{ t("common.add") }}</button>
-          </div>
-
-          <div v-if="detectedSkillDirs.length > 0" class="mf-ext-presets">
-            <span class="mf-muted">{{ t("settings.commonDirs") }}</span>
-            <button
-              v-for="item in detectedSkillDirs"
-              :key="item.path"
-              type="button"
-              class="mf-mini-btn"
-              :title="item.resolvedPath"
-              @click="addSkillsDir(item.path)"
-            >
-              + {{ item.label }} ({{ item.exists ? t("settings.existsYes") : t("settings.existsNo") }})
-            </button>
-          </div>
-        </section>
-
-        <section class="mf-settings-section">
-          <div class="mf-label-row">
-            <div class="mf-settings-section-title">{{ t("settings.discoveredSkills", { count: store.skills.length }) }}</div>
-            <input
-              v-model="skillSearch"
-              type="text"
-              class="mf-input mf-ext-search-input"
-              :placeholder="t('settings.filterSkillPlaceholder')"
-            />
-          </div>
-          <div v-if="filteredSkills.length > 0" class="mf-ext-cards-list">
-            <div v-for="sk in filteredSkills" :key="`${sk.scope}:${sk.name}`" class="mf-ext-card">
-              <div class="mf-ext-card-main">
-                <div class="mf-ext-card-title">
-                  <strong>{{ sk.name }}</strong>
-                  <span class="mf-ext-scope-badge" :class="sk.scope">
-                    {{ sk.scope === "project" ? t("common.project") : t("common.global") }}
-                  </span>
-                </div>
-                <div class="mf-muted">{{ sk.description }}</div>
-                <div class="mf-ext-card-sub">{{ t("settings.sourceLabel") }}<code>{{ sk.sourceDir }}</code></div>
-              </div>
-              <button
-                type="button"
-                class="mf-btn"
-                :class="{ primary: sk.enabled }"
-                @click="store.toggleSkillEnabled(sk.name)"
-              >
-                {{ sk.enabled ? t("common.enabled") : t("common.paused") }}
-              </button>
-            </div>
-          </div>
-          <div v-else class="mf-muted">
-            {{ t("settings.emptySkills") }}
-          </div>
-        </section>
-      </div>
-
-      <!-- Tab 3: MCP -->
-      <div v-else-if="activeTab === 'mcp'" class="mf-modal-body mf-settings-body">
-        <section class="mf-settings-section">
-          <div class="mf-settings-row">
-            <div>
-              <div class="mf-settings-section-title">{{ t("settings.mcpTitle") }}</div>
-              <div class="mf-muted">{{ t("settings.mcpDesc") }}</div>
-            </div>
-            <div class="mf-settings-actions-inline">
-              <button
-                type="button"
-                class="mf-mini-btn primary"
-                :disabled="store.loadingExtensions || detectedMcpFiles.every((i) => !i.exists)"
-                @click="enableAllDetectedMcpSources"
-              >
-                {{ t("settings.mcpLinkAll") }}
-              </button>
-              <button
-                type="button"
-                class="mf-mini-btn"
-                :disabled="store.loadingExtensions"
-                @click="store.refreshExtensions(store.activeProject?.workDir)"
-              >
-                {{ store.loadingExtensions ? t("header.refreshing") : `↻ ${t("common.refresh")}` }}
-              </button>
-            </div>
-          </div>
-
-          <div v-if="detectedMcpFiles.length > 0" class="mf-ext-presets">
-            <span class="mf-muted">{{ t("settings.mcpQuickLink") }}</span>
-            <button
-              v-for="item in detectedMcpFiles"
-              :key="item.path"
-              type="button"
-              class="mf-mini-btn"
-              :class="{ primary: Boolean(findConfiguredSource(item)?.enabled) }"
-              :title="item.resolvedPath"
-              @click="togglePresetMcpSource(item)"
-            >
-              {{ findConfiguredSource(item)?.enabled ? "✓ " : "+ " }}{{ item.label }}
-              ({{ item.exists ? t("settings.existsYes") : t("settings.existsNo") }})
-            </button>
-          </div>
-
-          <div v-if="configuredMcpSources.length > 0" class="mf-ext-dir-list" style="margin-top: 8px">
-            <div v-for="src in configuredMcpSources" :key="src.id" class="mf-ext-dir-row">
-              <label class="mf-checkbox-line" style="min-width: 0; flex: 1">
-                <input
-                  type="checkbox"
-                  :checked="src.enabled"
-                  @change="store.toggleMcpSourceEnabled(src.id)"
-                />
-                <strong style="white-space: nowrap">{{ sourceLabel(src.label) }}</strong>
-                <span class="mf-ext-scope-badge">{{ src.format.toUpperCase() }}</span>
-                <code class="mf-ext-dir-path" :title="src.path">{{ src.path }}</code>
-              </label>
-              <div class="mf-settings-actions-inline">
-                <button
-                  type="button"
-                  class="mf-mini-btn"
-                  @click="store.openExtensionPath('mcp_config', src.path)"
-                >
-                  {{ t("settings.mcpOpen") }}
-                </button>
-                <button
-                  type="button"
-                  class="mf-mini-btn danger"
-                  :disabled="configuredMcpSources.length <= 1"
-                  @click="store.removeMcpSource(src.id)"
-                >
-                  {{ t("common.remove") }}
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div class="mf-inline-row" style="margin-top: 8px">
-            <input
-              v-model="customMcpLabelInput"
-              type="text"
-              class="mf-input"
-              style="max-width: 140px"
-              :placeholder="t('settings.mcpAliasPlaceholder')"
-            />
-            <input
-              v-model="customMcpPathInput"
-              type="text"
-              class="mf-input"
-              :placeholder="t('settings.mcpPathPlaceholder')"
-              @keydown.enter.prevent="addCustomMcpSource"
-            />
-            <select v-model="customMcpFormat" class="mf-input" style="max-width: 92px">
-              <option value="auto">{{ t("common.auto") }}</option>
-              <option value="json">JSON</option>
-              <option value="toml">TOML</option>
-            </select>
-            <button type="button" class="mf-mini-btn" @click="browseMcpConfigFile">{{ t("common.browseFile") }}</button>
-            <button type="button" class="mf-mini-btn primary" @click="addCustomMcpSource">{{ t("common.add") }}</button>
-          </div>
-
-          <div class="mf-ext-toggles" style="margin-top: 8px">
-            <label class="mf-checkbox-line">
-              <input
-                type="checkbox"
-                :checked="store.extensionsConfig.enableApiMcpTools"
-                @change="toggleExtFlag('enableApiMcpTools')"
-              />
-              <span>{{ t("settings.mcpEnableApiTools") }}</span>
-            </label>
-          </div>
-          <div class="mf-muted" style="margin-top: 4px">{{ t("settings.mcpSecurityNote") }}</div>
-        </section>
-
-        <section class="mf-settings-section">
-          <div class="mf-label-row">
-            <div class="mf-settings-section-title">
-              {{
-                t("settings.mcpBySourceTitle", {
-                  enabled: store.mcpServers.filter((s) => s.enabled && !s.configError).length,
-                  total: store.mcpServers.length,
-                })
-              }}
-            </div>
-            <span v-if="hasMcpConflicts" class="mf-ext-scope-badge warn">
-              {{ t("settings.mcpConflictBanner") }}
-            </span>
-          </div>
-
-          <div v-if="groupedMcpServers.length > 0" class="mf-mcp-source-groups">
-            <div v-for="grp in groupedMcpServers" :key="grp.sourceId" class="mf-mcp-source-group">
-              <div class="mf-mcp-source-head">
-                <div class="mf-mcp-source-title">
-                  <strong>{{ sourceLabel(grp.sourceLabel) }}</strong>
-                  <code class="mf-ext-dir-path">{{ grp.sourcePath }}</code>
-                  <span class="mf-ext-scope-badge">
-                    {{ grp.servers.filter((s) => s.enabled && !s.configError).length }} / {{ grp.servers.length }}
-                  </span>
+          <!-- 4. Skills -->
+          <template v-else-if="activeTab === 'skills'">
+            <section class="mf-settings-section">
+              <div class="mf-settings-row">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("settings.skillsConfigTitle") }}</div>
+                  <div class="mf-muted">
+                    {{ t("settings.skillsConfigFile") }} <code>{{ store.detectedExtensionPaths.configPath }}</code>
+                  </div>
                 </div>
                 <div class="mf-settings-actions-inline">
                   <button
                     type="button"
                     class="mf-mini-btn"
-                    @click="store.setMcpSourceAllEnabled(grp.sourceId, true)"
+                    @click="store.openExtensionPath('extensions_config')"
                   >
-                    {{ t("common.selectAll") }}
+                    {{ t("settings.openConfig") }}
                   </button>
                   <button
                     type="button"
                     class="mf-mini-btn"
-                    @click="store.setMcpSourceAllEnabled(grp.sourceId, false)"
+                    :disabled="store.loadingExtensions"
+                    @click="store.refreshExtensions(store.activeProject?.workDir)"
                   >
-                    {{ t("common.unselectAll") }}
+                    {{ store.loadingExtensions ? t("sidebar.scanning") : t("settings.rescan") }}
                   </button>
                 </div>
               </div>
 
-              <div class="mf-ext-cards-list mf-mcp-group-list">
-                <div v-for="srv in grp.servers" :key="srv.key" class="mf-ext-card mf-mcp-card">
-                  <div class="mf-mcp-card-top">
-                    <div class="mf-ext-card-main">
-                      <div class="mf-ext-card-title">
-                        <strong>{{ srv.name }}</strong>
-                        <span class="mf-ext-scope-badge">
-                          {{ srv.transport === "http" ? "Streamable HTTP" : "Stdio" }}
-                        </span>
-                        <span v-if="srv.configDisabled" class="mf-ext-scope-badge warn">{{ t("common.disabled") }}</span>
-                        <span
-                          v-if="srv.conflict"
-                          class="mf-ext-scope-badge conflict"
-                          :title="`mcp__${srv.effectiveToolPrefix}__...`"
-                        >
-                          ⚠️ {{ srv.effectiveToolPrefix }}
-                        </span>
-                      </div>
-                      <div v-if="srv.commandPreview" class="mf-ext-card-sub">
-                        {{ t("settings.mcpCmdPrefix") }} <code>{{ srv.commandPreview }}</code>
-                      </div>
-                      <div v-if="srv.urlPreview" class="mf-ext-card-sub">
-                        {{ t("settings.mcpUrlPrefix") }} <code>{{ srv.urlPreview }}</code>
-                      </div>
-                      <div v-if="srv.envKeyNames.length > 0" class="mf-ext-card-sub">
-                        {{ t("settings.mcpEnvKeys") }} <code>{{ srv.envKeyNames.join(", ") }}</code>
-                      </div>
-                      <div v-if="srv.headerKeyNames.length > 0" class="mf-ext-card-sub">
-                        {{ t("settings.mcpHeaderKeys") }} <code>{{ srv.headerKeyNames.join(", ") }}</code>
-                      </div>
-                      <div v-if="srv.configError" class="mf-model-popover-err">{{ diagnostic(srv.configError) }}</div>
+              <div class="mf-ext-toggles">
+                <label class="mf-checkbox-line">
+                  <input
+                    type="checkbox"
+                    :checked="store.extensionsConfig.autoInjectSkillIndex"
+                    @change="toggleExtFlag('autoInjectSkillIndex')"
+                  />
+                  <span>{{ t("settings.autoInjectSkillIndex") }}</span>
+                </label>
+                <label class="mf-checkbox-line">
+                  <input
+                    type="checkbox"
+                    :checked="store.extensionsConfig.includeProjectSkills"
+                    @change="toggleExtFlag('includeProjectSkills')"
+                  />
+                  <span>{{ t("settings.includeProjectSkills") }}</span>
+                </label>
+              </div>
+            </section>
+
+            <section class="mf-settings-section">
+              <div class="mf-settings-section-title">{{ t("settings.skillsDirsTitle") }}</div>
+              <div class="mf-ext-dir-list">
+                <div v-for="dir in store.extensionsConfig.skillsDirs" :key="dir" class="mf-ext-dir-row">
+                  <code class="mf-ext-dir-path">{{ dir }}</code>
+                  <div class="mf-settings-actions-inline">
+                    <button
+                      type="button"
+                      class="mf-mini-btn"
+                      @click="store.openExtensionPath('skills_dir', dir)"
+                    >
+                      {{ t("common.open") }}
+                    </button>
+                    <button type="button" class="mf-mini-btn danger" @click="removeSkillsDir(dir)">
+                      {{ t("common.remove") }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="mf-inline-row" style="margin-top: 8px">
+                <input
+                  v-model="newSkillsDirInput"
+                  type="text"
+                  class="mf-input"
+                  :placeholder="t('settings.skillsDirPlaceholder')"
+                  @keydown.enter.prevent="addSkillsDir()"
+                />
+                <button type="button" class="mf-mini-btn" @click="browseAndAddSkillsDir">{{ t("common.browse") }}</button>
+                <button type="button" class="mf-mini-btn primary" @click="addSkillsDir()">{{ t("common.add") }}</button>
+              </div>
+
+              <div v-if="detectedSkillDirs.length > 0" class="mf-ext-presets">
+                <span class="mf-muted">{{ t("settings.commonDirs") }}</span>
+                <button
+                  v-for="item in detectedSkillDirs"
+                  :key="item.path"
+                  type="button"
+                  class="mf-mini-btn"
+                  :title="item.resolvedPath"
+                  @click="addSkillsDir(item.path)"
+                >
+                  + {{ item.label }} ({{ item.exists ? t("settings.existsYes") : t("settings.existsNo") }})
+                </button>
+              </div>
+            </section>
+
+            <section class="mf-settings-section">
+              <div class="mf-label-row">
+                <div class="mf-settings-section-title">{{ t("settings.discoveredSkills", { count: store.skills.length }) }}</div>
+                <input
+                  v-model="skillSearch"
+                  type="text"
+                  class="mf-input mf-ext-search-input"
+                  :placeholder="t('settings.filterSkillPlaceholder')"
+                />
+              </div>
+              <div v-if="filteredSkills.length > 0" class="mf-ext-cards-list">
+                <div v-for="sk in filteredSkills" :key="`${sk.scope}:${sk.name}`" class="mf-ext-card">
+                  <div class="mf-ext-card-main">
+                    <div class="mf-ext-card-title">
+                      <strong>{{ sk.name }}</strong>
+                      <span class="mf-ext-scope-badge" :class="sk.scope">
+                        {{ sk.scope === "project" ? t("common.project") : t("common.global") }}
+                      </span>
+                    </div>
+                    <div class="mf-muted">{{ sk.description }}</div>
+                    <div class="mf-ext-card-sub">{{ t("settings.sourceLabel") }}<code>{{ sk.sourceDir }}</code></div>
+                  </div>
+                  <button
+                    type="button"
+                    class="mf-btn"
+                    :class="{ primary: sk.enabled }"
+                    @click="store.toggleSkillEnabled(sk.name)"
+                  >
+                    {{ sk.enabled ? t("common.enabled") : t("common.paused") }}
+                  </button>
+                </div>
+              </div>
+              <div v-else class="mf-muted">
+                {{ t("settings.emptySkills") }}
+              </div>
+            </section>
+          </template>
+
+          <!-- 5. MCP -->
+          <template v-else-if="activeTab === 'mcp'">
+            <section class="mf-settings-section">
+              <div class="mf-settings-row">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("settings.mcpTitle") }}</div>
+                  <div class="mf-muted">{{ t("settings.mcpDesc") }}</div>
+                </div>
+                <div class="mf-settings-actions-inline">
+                  <button
+                    type="button"
+                    class="mf-mini-btn primary"
+                    :disabled="store.loadingExtensions || detectedMcpFiles.every((i) => !i.exists)"
+                    @click="enableAllDetectedMcpSources"
+                  >
+                    {{ t("settings.mcpLinkAll") }}
+                  </button>
+                  <button
+                    type="button"
+                    class="mf-mini-btn"
+                    :disabled="store.loadingExtensions"
+                    @click="store.refreshExtensions(store.activeProject?.workDir)"
+                  >
+                    {{ store.loadingExtensions ? t("header.refreshing") : `↻ ${t("common.refresh")}` }}
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="detectedMcpFiles.length > 0" class="mf-ext-presets">
+                <span class="mf-muted">{{ t("settings.mcpQuickLink") }}</span>
+                <button
+                  v-for="item in detectedMcpFiles"
+                  :key="item.path"
+                  type="button"
+                  class="mf-mini-btn"
+                  :class="{ primary: Boolean(findConfiguredSource(item)?.enabled) }"
+                  :title="item.resolvedPath"
+                  @click="togglePresetMcpSource(item)"
+                >
+                  {{ findConfiguredSource(item)?.enabled ? "✓ " : "+ " }}{{ item.label }}
+                  ({{ item.exists ? t("settings.existsYes") : t("settings.existsNo") }})
+                </button>
+              </div>
+
+              <div v-if="configuredMcpSources.length > 0" class="mf-ext-dir-list" style="margin-top: 8px">
+                <div v-for="src in configuredMcpSources" :key="src.id" class="mf-ext-dir-row">
+                  <label class="mf-checkbox-line" style="min-width: 0; flex: 1">
+                    <input
+                      type="checkbox"
+                      :checked="src.enabled"
+                      @change="store.toggleMcpSourceEnabled(src.id)"
+                    />
+                    <strong style="white-space: nowrap">{{ sourceLabel(src.label) }}</strong>
+                    <span class="mf-ext-scope-badge">{{ src.format.toUpperCase() }}</span>
+                    <code class="mf-ext-dir-path" :title="src.path">{{ src.path }}</code>
+                  </label>
+                  <div class="mf-settings-actions-inline">
+                    <button
+                      type="button"
+                      class="mf-mini-btn"
+                      @click="store.openExtensionPath('mcp_config', src.path)"
+                    >
+                      {{ t("settings.mcpOpen") }}
+                    </button>
+                    <button
+                      type="button"
+                      class="mf-mini-btn danger"
+                      :disabled="configuredMcpSources.length <= 1"
+                      @click="store.removeMcpSource(src.id)"
+                    >
+                      {{ t("common.remove") }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="mf-inline-row" style="margin-top: 8px">
+                <input
+                  v-model="customMcpLabelInput"
+                  type="text"
+                  class="mf-input"
+                  style="max-width: 140px"
+                  :placeholder="t('settings.mcpAliasPlaceholder')"
+                />
+                <input
+                  v-model="customMcpPathInput"
+                  type="text"
+                  class="mf-input"
+                  :placeholder="t('settings.mcpPathPlaceholder')"
+                  @keydown.enter.prevent="addCustomMcpSource"
+                />
+                <select v-model="customMcpFormat" class="mf-input" style="max-width: 92px">
+                  <option value="auto">{{ t("common.auto") }}</option>
+                  <option value="json">JSON</option>
+                  <option value="toml">TOML</option>
+                </select>
+                <button type="button" class="mf-mini-btn" @click="browseMcpConfigFile">{{ t("common.browseFile") }}</button>
+                <button type="button" class="mf-mini-btn primary" @click="addCustomMcpSource">{{ t("common.add") }}</button>
+              </div>
+
+              <div class="mf-ext-toggles" style="margin-top: 8px">
+                <label class="mf-checkbox-line">
+                  <input
+                    type="checkbox"
+                    :checked="store.extensionsConfig.enableApiMcpTools"
+                    @change="toggleExtFlag('enableApiMcpTools')"
+                  />
+                  <span>{{ t("settings.mcpEnableApiTools") }}</span>
+                </label>
+              </div>
+              <div class="mf-muted" style="margin-top: 4px">{{ t("settings.mcpSecurityNote") }}</div>
+            </section>
+
+            <section class="mf-settings-section">
+              <div class="mf-label-row">
+                <div class="mf-settings-section-title">
+                  {{
+                    t("settings.mcpBySourceTitle", {
+                      enabled: store.mcpServers.filter((s) => s.enabled && !s.configError).length,
+                      total: store.mcpServers.length,
+                    })
+                  }}
+                </div>
+                <span v-if="hasMcpConflicts" class="mf-ext-scope-badge warn">
+                  {{ t("settings.mcpConflictBanner") }}
+                </span>
+              </div>
+
+              <div v-if="groupedMcpServers.length > 0" class="mf-mcp-source-groups">
+                <div v-for="grp in groupedMcpServers" :key="grp.sourceId" class="mf-mcp-source-group">
+                  <div class="mf-mcp-source-head">
+                    <div class="mf-mcp-source-title">
+                      <strong>{{ sourceLabel(grp.sourceLabel) }}</strong>
+                      <code class="mf-ext-dir-path">{{ grp.sourcePath }}</code>
+                      <span class="mf-ext-scope-badge">
+                        {{ grp.servers.filter((s) => s.enabled && !s.configError).length }} / {{ grp.servers.length }}
+                      </span>
                     </div>
                     <div class="mf-settings-actions-inline">
                       <button
-                        v-if="srv.conflict"
                         type="button"
                         class="mf-mini-btn"
-                        @click="store.keepOnlyMcpServer(srv.key)"
+                        @click="store.setMcpSourceAllEnabled(grp.sourceId, true)"
                       >
-                        {{ t("settings.mcpKeepOnly") }}
+                        {{ t("common.selectAll") }}
                       </button>
                       <button
                         type="button"
                         class="mf-mini-btn"
-                        :disabled="probingServer[srv.key] || Boolean(srv.configError)"
-                        @click="handleProbeMcp(srv)"
+                        @click="store.setMcpSourceAllEnabled(grp.sourceId, false)"
                       >
-                        {{ probingServer[srv.key] ? t("settings.mcpProbing") : t("settings.mcpProbe") }}
-                      </button>
-                      <button
-                        type="button"
-                        class="mf-btn"
-                        :class="{ primary: srv.enabled }"
-                        :disabled="srv.configDisabled || Boolean(srv.configError)"
-                        @click="store.toggleMcpServerEnabled(srv.key)"
-                      >
-                        {{ srv.enabled ? t("common.enabled") : t("common.paused") }}
+                        {{ t("common.unselectAll") }}
                       </button>
                     </div>
                   </div>
 
-                  <div v-if="store.mcpProbeResults[srv.key]" class="mf-mcp-probe-box">
-                    <div class="mf-mcp-probe-head">
-                      <span v-if="store.mcpProbeResults[srv.key].ok" class="mf-mcp-probe-ok">
-                        {{
-                          t("settings.mcpProbeOk", {
-                            count: store.mcpProbeResults[srv.key].tools.length,
-                            ms: store.mcpProbeResults[srv.key].latencyMs,
-                          })
-                        }}
-                      </span>
-                      <span v-else class="mf-model-popover-err">
-                        {{ t("settings.mcpProbeFail", { error: store.mcpProbeResults[srv.key].error || "" }) }}
-                      </span>
-                      <button
-                        v-if="store.mcpProbeResults[srv.key].tools.length > 0"
-                        type="button"
-                        class="mf-mini-btn"
-                        @click="expandedMcpTools[srv.key] = !expandedMcpTools[srv.key]"
-                      >
-                        {{ expandedMcpTools[srv.key] ? t("settings.mcpHideTools") : t("settings.mcpViewTools") }}
-                      </button>
-                    </div>
-                    <div
-                      v-if="expandedMcpTools[srv.key] && store.mcpProbeResults[srv.key].tools.length > 0"
-                      class="mf-mcp-tools-list"
-                    >
-                      <div
-                        v-for="tool in store.mcpProbeResults[srv.key].tools"
-                        :key="tool.name"
-                        class="mf-mcp-tool-item"
-                      >
-                        <code>{{ tool.name }}</code>
-                        <span v-if="tool.description" class="mf-muted"> — {{ tool.description }}</span>
+                  <div class="mf-ext-cards-list mf-mcp-group-list">
+                    <div v-for="srv in grp.servers" :key="srv.key" class="mf-ext-card mf-mcp-card">
+                      <div class="mf-mcp-card-top">
+                        <div class="mf-ext-card-main">
+                          <div class="mf-ext-card-title">
+                            <strong>{{ srv.name }}</strong>
+                            <span class="mf-ext-scope-badge">
+                              {{ srv.transport === "http" ? "Streamable HTTP" : "Stdio" }}
+                            </span>
+                            <span v-if="srv.configDisabled" class="mf-ext-scope-badge warn">{{ t("common.disabled") }}</span>
+                            <span
+                              v-if="srv.conflict"
+                              class="mf-ext-scope-badge conflict"
+                              :title="`mcp__${srv.effectiveToolPrefix}__...`"
+                            >
+                              ⚠️ {{ srv.effectiveToolPrefix }}
+                            </span>
+                          </div>
+                          <div v-if="srv.commandPreview" class="mf-ext-card-sub">
+                            {{ t("settings.mcpCmdPrefix") }} <code>{{ srv.commandPreview }}</code>
+                          </div>
+                          <div v-if="srv.urlPreview" class="mf-ext-card-sub">
+                            {{ t("settings.mcpUrlPrefix") }} <code>{{ srv.urlPreview }}</code>
+                          </div>
+                          <div v-if="srv.envKeyNames.length > 0" class="mf-ext-card-sub">
+                            {{ t("settings.mcpEnvKeys") }} <code>{{ srv.envKeyNames.join(", ") }}</code>
+                          </div>
+                          <div v-if="srv.headerKeyNames.length > 0" class="mf-ext-card-sub">
+                            {{ t("settings.mcpHeaderKeys") }} <code>{{ srv.headerKeyNames.join(", ") }}</code>
+                          </div>
+                          <div v-if="srv.configError" class="mf-model-popover-err">{{ diagnostic(srv.configError) }}</div>
+                        </div>
+                        <div class="mf-settings-actions-inline">
+                          <button
+                            v-if="srv.conflict"
+                            type="button"
+                            class="mf-mini-btn"
+                            @click="store.keepOnlyMcpServer(srv.key)"
+                          >
+                            {{ t("settings.mcpKeepOnly") }}
+                          </button>
+                          <button
+                            type="button"
+                            class="mf-mini-btn"
+                            :disabled="probingServer[srv.key] || Boolean(srv.configError)"
+                            @click="handleProbeMcp(srv)"
+                          >
+                            {{ probingServer[srv.key] ? t("settings.mcpProbing") : t("settings.mcpProbe") }}
+                          </button>
+                          <button
+                            type="button"
+                            class="mf-btn"
+                            :class="{ primary: srv.enabled }"
+                            :disabled="srv.configDisabled || Boolean(srv.configError)"
+                            @click="store.toggleMcpServerEnabled(srv.key)"
+                          >
+                            {{ srv.enabled ? t("common.enabled") : t("common.paused") }}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div v-if="store.mcpProbeResults[srv.key]" class="mf-mcp-probe-box">
+                        <div class="mf-mcp-probe-head">
+                          <span v-if="store.mcpProbeResults[srv.key].ok" class="mf-mcp-probe-ok">
+                            {{
+                              t("settings.mcpProbeOk", {
+                                count: store.mcpProbeResults[srv.key].tools.length,
+                                ms: store.mcpProbeResults[srv.key].latencyMs,
+                              })
+                            }}
+                          </span>
+                          <span v-else class="mf-model-popover-err">
+                            {{ t("settings.mcpProbeFail", { error: store.mcpProbeResults[srv.key].error || "" }) }}
+                          </span>
+                          <button
+                            v-if="store.mcpProbeResults[srv.key].tools.length > 0"
+                            type="button"
+                            class="mf-mini-btn"
+                            @click="expandedMcpTools[srv.key] = !expandedMcpTools[srv.key]"
+                          >
+                            {{ expandedMcpTools[srv.key] ? t("settings.mcpHideTools") : t("settings.mcpViewTools") }}
+                          </button>
+                        </div>
+                        <div
+                          v-if="expandedMcpTools[srv.key] && store.mcpProbeResults[srv.key].tools.length > 0"
+                          class="mf-mcp-tools-list"
+                        >
+                          <div
+                            v-for="tool in store.mcpProbeResults[srv.key].tools"
+                            :key="tool.name"
+                            class="mf-mcp-tool-item"
+                          >
+                            <code>{{ tool.name }}</code>
+                            <span v-if="tool.description" class="mf-muted"> — {{ tool.description }}</span>
+                          </div>
+                        </div>
                       </div>
                     </div>
                   </div>
                 </div>
               </div>
-            </div>
-          </div>
-          <div v-else class="mf-muted">
-            {{ t("settings.mcpEmpty") }}
-          </div>
-        </section>
-      </div>
-
-      <!-- Tab 4: Usage Ledger Analytics (FR-OBS-01) -->
-      <div v-else-if="activeTab === 'usage'" class="mf-modal-body mf-settings-body">
-        <section class="mf-settings-section">
-          <div class="mf-settings-row">
-            <div>
-              <div class="mf-settings-section-title">{{ t("settings.usageTitle") }}</div>
-              <div class="mf-muted">{{ t("settings.usageSubtitle") }}</div>
-            </div>
-            <div class="mf-settings-actions-inline">
-              <button
-                type="button"
-                class="mf-mini-btn"
-                :class="{ primary: usageRangeDays === 1 }"
-                @click="refreshUsageSummary(1)"
-              >
-                {{ t("settings.usageRange1") }}
-              </button>
-              <button
-                type="button"
-                class="mf-mini-btn"
-                :class="{ primary: usageRangeDays === 7 }"
-                @click="refreshUsageSummary(7)"
-              >
-                {{ t("settings.usageRange7") }}
-              </button>
-              <button
-                type="button"
-                class="mf-mini-btn"
-                :class="{ primary: usageRangeDays === 30 }"
-                @click="refreshUsageSummary(30)"
-              >
-                {{ t("settings.usageRange30") }}
-              </button>
-              <button
-                type="button"
-                class="mf-mini-btn"
-                :class="{ primary: usageRangeDays === undefined }"
-                @click="refreshUsageSummary(undefined)"
-              >
-                {{ t("settings.usageRangeAll") }}
-              </button>
-            </div>
-          </div>
-
-          <div v-if="loadingUsage" class="mf-muted" style="margin-top: 8px">{{ t("settings.usageLoading") }}</div>
-          <div v-else-if="usageError" class="mf-model-popover-err" style="margin-top: 8px">
-            {{ usageError }}
-          </div>
-          <template v-else-if="usageSummary">
-            <div class="mf-usage-kpi-grid">
-              <div class="mf-usage-kpi-card">
-                <div class="mf-usage-kpi-label">{{ t("settings.usageKpiRequests") }}</div>
-                <div class="mf-usage-kpi-val">{{ usageSummary.totals.requests }}</div>
-                <div class="mf-muted">{{ t("settings.usageKpiValidRecords", { count: usageSummary.recordCount }) }}</div>
+              <div v-else class="mf-muted">
+                {{ t("settings.mcpEmpty") }}
               </div>
-              <div class="mf-usage-kpi-card">
-                <div class="mf-usage-kpi-label">{{ t("settings.usageKpiInput") }}</div>
-                <div class="mf-usage-kpi-val">{{ formatCompactNum(usageSummary.totals.inputTokens) }}</div>
-                <div class="mf-muted">
-                  {{
-                    t("settings.usageKpiCached", {
-                      cached: formatCompactNum(usageSummary.totals.cachedInputTokens),
-                      rate: usageCacheHitRate,
-                    })
-                  }}
-                </div>
-              </div>
-              <div class="mf-usage-kpi-card">
-                <div class="mf-usage-kpi-label">{{ t("settings.usageKpiOutput") }}</div>
-                <div class="mf-usage-kpi-val">{{ formatCompactNum(usageSummary.totals.outputTokens) }}</div>
-                <div class="mf-muted">
-                  {{ t("settings.usageKpiReasoning", { tok: formatCompactNum(usageSummary.totals.reasoningTokens) }) }}
-                </div>
-              </div>
-              <div class="mf-usage-kpi-card">
-                <div class="mf-usage-kpi-label">{{ t("settings.usageKpiCost") }}</div>
-                <div class="mf-usage-kpi-val">${{ totalEstimatedCost.toFixed(4) }}</div>
-                <div class="mf-muted">
-                  {{ t("settings.usageKpiTotal", { tok: formatCompactNum(usageSummary.totals.totalTokens) }) }}
-                </div>
-              </div>
-            </div>
-
-            <div v-if="usageSummary.byChannel.length > 0" class="mf-ext-presets" style="margin-top: 8px">
-              <span class="mf-muted">{{ t("settings.usageChannels") }}</span>
-              <span
-                v-for="ch in usageSummary.byChannel"
-                :key="ch.channel"
-                class="mf-ext-scope-badge"
-              >
-                {{
-                  t("settings.usageChannelCount", {
-                    name: channelDisplayName(ch.channel),
-                    reqs: ch.totals.requests,
-                    tok: formatCompactNum(ch.totals.totalTokens),
-                  })
-                }}
-              </span>
-            </div>
+            </section>
           </template>
-        </section>
 
-        <section v-if="usageSummary && usageSummary.byDay.length > 0" class="mf-settings-section">
-          <div class="mf-settings-section-title">{{ t("settings.usageTrendTitle") }}</div>
-          <div class="mf-usage-day-list">
-            <div v-for="d in usageSummary.byDay.slice(-14)" :key="d.date" class="mf-usage-day-row">
-              <code class="mf-usage-day-label">{{ d.date }}</code>
-              <div class="mf-usage-bar-track">
-                <div
-                  class="mf-usage-bar-fill"
-                  :style="{ width: `${Math.max(4, Math.round((d.totals.totalTokens / maxDailyTokens) * 100))}%` }"
+          <!-- 6. Quick Snippets (CRUD) -->
+          <template v-else-if="activeTab === 'snippets'">
+            <section class="mf-settings-section">
+              <div class="mf-settings-row">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("settings.snippetsTitle") }}</div>
+                  <div class="mf-muted">{{ t("settings.snippetsDesc") }}</div>
+                </div>
+              </div>
+
+              <div class="mf-settings-section-title" style="margin-top: 4px">
+                {{ editingSnippetId ? t("settings.snippetsEditTitle") : t("settings.snippetsAddTitle") }}
+              </div>
+              <input
+                v-model="snippetTitleDraft"
+                type="text"
+                class="mf-input"
+                :placeholder="t('settings.snippetsTitlePlaceholder')"
+              />
+              <textarea
+                v-model="snippetContentDraft"
+                rows="3"
+                class="mf-input"
+                :placeholder="t('settings.snippetsContentPlaceholder')"
+              />
+              <div class="mf-inline-row" style="justify-content: flex-end">
+                <button
+                  v-if="editingSnippetId"
+                  type="button"
+                  class="mf-mini-btn"
+                  @click="cancelEditSnippet"
+                >
+                  {{ t("settings.snippetsCancelEdit") }}
+                </button>
+                <button
+                  type="button"
+                  class="mf-mini-btn primary"
+                  :disabled="!snippetTitleDraft.trim() || !snippetContentDraft.trim()"
+                  @click="void handleSaveSnippet()"
+                >
+                  {{ editingSnippetId ? t("settings.snippetsSaveEdit") : t("settings.snippetsSaveAdd") }}
+                </button>
+              </div>
+            </section>
+
+            <section class="mf-settings-section">
+              <div class="mf-label-row">
+                <div class="mf-settings-section-title">
+                  {{ t("settings.snippetsMineTitle", { count: filteredCustomSnippets.length }) }}
+                </div>
+                <input
+                  v-model="snippetSearch"
+                  type="text"
+                  class="mf-input mf-ext-search-input"
+                  :placeholder="t('settings.snippetsSearchPlaceholder')"
                 />
               </div>
-              <span class="mf-muted" style="min-width: 96px; text-align: right">
-                {{ formatCompactNum(d.totals.totalTokens) }} tok ({{ d.totals.requests }})
-              </span>
-            </div>
-          </div>
-        </section>
-
-        <section v-if="usageSummary" class="mf-settings-section">
-          <div class="mf-label-row">
-            <div class="mf-settings-section-title">{{ t("settings.usageDetailTitle") }}</div>
-            <span v-if="usageSummary.skippedLines > 0" class="mf-muted">
-              {{ t("settings.usageSkippedLines", { count: usageSummary.skippedLines }) }}
-            </span>
-          </div>
-
-          <div v-if="priceDraftModel" class="mf-usage-price-editor">
-            <div class="mf-settings-section-title">{{ t("settings.usageSetPriceTitle") }}<code>{{ priceDraftModel }}</code></div>
-            <div class="mf-inline-row" style="margin-top: 6px">
-              <label class="mf-muted">{{ t("settings.usagePriceInput") }} <input v-model="priceDraftInput" type="number" step="0.01" class="mf-input mf-usage-price-input" /></label>
-              <label class="mf-muted">{{ t("settings.usagePriceCached") }} <input v-model="priceDraftCached" type="number" step="0.01" class="mf-input mf-usage-price-input" /></label>
-              <label class="mf-muted">{{ t("settings.usagePriceOutput") }} <input v-model="priceDraftOutput" type="number" step="0.01" class="mf-input mf-usage-price-input" /></label>
-              <button type="button" class="mf-mini-btn primary" @click="saveModelPrice">{{ t("settings.usageSavePrice") }}</button>
-              <button type="button" class="mf-mini-btn" @click="priceDraftModel = ''">{{ t("common.cancel") }}</button>
-            </div>
-          </div>
-
-          <div v-if="usageSummary.byModel.length > 0" class="mf-usage-table-wrap">
-            <table class="mf-usage-table">
-              <thead>
-                <tr>
-                  <th>{{ t("settings.usageColModel") }}</th>
-                  <th>{{ t("settings.usageColChannel") }}</th>
-                  <th>{{ t("settings.usageColReq") }}</th>
-                  <th>{{ t("settings.usageColInput") }}</th>
-                  <th>{{ t("settings.usageColOutput") }}</th>
-                  <th>{{ t("settings.usageColCost") }}</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="row in usageSummary.byModel" :key="`${row.provider}:${row.model}:${row.channel}`">
-                  <td>
-                    <strong>{{ row.provider }}</strong>
-                    <div class="mf-muted"><code>{{ row.model }}</code></div>
-                  </td>
-                  <td>{{ channelDisplayName(row.channel) }}</td>
-                  <td>{{ row.totals.requests }}</td>
-                  <td>{{ formatCompactNum(row.totals.inputTokens) }} / {{ formatCompactNum(row.totals.cachedInputTokens) }}</td>
-                  <td>{{ formatCompactNum(row.totals.outputTokens) }} / {{ formatCompactNum(row.totals.reasoningTokens) }}</td>
-                  <td>${{ estimateBucketCost(row.model, row.totals).toFixed(4) }}</td>
-                  <td>
-                    <button type="button" class="mf-mini-btn" @click="startEditModelPrice(row.model)">
-                      {{ t("settings.usageSetPriceBtn") }}
+              <div v-if="filteredCustomSnippets.length > 0" class="mf-ext-cards-list">
+                <div v-for="sn in filteredCustomSnippets" :key="sn.id" class="mf-snippet-card">
+                  <div class="mf-snippet-card-main">
+                    <strong>{{ sn.title }}</strong>
+                    <div class="mf-snippet-card-preview">{{ sn.content }}</div>
+                  </div>
+                  <div class="mf-settings-actions-inline">
+                    <button type="button" class="mf-mini-btn" @click="startEditSnippet(sn)">
+                      {{ t("settings.snippetsEditBtn") }}
                     </button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <div v-else class="mf-muted">
-            {{ t("settings.usageEmpty") }}
-          </div>
-        </section>
-      </div>
+                    <button
+                      type="button"
+                      class="mf-mini-btn danger"
+                      @click="void handleDeleteSnippet(sn.id)"
+                    >
+                      {{ t("settings.snippetsDeleteBtn") }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div v-else class="mf-muted">
+                {{ t("settings.snippetsMineEmpty") }}
+              </div>
+            </section>
 
-      <!-- 5. Cloud Sync Tab (FR-SYNC-01) -->
-      <div v-else-if="activeTab === 'sync'" class="mf-modal-body mf-settings-body">
-        <section class="mf-settings-section mf-sync-card">
-          <div class="mf-settings-row">
-            <div>
-              <div class="mf-settings-section-title">{{ t("sync.title") }}</div>
-              <div class="mf-muted">{{ t("sync.subtitle") }}</div>
-            </div>
-            <button
-              type="button"
-              class="mf-btn"
-              :class="{ primary: store.syncConfig.enabled }"
-              @click="store.configureSync({ enabled: !store.syncConfig.enabled })"
-            >
-              {{ store.syncConfig.enabled ? t("common.enabled") : t("common.disabled") }}
-            </button>
-          </div>
-        </section>
-
-        <section class="mf-settings-section">
-          <div class="mf-settings-section-title">{{ t("sync.dirLabel") }}</div>
-          <div class="mf-inline-row" style="margin-top: 6px">
-            <input
-              v-model="syncDirDraft"
-              type="text"
-              class="mf-input"
-              :disabled="store.syncStatus === 'syncing'"
-              placeholder="C:\\Users\\...\\Dropbox\\moonstone | /Users/.../OneDrive/moonstone"
-            />
-            <button
-              type="button"
-              class="mf-mini-btn"
-              :disabled="detectingCloudDirs || store.syncStatus === 'syncing'"
-              @click="handleDetectCloudDirs"
-            >
-              {{ detectingCloudDirs ? t("common.loading") : t("sync.detectBtn") }}
-            </button>
-            <button
-              type="button"
-              class="mf-mini-btn"
-              :disabled="store.syncStatus === 'syncing'"
-              @click="handlePickSyncDir"
-            >
-              {{ t("sync.pickDirBtn") }}
-            </button>
-          </div>
-
-          <div v-if="syncCandidates.length > 0" class="mf-sync-candidates">
-            <button
-              v-for="cand in syncCandidates"
-              :key="cand.path"
-              type="button"
-              class="mf-mini-btn"
-              :disabled="store.syncStatus === 'syncing'"
-              @click="syncDirDraft = cand.path; void saveSyncFolderAndRoots()"
-            >
-              {{ cand.provider }}: {{ cand.path }}
-            </button>
-          </div>
-
-          <div v-if="store.syncConfig.deviceId" class="mf-muted" style="margin-top: 6px; font-size: 12px">
-            {{ t("sync.deviceIdLabel") }}：<code>{{ store.syncConfig.deviceId }}</code>
-          </div>
-        </section>
-
-        <section class="mf-settings-section">
-          <div class="mf-settings-section-title">{{ t("sync.devRootsLabel") }}</div>
-          <textarea
-            v-model="syncDevRootsDraft"
-            rows="3"
-            class="mf-input"
-            style="margin-top: 6px"
-            placeholder="C:\\Dev&#10;/Users/yourname/workspace"
-          />
-          <div class="mf-inline-row" style="margin-top: 8px; justify-content: flex-end">
-            <button
-              type="button"
-              class="mf-mini-btn primary"
-              :disabled="store.syncStatus === 'syncing'"
-              @click="saveSyncFolderAndRoots"
-            >
-              {{ t("common.save") }}
-            </button>
-          </div>
-        </section>
-
-        <section class="mf-settings-section">
-          <div class="mf-settings-section-title">{{ t("sync.e2eeTitle") }}</div>
-          <div class="mf-muted" style="margin: 4px 0 8px">{{ t("sync.e2eeDesc") }}</div>
-          <div class="mf-muted" style="margin-bottom: 6px; font-size: 12px">
-            {{ store.syncHasPassphrase ? t("sync.e2eeSaved") : t("sync.e2eeNotSet") }}
-          </div>
-          <div class="mf-inline-row">
-            <input
-              v-model="syncPassphraseDraft"
-              type="password"
-              class="mf-input"
-              autocomplete="new-password"
-              :disabled="store.syncStatus === 'syncing'"
-              :placeholder="t('sync.e2eePlaceholder')"
-            />
-            <button
-              type="button"
-              class="mf-mini-btn primary"
-              :disabled="store.syncStatus === 'syncing'"
-              @click="handleSavePassphrase"
-            >
-              {{ t("sync.e2eeSaveBtn") }}
-            </button>
-            <button
-              v-if="store.syncHasPassphrase"
-              type="button"
-              class="mf-mini-btn danger"
-              :disabled="store.syncStatus === 'syncing'"
-              @click="handleClearPassphrase"
-            >
-              {{ t("sync.e2eeClearBtn") }}
-            </button>
-          </div>
-        </section>
-
-        <section class="mf-settings-section">
-          <div class="mf-settings-row">
-            <div>
+            <section class="mf-settings-section">
               <div class="mf-settings-section-title">
-                {{ t("sync.statusLabel") }} <code>{{ store.syncStatus }}</code>
+                {{ t("settings.snippetsBuiltinTitle", { count: filteredBuiltinSnippets.length }) }}
               </div>
-              <div v-if="store.syncConfig.lastSyncedAt" class="mf-muted" style="font-size: 12px">
-                {{ t("sync.lastSynced") }} {{ store.syncConfig.lastSyncedAt }}
+              <div class="mf-ext-cards-list">
+                <div v-for="sn in filteredBuiltinSnippets" :key="sn.id" class="mf-snippet-card">
+                  <div class="mf-snippet-card-main">
+                    <strong>{{ sn.title }}</strong>
+                    <div class="mf-snippet-card-preview">{{ sn.content }}</div>
+                  </div>
+                  <div class="mf-settings-actions-inline">
+                    <button
+                      type="button"
+                      class="mf-mini-btn"
+                      @click="void copyBuiltinSnippetToMine(sn.title, sn.content)"
+                    >
+                      {{ t("settings.snippetsCopyToMine") }}
+                    </button>
+                  </div>
+                </div>
               </div>
-              <div v-if="store.syncStatusMessage" class="mf-muted" style="font-size: 12px; color: var(--warning-text)">
-                {{ diagnostic(store.syncStatusMessage) }}
-              </div>
-              <div
-                v-if="store.activeSyncPausedStreams.length > 0"
-                class="mf-danger-confirm-box"
-                style="margin-top: 8px; font-size: 11.5px"
-              >
-                <div><strong>{{ t("sync.pausedStreamsTitle") }}</strong></div>
-                <div
-                  v-for="ps in store.activeSyncPausedStreams"
-                  :key="ps.streamKey"
-                  style="margin-top: 3px"
+            </section>
+          </template>
+
+          <!-- 7. Cloud Sync -->
+          <template v-else-if="activeTab === 'sync'">
+            <section class="mf-settings-section mf-sync-card">
+              <div class="mf-settings-row">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("sync.title") }}</div>
+                  <div class="mf-muted">{{ t("sync.subtitle") }}</div>
+                </div>
+                <button
+                  type="button"
+                  class="mf-btn"
+                  :class="{ primary: store.syncConfig.enabled }"
+                  @click="store.configureSync({ enabled: !store.syncConfig.enabled })"
                 >
-                  {{
-                    t("sync.pausedStreamLine", {
-                      stream: ps.streamKey,
-                      applied: ps.position.appliedOffset,
-                      saved: ps.position.safelySavedOffset,
-                      read: ps.position.readOffset,
-                      backlog: ps.position.backlogCount ?? 1,
-                      reason: ps.position.pauseReason || "unknown_event",
-                    })
-                  }}
+                  {{ store.syncConfig.enabled ? t("common.enabled") : t("common.disabled") }}
+                </button>
+              </div>
+            </section>
+
+            <section class="mf-settings-section">
+              <div class="mf-settings-row">
+                <div style="flex: 1; min-width: 200px">
+                  <div class="mf-settings-section-title">{{ t("sync.intervalLabel") }}</div>
+                  <div class="mf-muted">{{ t("sync.intervalDesc") }}</div>
                 </div>
-                <div class="mf-muted" style="margin-top: 4px">
-                  {{ t("sync.pausedUpgradeHint") }}
+                <div class="mf-settings-actions-inline">
+                  <label class="mf-zoom-input-wrap" style="border: 1px solid var(--border); border-radius: 8px; padding: 2px 8px">
+                    <input
+                      v-model="syncIntervalDraft"
+                      type="number"
+                      min="1"
+                      max="1440"
+                      step="1"
+                      class="mf-zoom-number-input"
+                      style="width: 68px"
+                      :disabled="store.syncStatus === 'syncing'"
+                      :placeholder="t('sync.intervalPlaceholder')"
+                      :aria-label="t('sync.intervalLabel')"
+                      @keydown.enter.prevent="commitSyncInterval"
+                      @blur="commitSyncInterval"
+                    />
+                    <span class="mf-zoom-unit">{{ t("sync.intervalUnit") }}</span>
+                  </label>
+                  <button
+                    v-if="store.syncConfig.syncIntervalMinutes"
+                    type="button"
+                    class="mf-mini-btn"
+                    :disabled="store.syncStatus === 'syncing'"
+                    @click="resetSyncIntervalDefault"
+                  >
+                    {{ t("sync.intervalDefaultBtn") }}
+                  </button>
                 </div>
               </div>
-              <div v-if="syncActionNotice" class="mf-muted" style="font-size: 12px; margin-top: 4px">
-                {{ syncActionNotice }}
+            </section>
+
+            <section class="mf-settings-section">
+              <div class="mf-settings-section-title">{{ t("sync.dirLabel") }}</div>
+              <div class="mf-inline-row" style="margin-top: 6px">
+                <input
+                  v-model="syncDirDraft"
+                  type="text"
+                  class="mf-input"
+                  :disabled="store.syncStatus === 'syncing'"
+                  placeholder="C:\\Users\\...\\Dropbox\\moonstone | /Users/.../OneDrive/moonstone"
+                />
+                <button
+                  type="button"
+                  class="mf-mini-btn"
+                  :disabled="detectingCloudDirs || store.syncStatus === 'syncing'"
+                  @click="handleDetectCloudDirs"
+                >
+                  {{ detectingCloudDirs ? t("common.loading") : t("sync.detectBtn") }}
+                </button>
+                <button
+                  type="button"
+                  class="mf-mini-btn"
+                  :disabled="store.syncStatus === 'syncing'"
+                  @click="handlePickSyncDir"
+                >
+                  {{ t("sync.pickDirBtn") }}
+                </button>
               </div>
-            </div>
-            <div class="mf-settings-actions-inline">
-              <button
-                type="button"
-                class="mf-btn"
-                :disabled="!store.syncConfig.enabled || !store.syncConfig.syncDir.trim() || store.syncStatus === 'syncing'"
-                @click="handleResyncAll"
-              >
-                {{ t("sync.resyncBtn") }}
-              </button>
-              <button
-                type="button"
-                class="mf-btn primary"
-                :disabled="!store.syncConfig.enabled || store.syncStatus === 'syncing'"
-                @click="store.syncNow('manual')"
-              >
-                {{ t("sync.syncNowBtn") }}
-              </button>
-            </div>
-          </div>
-        </section>
+
+              <div v-if="syncCandidates.length > 0" class="mf-sync-candidates">
+                <button
+                  v-for="cand in syncCandidates"
+                  :key="cand.path"
+                  type="button"
+                  class="mf-mini-btn"
+                  :disabled="store.syncStatus === 'syncing'"
+                  @click="syncDirDraft = cand.path; void saveSyncFolderAndRoots()"
+                >
+                  {{ cand.provider }}: {{ cand.path }}
+                </button>
+              </div>
+
+              <div v-if="store.syncConfig.deviceId" class="mf-muted" style="margin-top: 6px; font-size: 12px">
+                {{ t("sync.deviceIdLabel") }}：<code>{{ store.syncConfig.deviceId }}</code>
+              </div>
+            </section>
+
+            <section class="mf-settings-section">
+              <div class="mf-settings-section-title">{{ t("sync.devRootsLabel") }}</div>
+              <textarea
+                v-model="syncDevRootsDraft"
+                rows="3"
+                class="mf-input"
+                style="margin-top: 6px"
+                placeholder="C:\\Dev&#10;/Users/yourname/workspace"
+              />
+              <div class="mf-inline-row" style="margin-top: 8px; justify-content: flex-end">
+                <button
+                  type="button"
+                  class="mf-mini-btn primary"
+                  :disabled="store.syncStatus === 'syncing'"
+                  @click="saveSyncFolderAndRoots"
+                >
+                  {{ t("common.save") }}
+                </button>
+              </div>
+            </section>
+
+            <section class="mf-settings-section">
+              <div class="mf-settings-section-title">{{ t("sync.e2eeTitle") }}</div>
+              <div class="mf-muted" style="margin: 4px 0 8px">{{ t("sync.e2eeDesc") }}</div>
+              <div class="mf-muted" style="margin-bottom: 6px; font-size: 12px">
+                {{ store.syncHasPassphrase ? t("sync.e2eeSaved") : t("sync.e2eeNotSet") }}
+              </div>
+              <div class="mf-inline-row">
+                <input
+                  v-model="syncPassphraseDraft"
+                  type="password"
+                  class="mf-input"
+                  autocomplete="new-password"
+                  :disabled="store.syncStatus === 'syncing'"
+                  :placeholder="t('sync.e2eePlaceholder')"
+                />
+                <button
+                  type="button"
+                  class="mf-mini-btn primary"
+                  :disabled="store.syncStatus === 'syncing'"
+                  @click="handleSavePassphrase"
+                >
+                  {{ t("sync.e2eeSaveBtn") }}
+                </button>
+                <button
+                  v-if="store.syncHasPassphrase"
+                  type="button"
+                  class="mf-mini-btn danger"
+                  :disabled="store.syncStatus === 'syncing'"
+                  @click="handleClearPassphrase"
+                >
+                  {{ t("sync.e2eeClearBtn") }}
+                </button>
+              </div>
+            </section>
+
+            <section class="mf-settings-section">
+              <div class="mf-settings-row">
+                <div>
+                  <div class="mf-settings-section-title">
+                    {{ t("sync.statusLabel") }} <code>{{ store.syncStatus }}</code>
+                  </div>
+                  <div v-if="store.syncConfig.lastSyncedAt" class="mf-muted" style="font-size: 12px">
+                    {{ t("sync.lastSynced") }} {{ store.syncConfig.lastSyncedAt }}
+                  </div>
+                  <div v-if="store.syncStatusMessage" class="mf-muted" style="font-size: 12px; color: var(--warning-text)">
+                    {{ diagnostic(store.syncStatusMessage) }}
+                  </div>
+                  <div
+                    v-if="store.activeSyncPausedStreams.length > 0"
+                    class="mf-danger-confirm-box"
+                    style="margin-top: 8px; font-size: 11.5px"
+                  >
+                    <div><strong>{{ t("sync.pausedStreamsTitle") }}</strong></div>
+                    <div
+                      v-for="ps in store.activeSyncPausedStreams"
+                      :key="ps.streamKey"
+                      style="margin-top: 3px"
+                    >
+                      {{
+                        t("sync.pausedStreamLine", {
+                          stream: ps.streamKey,
+                          applied: ps.position.appliedOffset,
+                          saved: ps.position.safelySavedOffset,
+                          read: ps.position.readOffset,
+                          backlog: ps.position.backlogCount ?? 1,
+                          reason: ps.position.pauseReason || "unknown_event",
+                        })
+                      }}
+                    </div>
+                    <div class="mf-muted" style="margin-top: 4px">
+                      {{ t("sync.pausedUpgradeHint") }}
+                    </div>
+                  </div>
+                  <div v-if="syncActionNotice" class="mf-muted" style="font-size: 12px; margin-top: 4px">
+                    {{ syncActionNotice }}
+                  </div>
+                </div>
+                <div class="mf-settings-actions-inline">
+                  <button
+                    type="button"
+                    class="mf-btn"
+                    :disabled="!store.syncConfig.enabled || !store.syncConfig.syncDir.trim() || store.syncStatus === 'syncing'"
+                    @click="handleResyncAll"
+                  >
+                    {{ t("sync.resyncBtn") }}
+                  </button>
+                  <button
+                    type="button"
+                    class="mf-btn primary"
+                    :disabled="!store.syncConfig.enabled || store.syncStatus === 'syncing'"
+                    @click="store.syncNow('manual')"
+                  >
+                    {{ t("sync.syncNowBtn") }}
+                  </button>
+                </div>
+              </div>
+            </section>
+          </template>
+
+          <!-- 8. Usage Statistics -->
+          <template v-else-if="activeTab === 'usage'">
+            <section class="mf-settings-section">
+              <div class="mf-settings-row">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("settings.usageTitle") }}</div>
+                  <div class="mf-muted">{{ t("settings.usageSubtitle") }}</div>
+                </div>
+                <div class="mf-settings-actions-inline">
+                  <button
+                    type="button"
+                    class="mf-mini-btn"
+                    :class="{ primary: usageRangeDays === 1 }"
+                    @click="refreshUsageSummary(1)"
+                  >
+                    {{ t("settings.usageRange1") }}
+                  </button>
+                  <button
+                    type="button"
+                    class="mf-mini-btn"
+                    :class="{ primary: usageRangeDays === 7 }"
+                    @click="refreshUsageSummary(7)"
+                  >
+                    {{ t("settings.usageRange7") }}
+                  </button>
+                  <button
+                    type="button"
+                    class="mf-mini-btn"
+                    :class="{ primary: usageRangeDays === 30 }"
+                    @click="refreshUsageSummary(30)"
+                  >
+                    {{ t("settings.usageRange30") }}
+                  </button>
+                  <button
+                    type="button"
+                    class="mf-mini-btn"
+                    :class="{ primary: usageRangeDays === undefined }"
+                    @click="refreshUsageSummary(undefined)"
+                  >
+                    {{ t("settings.usageRangeAll") }}
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="loadingUsage" class="mf-muted" style="margin-top: 8px">{{ t("settings.usageLoading") }}</div>
+              <div v-else-if="usageError" class="mf-model-popover-err" style="margin-top: 8px">
+                {{ usageError }}
+              </div>
+              <template v-else-if="usageSummary">
+                <div class="mf-usage-kpi-grid">
+                  <div class="mf-usage-kpi-card">
+                    <div class="mf-usage-kpi-label">{{ t("settings.usageKpiRequests") }}</div>
+                    <div class="mf-usage-kpi-val">{{ usageSummary.totals.requests }}</div>
+                    <div class="mf-muted">{{ t("settings.usageKpiValidRecords", { count: usageSummary.recordCount }) }}</div>
+                  </div>
+                  <div class="mf-usage-kpi-card">
+                    <div class="mf-usage-kpi-label">{{ t("settings.usageKpiInput") }}</div>
+                    <div class="mf-usage-kpi-val">{{ formatCompactNum(usageSummary.totals.inputTokens) }}</div>
+                    <div class="mf-muted">
+                      {{
+                        t("settings.usageKpiCached", {
+                          cached: formatCompactNum(usageSummary.totals.cachedInputTokens),
+                          rate: usageCacheHitRate,
+                        })
+                      }}
+                    </div>
+                  </div>
+                  <div class="mf-usage-kpi-card">
+                    <div class="mf-usage-kpi-label">{{ t("settings.usageKpiOutput") }}</div>
+                    <div class="mf-usage-kpi-val">{{ formatCompactNum(usageSummary.totals.outputTokens) }}</div>
+                    <div class="mf-muted">
+                      {{ t("settings.usageKpiReasoning", { tok: formatCompactNum(usageSummary.totals.reasoningTokens) }) }}
+                    </div>
+                  </div>
+                  <div class="mf-usage-kpi-card">
+                    <div class="mf-usage-kpi-label">{{ t("settings.usageKpiCost") }}</div>
+                    <div class="mf-usage-kpi-val">${{ totalEstimatedCost.toFixed(4) }}</div>
+                    <div class="mf-muted">
+                      {{ t("settings.usageKpiTotal", { tok: formatCompactNum(usageSummary.totals.totalTokens) }) }}
+                    </div>
+                  </div>
+                </div>
+
+                <div v-if="usageSummary.byChannel.length > 0" class="mf-ext-presets" style="margin-top: 8px">
+                  <span class="mf-muted">{{ t("settings.usageChannels") }}</span>
+                  <span
+                    v-for="ch in usageSummary.byChannel"
+                    :key="ch.channel"
+                    class="mf-ext-scope-badge"
+                  >
+                    {{
+                      t("settings.usageChannelCount", {
+                        name: channelDisplayName(ch.channel),
+                        reqs: ch.totals.requests,
+                        tok: formatCompactNum(ch.totals.totalTokens),
+                      })
+                    }}
+                  </span>
+                </div>
+              </template>
+            </section>
+
+            <section v-if="usageSummary && usageSummary.byDay.length > 0" class="mf-settings-section">
+              <div class="mf-settings-section-title">{{ t("settings.usageTrendTitle") }}</div>
+              <div class="mf-usage-day-list">
+                <div v-for="d in usageSummary.byDay.slice(-14)" :key="d.date" class="mf-usage-day-row">
+                  <code class="mf-usage-day-label">{{ d.date }}</code>
+                  <div class="mf-usage-bar-track">
+                    <div
+                      class="mf-usage-bar-fill"
+                      :style="{ width: `${Math.max(4, Math.round((d.totals.totalTokens / maxDailyTokens) * 100))}%` }"
+                    />
+                  </div>
+                  <span class="mf-muted" style="min-width: 96px; text-align: right">
+                    {{ formatCompactNum(d.totals.totalTokens) }} tok ({{ d.totals.requests }})
+                  </span>
+                </div>
+              </div>
+            </section>
+
+            <section v-if="usageSummary" class="mf-settings-section">
+              <div class="mf-label-row">
+                <div class="mf-settings-section-title">{{ t("settings.usageDetailTitle") }}</div>
+                <span v-if="usageSummary.skippedLines > 0" class="mf-muted">
+                  {{ t("settings.usageSkippedLines", { count: usageSummary.skippedLines }) }}
+                </span>
+              </div>
+
+              <div v-if="priceDraftModel" class="mf-usage-price-editor">
+                <div class="mf-settings-section-title">{{ t("settings.usageSetPriceTitle") }}<code>{{ priceDraftModel }}</code></div>
+                <div class="mf-inline-row" style="margin-top: 6px">
+                  <label class="mf-muted">{{ t("settings.usagePriceInput") }} <input v-model="priceDraftInput" type="number" step="0.01" class="mf-input mf-usage-price-input" /></label>
+                  <label class="mf-muted">{{ t("settings.usagePriceCached") }} <input v-model="priceDraftCached" type="number" step="0.01" class="mf-input mf-usage-price-input" /></label>
+                  <label class="mf-muted">{{ t("settings.usagePriceOutput") }} <input v-model="priceDraftOutput" type="number" step="0.01" class="mf-input mf-usage-price-input" /></label>
+                  <button type="button" class="mf-mini-btn primary" @click="saveModelPrice">{{ t("settings.usageSavePrice") }}</button>
+                  <button type="button" class="mf-mini-btn" @click="priceDraftModel = ''">{{ t("common.cancel") }}</button>
+                </div>
+              </div>
+
+              <div v-if="usageSummary.byModel.length > 0" class="mf-usage-table-wrap">
+                <table class="mf-usage-table">
+                  <thead>
+                    <tr>
+                      <th>{{ t("settings.usageColModel") }}</th>
+                      <th>{{ t("settings.usageColChannel") }}</th>
+                      <th>{{ t("settings.usageColReq") }}</th>
+                      <th>{{ t("settings.usageColInput") }}</th>
+                      <th>{{ t("settings.usageColOutput") }}</th>
+                      <th>{{ t("settings.usageColCost") }}</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="row in usageSummary.byModel" :key="`${row.provider}:${row.model}:${row.channel}`">
+                      <td>
+                        <strong>{{ row.provider }}</strong>
+                        <div class="mf-muted"><code>{{ row.model }}</code></div>
+                      </td>
+                      <td>{{ channelDisplayName(row.channel) }}</td>
+                      <td>{{ row.totals.requests }}</td>
+                      <td>{{ formatCompactNum(row.totals.inputTokens) }} / {{ formatCompactNum(row.totals.cachedInputTokens) }}</td>
+                      <td>{{ formatCompactNum(row.totals.outputTokens) }} / {{ formatCompactNum(row.totals.reasoningTokens) }}</td>
+                      <td>${{ estimateBucketCost(row.model, row.totals).toFixed(4) }}</td>
+                      <td>
+                        <button type="button" class="mf-mini-btn" @click="startEditModelPrice(row.model)">
+                          {{ t("settings.usageSetPriceBtn") }}
+                        </button>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div v-else class="mf-muted">
+                {{ t("settings.usageEmpty") }}
+              </div>
+            </section>
+          </template>
+
+          <!-- 9. About / Version -->
+          <template v-else-if="activeTab === 'about'">
+            <section class="mf-settings-section">
+              <div class="mf-about-version-row">
+                <div>
+                  <div class="mf-settings-section-title">
+                    {{ t("settings.aboutVersionLabel") }}
+                    <span class="mf-about-version-pill">v{{ store.appVersion }}</span>
+                  </div>
+                  <div class="mf-muted" style="margin-top: 4px">
+                    {{ t("settings.aboutVersionDesc") }}
+                  </div>
+                </div>
+                <div class="mf-settings-actions-inline">
+                  <button
+                    v-if="store.appUpdateInfo?.update_available"
+                    type="button"
+                    class="mf-btn primary"
+                    @click="
+                      emit('close');
+                      store.openAppUpdateModal();
+                    "
+                  >
+                    {{ t("settings.updateNow", { ver: store.appUpdateInfo.latest_version }) }}
+                  </button>
+                  <button
+                    v-else
+                    type="button"
+                    class="mf-btn primary"
+                    :disabled="store.checkingAppUpdate"
+                    @click="store.checkAppUpdate({ silent: false })"
+                  >
+                    {{
+                      store.checkingAppUpdate
+                        ? t("sidebar.checkingUpdate")
+                        : store.appUpdateLastStatus === "latest"
+                          ? t("settings.updateLatest")
+                          : t("settings.checkUpdateBtn")
+                    }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="mf-settings-row mf-settings-row-sub">
+                <div>
+                  <div>{{ t("settings.aboutAutoCheckLabel") }}</div>
+                  <div class="mf-muted">
+                    {{
+                      store.autoCheckUpdates
+                        ? t("settings.updatesAutoDesc", { ver: store.appVersion })
+                        : t("settings.updatesManualDesc", { ver: store.appVersion })
+                    }}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="mf-btn"
+                  :class="{ primary: store.autoCheckUpdates }"
+                  @click="store.toggleAutoCheckUpdates()"
+                >
+                  {{ store.autoCheckUpdates ? t("settings.autoUpdatesOn") : t("settings.autoUpdatesOff") }}
+                </button>
+              </div>
+            </section>
+          </template>
+        </div>
       </div>
 
       <div class="mf-modal-footer">

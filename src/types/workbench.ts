@@ -62,6 +62,7 @@ export interface SyncConfig {
   watermarks: Record<string, number>;
   watermarksByDir?: Record<string, Record<string, number>>;
   streamPositionsByDir?: Record<string, Record<string, SyncStreamPosition>>;
+  syncIntervalMinutes?: number;
   lastSyncedAt?: string;
 }
 
@@ -276,6 +277,7 @@ export interface ApiProfile {
   baseUrl?: string;
   cachedModels?: string[];
   systemPrompt?: string;
+  timeoutMinutes?: number;
   directMode?: "plan" | "build";
   thinkingBudget?: number;
   reasoningEffort?: ReasoningEffort;
@@ -712,6 +714,8 @@ export interface PersistedWorkbenchState {
   messageFontSize?: number;
   closeToTray?: boolean;
   globalShortcut?: string;
+  customShortcuts?: Record<string, string>;
+  aiTimeoutMinutes?: number;
   onboardingCompleted?: boolean;
   customPromptPresets?: CustomPromptPreset[];
   quickSnippets?: QuickSnippet[];

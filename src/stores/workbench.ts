@@ -530,7 +530,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.2.0");
+  const appVersion = ref<string>("1.2.1");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -620,6 +620,15 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   });
   let unassignedOps: SyncOpRecord[] = [];
   let syncPushTimer: number | null = null;
+  let syncPollTimer: number | null = null;
+  const DEFAULT_SYNC_INTERVAL_MINUTES = 5;
+  const DEFAULT_APP_SHORTCUTS: Record<string, string> = {
+    quickSwitch: "Ctrl+K",
+    toggleSidebar: "Ctrl+\\",
+    zoomIn: "Ctrl+=",
+    zoomOut: "Ctrl+-",
+    zoomReset: "Ctrl+0",
+  };
   let syncInFlight = false;
   let syncQueuedAfterFlight = false;
   let syncConfigEpoch = 0;
@@ -629,6 +638,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const closeToTray = ref<boolean>(false);
   const globalShortcut = ref<string>("");
   const globalShortcutError = ref<string>("");
+  const customShortcuts = ref<Record<string, string>>({});
+  const aiTimeoutMinutes = ref<number | undefined>(undefined);
   const onboardingCompleted = ref<boolean>(false);
   const onboardingModalOpen = ref<boolean>(false);
   const customPromptPresets = ref<CustomPromptPreset[]>([]);
@@ -1072,6 +1083,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       messageFontSize: messageFontSize.value,
       closeToTray: closeToTray.value,
       globalShortcut: globalShortcut.value || undefined,
+      customShortcuts:
+        Object.keys(customShortcuts.value).length > 0 ? { ...customShortcuts.value } : undefined,
+      aiTimeoutMinutes: aiTimeoutMinutes.value,
       onboardingCompleted: onboardingCompleted.value,
       customPromptPresets: JSON.parse(JSON.stringify(customPromptPresets.value)),
       quickSnippets: JSON.parse(JSON.stringify(quickSnippets.value)),
@@ -1205,6 +1219,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         watermarks: effectiveWatermarks,
         watermarksByDir: loadedWatermarksByDir,
         streamPositionsByDir: loadedPositionsByDir,
+        syncIntervalMinutes:
+          typeof loaded.syncConfig.syncIntervalMinutes === "number" &&
+          Number.isFinite(loaded.syncConfig.syncIntervalMinutes) &&
+          loaded.syncConfig.syncIntervalMinutes > 0
+            ? Math.min(1440, Math.max(1, Math.round(loaded.syncConfig.syncIntervalMinutes)))
+            : undefined,
         lastSyncedAt: sameActualFolder ? loaded.syncConfig.lastSyncedAt : undefined,
       };
     }
@@ -1248,6 +1268,20 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     dmGroupFolded.value = loaded.dmGroupFolded === true;
     closeToTray.value = loaded.closeToTray === true;
     globalShortcut.value = typeof loaded.globalShortcut === "string" ? loaded.globalShortcut.trim() : "";
+    customShortcuts.value =
+      loaded.customShortcuts && typeof loaded.customShortcuts === "object"
+        ? Object.fromEntries(
+            Object.entries(loaded.customShortcuts).filter(
+              ([k, v]) => typeof k === "string" && typeof v === "string" && v.trim().length > 0,
+            ),
+          )
+        : {};
+    aiTimeoutMinutes.value =
+      typeof loaded.aiTimeoutMinutes === "number" &&
+      Number.isFinite(loaded.aiTimeoutMinutes) &&
+      loaded.aiTimeoutMinutes > 0
+        ? Math.min(120, Math.max(1, Math.round(loaded.aiTimeoutMinutes)))
+        : undefined;
     customPromptPresets.value = Array.isArray(loaded.customPromptPresets)
       ? loaded.customPromptPresets
           .filter((p): p is CustomPromptPreset => Boolean(p && typeof p.id === "string" && typeof p.label === "string" && typeof p.prompt === "string"))
@@ -1513,7 +1547,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("1.2.0").then((ver) => {
+    rescheduleSyncPollTimer();
+    void getAppVersionNative("1.2.1").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -3800,6 +3835,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         isCurrent,
         projectWriteDirs,
         pinnedGitSummary,
+        aiTimeoutMinutes.value,
       );
       if (flushTimer !== null) {
         window.clearTimeout(flushTimer);
@@ -5967,6 +6003,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         proj?.workDir?.trim() || undefined,
         false,
         isCurrent,
+        undefined,
+        undefined,
+        aiTimeoutMinutes.value,
       );
       if (flushTimer !== null) {
         window.clearTimeout(flushTimer);
@@ -6605,6 +6644,39 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       showToast(msg, 4500);
       return false;
     }
+  }
+
+  async function setCustomShortcut(id: string, shortcut: string): Promise<void> {
+    const clean = shortcut.trim();
+    const next = { ...customShortcuts.value };
+    if (!clean || clean === DEFAULT_APP_SHORTCUTS[id]) {
+      delete next[id];
+    } else {
+      next[id] = clean;
+    }
+    customShortcuts.value = next;
+    await saveState();
+  }
+
+  async function resetAllShortcuts(): Promise<void> {
+    customShortcuts.value = {};
+    globalShortcutError.value = "";
+    try {
+      await setGlobalShortcutNative(null);
+      globalShortcut.value = "";
+    } catch {
+      globalShortcut.value = "";
+    }
+    await saveState();
+  }
+
+  async function setAiTimeoutMinutes(minutes: number | null | undefined): Promise<void> {
+    if (minutes === null || minutes === undefined || !Number.isFinite(minutes) || minutes <= 0) {
+      aiTimeoutMinutes.value = undefined;
+    } else {
+      aiTimeoutMinutes.value = Math.min(120, Math.max(1, Math.round(minutes)));
+    }
+    await saveState();
   }
 
   function prefillComposer(text: string): void {
@@ -7897,6 +7969,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         undefined,
         proj?.workDir?.trim() || undefined,
         false,
+        undefined,
+        undefined,
+        undefined,
+        aiTimeoutMinutes.value,
       );
       const verdictMsg: ChatMessage = {
         id: createId("msg"),
@@ -8030,10 +8106,36 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
   }
 
+  function rescheduleSyncPollTimer(): void {
+    if (syncPollTimer !== null) {
+      window.clearInterval(syncPollTimer);
+      syncPollTimer = null;
+    }
+    if (!syncConfig.value.enabled || !syncConfig.value.syncDir.trim()) return;
+    const rawMins = syncConfig.value.syncIntervalMinutes;
+    const mins =
+      typeof rawMins === "number" && Number.isFinite(rawMins) && rawMins > 0
+        ? Math.min(1440, Math.max(1, Math.round(rawMins)))
+        : DEFAULT_SYNC_INTERVAL_MINUTES;
+    syncPollTimer = window.setInterval(() => {
+      if (syncConfig.value.enabled && syncConfig.value.syncDir.trim()) {
+        void syncNow("auto");
+      }
+    }, mins * 60 * 1000);
+  }
+
   async function configureSync(patch: Partial<SyncConfig>): Promise<void> {
-    const { next, spaceChanged, securityChanged } = resolveSyncConfigUpdate(syncConfig.value, patch);
-    const enabledTurnedOff = patch.enabled === false && syncConfig.value.enabled;
-    if (spaceChanged || securityChanged || enabledTurnedOff || patch.watermarks !== undefined) {
+    const cleanPatch: Partial<SyncConfig> = { ...patch };
+    if ("syncIntervalMinutes" in cleanPatch) {
+      const raw = cleanPatch.syncIntervalMinutes;
+      cleanPatch.syncIntervalMinutes =
+        typeof raw === "number" && Number.isFinite(raw) && raw > 0
+          ? Math.min(1440, Math.max(1, Math.round(raw)))
+          : undefined;
+    }
+    const { next, spaceChanged, securityChanged } = resolveSyncConfigUpdate(syncConfig.value, cleanPatch);
+    const enabledTurnedOff = cleanPatch.enabled === false && syncConfig.value.enabled;
+    if (spaceChanged || securityChanged || enabledTurnedOff || cleanPatch.watermarks !== undefined) {
       syncConfigEpoch += 1;
     }
     syncConfig.value = next;
@@ -8041,6 +8143,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       await ensureLocalDeviceId();
     }
     await saveState();
+    rescheduleSyncPollTimer();
     if (syncConfig.value.enabled && syncConfig.value.syncDir.trim()) {
       void syncNow("config");
     } else {
@@ -9218,6 +9321,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     closeToTray,
     globalShortcut,
     globalShortcutError,
+    customShortcuts,
+    DEFAULT_APP_SHORTCUTS,
+    DEFAULT_SYNC_INTERVAL_MINUTES,
+    aiTimeoutMinutes,
     projects,
     requirements,
     unreadByChat,
@@ -9459,6 +9566,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     deleteQuickSnippet,
     setCloseToTray,
     setGlobalShortcut,
+    setCustomShortcut,
+    resetAllShortcuts,
+    setAiTimeoutMinutes,
     onboardingCompleted,
     onboardingModalOpen,
     openOnboardingWizard,

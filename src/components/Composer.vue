@@ -1277,6 +1277,13 @@ async function submit(forceLockOverride = false): Promise<void> {
   }
 }
 
+function isInsidePopoverOrTrigger(target: EventTarget | null, kind: string): boolean {
+  if (!(target instanceof Element)) return false;
+  return Boolean(
+    target.closest(`[data-composer-popover="${kind}"], [data-composer-trigger="${kind}"]`),
+  );
+}
+
 function handleOutsideMouseDown(ev: MouseEvent): void {
   if (ev.target instanceof Node && contextPopoverOpen.value) {
     const insidePopover = Boolean(contextPopoverRef.value?.contains(ev.target));
@@ -1285,14 +1292,25 @@ function handleOutsideMouseDown(ev: MouseEvent): void {
       contextPopoverOpen.value = false;
     }
   }
-  const root = composerWrapRef.value;
-  if (!root) return;
-  if (ev.target instanceof Node && !root.contains(ev.target)) {
+  if (plusMenuOpen.value && !isInsidePopoverOrTrigger(ev.target, "plus")) {
     plusMenuOpen.value = false;
+  }
+  if (
+    (manualCmdMenuOpen.value || showCommandPalette.value) &&
+    !isInsidePopoverOrTrigger(ev.target, "slash")
+  ) {
     manualCmdMenuOpen.value = false;
+    if (typedSlashMatch.value) {
+      slashDismissed.value = true;
+    }
+  }
+  if (skillMenuOpen.value && !isInsidePopoverOrTrigger(ev.target, "skill")) {
     skillMenuOpen.value = false;
+  }
+  if (snippetsMenuOpen.value && !isInsidePopoverOrTrigger(ev.target, "snippets")) {
     snippetsMenuOpen.value = false;
-    contextPopoverOpen.value = false;
+  }
+  if (gitPopoverOpen.value && !isInsidePopoverOrTrigger(ev.target, "git")) {
     gitPopoverOpen.value = false;
   }
 }
@@ -1795,7 +1813,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Read-only Git Context Popover (FR-GIT-01) -->
-    <div v-if="gitPopoverOpen" class="mf-floating-menu mf-git-popover">
+    <div v-if="gitPopoverOpen" data-composer-popover="git" class="mf-floating-menu mf-git-popover">
       <div class="mf-cmd-palette-header">
         <span>
           {{ t("composer.gitContext") }}
@@ -1905,7 +1923,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Quick `+` Action Menu -->
-    <div v-if="plusMenuOpen" class="mf-floating-menu mf-plus-menu">
+    <div v-if="plusMenuOpen" data-composer-popover="plus" class="mf-floating-menu mf-plus-menu">
       <button type="button" class="mf-plus-item" @click="fileInputRef?.click()">
         <span class="mf-plus-icon">🖼️</span>
         <div>
@@ -1953,7 +1971,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- `/` Slash Command Palette -->
-    <div v-if="showCommandPalette" class="mf-floating-menu mf-cmd-palette">
+    <div v-if="showCommandPalette" data-composer-popover="slash" class="mf-floating-menu mf-cmd-palette">
       <div class="mf-cmd-palette-header">
         <span>{{ t("composer.cmdHeader", { count: filteredCommands.length }) }}</span>
         <span class="mf-cmd-kbd-hint">{{ t("composer.cmdKbd") }}</span>
@@ -2029,7 +2047,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Skill Picker Popover -->
-    <div v-if="skillMenuOpen" class="mf-floating-menu mf-skill-picker-menu">
+    <div v-if="skillMenuOpen" data-composer-popover="skill" class="mf-floating-menu mf-skill-picker-menu">
       <div class="mf-cmd-palette-header">
         <span>{{ t("composer.skillHeader", { count: enabledSkills.length }) }}</span>
         <span class="mf-cmd-kbd-hint">{{ t("composer.skillKbd") }}</span>
@@ -2072,7 +2090,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Quick Snippets Popover (FR-PROMPT-01) -->
-    <div v-if="snippetsMenuOpen" class="mf-floating-menu mf-snippets-popover">
+    <div v-if="snippetsMenuOpen" data-composer-popover="snippets" class="mf-floating-menu mf-snippets-popover">
       <div class="mf-cmd-palette-header">
         <span>{{ t("composer.snippetsHeader", { count: allQuickSnippets.length }) }}</span>
       </div>
@@ -2128,6 +2146,7 @@ onBeforeUnmount(() => {
     <div v-if="activeGitBranch" class="mf-composer-git-bar">
       <button
         type="button"
+        data-composer-trigger="git"
         class="mf-git-branch-pill"
         :title="t('composer.gitBranchTitle', { branch: activeGitBranch })"
         @click="openGitContextPopover"
@@ -2182,6 +2201,7 @@ onBeforeUnmount(() => {
         <div class="mf-composer-footer-left">
           <button
             type="button"
+            data-composer-trigger="plus"
             class="mf-ghost-tool-btn icon-only"
             :class="{ active: plusMenuOpen }"
             :title="t('composer.plusBtnTitle')"
@@ -2193,6 +2213,7 @@ onBeforeUnmount(() => {
           <button
             v-if="enabledSkills.length > 0"
             type="button"
+            data-composer-trigger="skill"
             class="mf-ghost-tool-btn"
             :class="{ active: skillMenuOpen || selectedSkillNames.length > 0 }"
             :title="t('composer.skillBtnTitle')"
@@ -2204,6 +2225,7 @@ onBeforeUnmount(() => {
 
           <button
             type="button"
+            data-composer-trigger="slash"
             class="mf-ghost-tool-btn"
             :class="{ active: showCommandPalette }"
             :title="t('composer.slashBtnTitle')"
@@ -2215,6 +2237,7 @@ onBeforeUnmount(() => {
 
           <button
             type="button"
+            data-composer-trigger="snippets"
             class="mf-ghost-tool-btn"
             :class="{ active: snippetsMenuOpen }"
             :title="t('composer.snippetsBtnTitle')"
