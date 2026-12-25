@@ -20,6 +20,7 @@ import type {
   DiscoveredLocalBot,
   ExtensionsConfig,
   GitContextSnapshot,
+  GitExecutionSnapshot,
   LocalModelServiceInfo,
   McpProbeResult,
   McpServerSummary,
@@ -334,6 +335,35 @@ export async function getGitBranchNative(workDir: string): Promise<string | null
     return typeof branch === "string" && branch.trim() ? branch.trim() : null;
   } catch {
     return null;
+  }
+}
+
+export async function captureGitExecutionSnapshotNative(
+  workDir: string,
+  includeDiffs = false,
+): Promise<GitExecutionSnapshot | null> {
+  if (!isTauriRuntime() || !workDir.trim()) {
+    return null;
+  }
+  try {
+    return await tauriInvoke<GitExecutionSnapshot>("capture_git_execution_snapshot", {
+      workDir: workDir.trim(),
+      includeDiffs,
+    });
+  } catch (err) {
+    return {
+      isGitRepo: true,
+      repoRoot: workDir.trim(),
+      workDir: workDir.trim(),
+      workDirRelPrefix: "",
+      branch: "HEAD",
+      headOid: null,
+      entries: [],
+      filteredSensitiveCount: 0,
+      truncated: false,
+      error: err instanceof Error ? err.message : String(err),
+      capturedAt: new Date().toISOString(),
+    };
   }
 }
 
@@ -1386,7 +1416,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "1.2.2"): Promise<string> {
+export async function getAppVersionNative(fallback = "1.2.3"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -1398,7 +1428,7 @@ export async function getAppVersionNative(fallback = "1.2.2"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "1.2.2"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "1.2.3"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }

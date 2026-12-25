@@ -1,9 +1,15 @@
 <script setup lang="ts">
 import { quoteSender } from "@/i18n/messages";
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n, type I18nKey } from "@/i18n";
 import { isDirect, mentionsApi } from "@/services/apiChat";
+import {
+  BUILTIN_PROMPT_VARIABLES,
+  formatPromptVarToken,
+  hasPromptVariables,
+  resolvePromptTemplate,
+} from "@/services/promptVariables";
 import { CONTEXT_BUDGET_PRESETS, type ContextPlanResult } from "@/services/contextPipeline";
 import {
   createSingleUseSnapshotApproval,
@@ -88,6 +94,10 @@ const skillMenuOpen = ref(false);
 const snippetsMenuOpen = ref(false);
 const newSnippetTitle = ref("");
 const newSnippetContent = ref("");
+const pendingVarSnippet = ref<{ title: string; content: string } | null>(null);
+const snippetVarOverrides = reactive<Record<string, string>>({});
+const capturedSelectionForSnippet = ref("");
+const snippetCandidateFiles = ref<ProjectFileEntry[]>([]);
 const skillSearchQuery = ref("");
 const slashDismissed = ref(false);
 const selectedCmdIndex = ref(0);
@@ -179,10 +189,107 @@ function closeAllComposerPopovers(except?: ComposerPopoverKind): void {
   if (except !== "git") gitPopoverOpen.value = false;
 }
 
+function captureSelectionBeforeSnippetMenu(): void {
+  const winSel = typeof window !== "undefined" ? window.getSelection()?.toString().trim() || "" : "";
+  const ta = textareaRef.value;
+  const taSel =
+    ta && ta.selectionEnd > ta.selectionStart
+      ? inputText.value.slice(ta.selectionStart, ta.selectionEnd).trim()
+      : "";
+  capturedSelectionForSnippet.value =
+    winSel ||
+    taSel ||
+    store.replyDraft?.selectedText?.trim() ||
+    store.replyDraft?.excerpt?.trim() ||
+    "";
+}
+
 function toggleSnippetsMenu(): void {
   const next = !snippetsMenuOpen.value;
   closeAllComposerPopovers(next ? "snippets" : undefined);
   snippetsMenuOpen.value = next;
+  pendingVarSnippet.value = null;
+  for (const k of Object.keys(snippetVarOverrides)) {
+    delete snippetVarOverrides[k];
+  }
+}
+
+const resolvedPendingSnippet = computed(() => {
+  if (!pendingVarSnippet.value) return null;
+  return resolvePromptTemplate(
+    pendingVarSnippet.value.content,
+    {
+      project: store.activeProject?.name || "",
+      topic: store.activeRequirement?.title || "",
+      branch: activeGitBranch.value,
+      selection: capturedSelectionForSnippet.value,
+      files: stagedProjectFiles.value.map((pf) => pf.relPath),
+      workDir: activeWorkDir.value,
+    },
+    snippetVarOverrides,
+  );
+});
+
+async function handleSelectSnippet(sn: { title: string; content: string }): Promise<void> {
+  if (!hasPromptVariables(sn.content)) {
+    insertSnippet(sn.content);
+    return;
+  }
+  for (const k of Object.keys(snippetVarOverrides)) {
+    delete snippetVarOverrides[k];
+  }
+  pendingVarSnippet.value = { title: sn.title, content: sn.content };
+  if (activeWorkDir.value) {
+    await refreshActiveGitBranch();
+    snippetCandidateFiles.value = await listProjectFilesNative(activeWorkDir.value, "", 12)
+      .then((list) => list.filter((f) => f.isText))
+      .catch(() => []);
+  } else {
+    snippetCandidateFiles.value = [];
+  }
+}
+
+function toggleSnippetQuickFile(relPath: string): void {
+  const cur = (snippetVarOverrides.files || "")
+    .split(/[\r\n,;]+/)
+    .map((s) => s.replace(/^@+/, "").trim())
+    .filter(Boolean);
+  const idx = cur.indexOf(relPath);
+  if (idx >= 0) cur.splice(idx, 1);
+  else cur.push(relPath);
+  snippetVarOverrides.files = cur.join(", ");
+}
+
+function isSnippetFilePicked(relPath: string): boolean {
+  const cur = (snippetVarOverrides.files || "")
+    .split(/[\r\n,;]+/)
+    .map((s) => s.replace(/^@+/, "").trim())
+    .filter(Boolean);
+  return cur.includes(relPath);
+}
+
+function confirmInsertVariableSnippet(): void {
+  const res = resolvedPendingSnippet.value;
+  if (!res) return;
+  if (res.unboundNames.length > 0) {
+    store.showToast(
+      t("presetModal.varsUnboundWarn", {
+        names: res.unboundNames.map((n) => `{{${n}}}`).join(", "),
+      }),
+      3800,
+    );
+    return;
+  }
+  slashDismissed.value = true;
+  pendingVarSnippet.value = null;
+  insertSnippet(res.expandedText);
+}
+
+function insertVarTokenToNewSnippet(varName: string): void {
+  const token = `{{${varName}}}`;
+  newSnippetContent.value = newSnippetContent.value
+    ? `${newSnippetContent.value} ${token}`
+    : token;
 }
 
 function toggleContextPopover(): void {
@@ -2089,57 +2196,156 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Quick Snippets Popover (FR-PROMPT-01) -->
+    <!-- Quick Snippets Popover (FR-PROMPT-01 + UX-07 Variables) -->
     <div v-if="snippetsMenuOpen" data-composer-popover="snippets" class="mf-floating-menu mf-snippets-popover">
-      <div class="mf-cmd-palette-header">
-        <span>{{ t("composer.snippetsHeader", { count: allQuickSnippets.length }) }}</span>
-      </div>
-      <div class="mf-snippets-list">
-        <div v-for="sn in allQuickSnippets" :key="sn.id" class="mf-snippet-row">
-          <button
-            type="button"
-            class="mf-snippet-insert-btn"
-            @click="insertSnippet(sn.content)"
-          >
-            <span class="mf-snippet-title">
-              {{ sn.title }}
-              <span v-if="sn.builtin" class="mf-ext-scope-badge">{{ t("composer.snippetsBuiltinTag") }}</span>
-            </span>
-            <span class="mf-snippet-preview">{{ sn.content }}</span>
-          </button>
-          <button
-            v-if="!sn.builtin"
-            type="button"
-            class="mf-mini-btn danger"
-            :title="t('composer.snippetsDeleteTitle')"
-            @click="void store.deleteQuickSnippet(sn.id)"
-          >
-            🗑
+      <template v-if="pendingVarSnippet && resolvedPendingSnippet">
+        <div class="mf-cmd-palette-header" style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+          <span>{{ pendingVarSnippet.title }} · {{ t("presetModal.varsPreviewTitle") }}</span>
+          <button type="button" class="mf-mini-btn" @click="pendingVarSnippet = null">
+            {{ t("presetModal.varsBackBtn") }}
           </button>
         </div>
-      </div>
-      <div class="mf-snippets-add-form">
-        <input
-          v-model="newSnippetTitle"
-          type="text"
-          class="mf-input"
-          :placeholder="t('composer.snippetsTitlePlaceholder')"
-        />
-        <textarea
-          v-model="newSnippetContent"
-          rows="2"
-          class="mf-textarea-field"
-          :placeholder="t('composer.snippetsContentPlaceholder')"
-        />
-        <button
-          type="button"
-          class="mf-mini-btn primary"
-          :disabled="!newSnippetTitle.trim() || !newSnippetContent.trim()"
-          @click="void handleAddSnippet()"
-        >
-          {{ t("composer.snippetsAddBtn") }}
-        </button>
-      </div>
+        <div class="mf-prompt-vars-box" style="margin: 8px">
+          <div
+            v-for="v in resolvedPendingSnippet.variables"
+            :key="v.name"
+            class="mf-prompt-var-row"
+          >
+            <div class="mf-prompt-var-head">
+              <code>{{ formatPromptVarToken(v.name) }}</code>
+              <span class="mf-ext-scope-badge" :class="{ warn: !v.isBound }">
+                {{ v.isBound ? t("presetModal.varsBoundTag") : t("presetModal.varsUnboundTag") }}
+              </span>
+            </div>
+            <input
+              v-model="snippetVarOverrides[v.name]"
+              type="text"
+              class="mf-input"
+              :placeholder="
+                v.name === 'files'
+                  ? t('presetModal.varsFilesPlaceholder')
+                  : v.autoValue
+                    ? v.autoValue
+                    : t('presetModal.varsInputPlaceholder', { name: v.name })
+              "
+            />
+            <div
+              v-if="v.name === 'files' && snippetCandidateFiles.length > 0"
+              class="mf-ext-presets"
+            >
+              <span class="mf-muted">{{ t("presetModal.varsPickFilesLabel") }}</span>
+              <button
+                v-for="pf in snippetCandidateFiles.slice(0, 8)"
+                :key="pf.relPath"
+                type="button"
+                class="mf-mini-btn"
+                :class="{ primary: isSnippetFilePicked(pf.relPath) }"
+                @click="toggleSnippetQuickFile(pf.relPath)"
+              >
+                {{ isSnippetFilePicked(pf.relPath) ? "✓ " : "+ " }}{{ pf.relPath }}
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-if="resolvedPendingSnippet.blockedSensitiveFiles.length > 0"
+            class="mf-model-popover-err"
+            style="font-size: 11.5px"
+          >
+            {{ t("presetModal.varsBlockedSensitive", { files: resolvedPendingSnippet.blockedSensitiveFiles.join(", ") }) }}
+          </div>
+          <div
+            v-if="resolvedPendingSnippet.blockedOutOfDirFiles.length > 0"
+            class="mf-model-popover-err"
+            style="font-size: 11.5px"
+          >
+            {{ t("presetModal.varsBlockedOutOfDir", { files: resolvedPendingSnippet.blockedOutOfDirFiles.join(", ") }) }}
+          </div>
+          <div
+            v-if="resolvedPendingSnippet.unboundNames.length > 0"
+            class="mf-muted"
+            style="font-size: 11.5px; color: var(--warning-text)"
+          >
+            {{ t("presetModal.varsUnboundWarn", { names: resolvedPendingSnippet.unboundNames.map(formatPromptVarToken).join(", ") }) }}
+          </div>
+
+          <div class="mf-muted" style="font-size: 11.5px">{{ t("presetModal.varsPreviewLabel") }}</div>
+          <pre class="mf-prompt-vars-preview">{{ resolvedPendingSnippet.previewText }}</pre>
+
+          <div class="mf-inline-row" style="justify-content: flex-end">
+            <button type="button" class="mf-mini-btn" @click="pendingVarSnippet = null">
+              {{ t("common.cancel") }}
+            </button>
+            <button type="button" class="mf-mini-btn primary" @click="confirmInsertVariableSnippet">
+              {{ t("presetModal.varsInsertExpandedBtn") }}
+            </button>
+          </div>
+        </div>
+      </template>
+
+      <template v-else>
+        <div class="mf-cmd-palette-header">
+          <span>{{ t("composer.snippetsHeader", { count: allQuickSnippets.length }) }}</span>
+        </div>
+        <div class="mf-snippets-list">
+          <div v-for="sn in allQuickSnippets" :key="sn.id" class="mf-snippet-row">
+            <button
+              type="button"
+              class="mf-snippet-insert-btn"
+              @click="void handleSelectSnippet(sn)"
+            >
+              <span class="mf-snippet-title">
+                {{ sn.title }}
+                <span v-if="sn.builtin" class="mf-ext-scope-badge">{{ t("composer.snippetsBuiltinTag") }}</span>
+              </span>
+              <span class="mf-snippet-preview">{{ sn.content }}</span>
+            </button>
+            <button
+              v-if="!sn.builtin"
+              type="button"
+              class="mf-mini-btn danger"
+              :title="t('composer.snippetsDeleteTitle')"
+              @click="void store.deleteQuickSnippet(sn.id)"
+            >
+              🗑
+            </button>
+          </div>
+        </div>
+        <div class="mf-snippets-add-form">
+          <input
+            v-model="newSnippetTitle"
+            type="text"
+            class="mf-input"
+            :placeholder="t('composer.snippetsTitlePlaceholder')"
+          />
+          <div class="mf-ext-presets">
+            <span class="mf-muted">{{ t("presetModal.varsInsertLabel") }}</span>
+            <button
+              v-for="vName in BUILTIN_PROMPT_VARIABLES"
+              :key="vName"
+              type="button"
+              class="mf-mini-btn"
+              @click="insertVarTokenToNewSnippet(vName)"
+            >
+              + {{ formatPromptVarToken(vName) }}
+            </button>
+          </div>
+          <textarea
+            v-model="newSnippetContent"
+            rows="2"
+            class="mf-textarea-field"
+            :placeholder="t('composer.snippetsContentPlaceholder')"
+          />
+          <button
+            type="button"
+            class="mf-mini-btn primary"
+            :disabled="!newSnippetTitle.trim() || !newSnippetContent.trim()"
+            @click="void handleAddSnippet()"
+          >
+            {{ t("composer.snippetsAddBtn") }}
+          </button>
+        </div>
+      </template>
     </div>
 
     <!-- Git Branch Indicator Bar above Input Box (renders empty when non-Git or unbound) -->
@@ -2241,6 +2447,7 @@ onBeforeUnmount(() => {
             class="mf-ghost-tool-btn"
             :class="{ active: snippetsMenuOpen }"
             :title="t('composer.snippetsBtnTitle')"
+            @mousedown="captureSelectionBeforeSnippetMenu"
             @click="toggleSnippetsMenu"
           >
             <span>⚡</span>

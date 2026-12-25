@@ -41,6 +41,9 @@ import {
   type TopicSnapshotAuditEntry,
 } from "@/services/transfer";
 import {
+  compareGitExecutionSnapshots,
+} from "@/services/gitSnapshot";
+import {
   appendReplyVersion,
   computeUndoAdoptionPreview,
   evaluateTurnAdoption,
@@ -177,6 +180,7 @@ import type {
   DiscoveredLocalBot,
   ExportIntegritySummary,
   ExtensionsConfig,
+  GitExecutionSnapshot,
   InlineButton,
   LedgerChannel,
   LocalProjectPathBinding,
@@ -220,6 +224,7 @@ import {
 import {
   acquireProjectWriteLock,
   captureConsistentExportTopics,
+  captureGitExecutionSnapshotNative,
   checkAppUpdateNative,
   defaultExtensionsConfig,
   deletePersistedMessagesByIds,
@@ -544,7 +549,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.2.2");
+  const appVersion = ref<string>("1.2.3");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1578,7 +1583,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void refreshSyncPassphraseStatus();
     }
     rescheduleSyncPollTimer();
-    void getAppVersionNative("1.2.2").then((ver) => {
+    void getAppVersionNative("1.2.3").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -3783,6 +3788,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       cancelPhase: "idle",
     };
     let flushTimer: number | null = null;
+    let preBuildGitSnapshot: GitExecutionSnapshot | null = null;
+    let buildDiffFinalized = false;
+    let baselineWorkDir = "";
+    let baselineWriteDirs: string[] | undefined;
     try {
       if (buildCheck.needsLock) {
         const lockGuard = await acquireManagedWriteLock(
@@ -3800,6 +3809,22 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           !isChatTargetStillAlive({ chatId, requirements: requirements.value, bots: bots.value })
         ) {
           return;
+        }
+        // GIT-01: Capture baseline snapshot AFTER acquiring write lock and BEFORE executing write turn.
+        if (
+          bot.api &&
+          isDirect(bot.api.provider) &&
+          bot.api.directMode === "build" &&
+          buildCheck.project?.workDir?.trim() &&
+          isTauriRuntime() &&
+          typeof captureGitExecutionSnapshotNative === "function"
+        ) {
+          baselineWorkDir = buildCheck.project.workDir.trim();
+          baselineWriteDirs =
+            buildCheck.project.writeDirs && buildCheck.project.writeDirs.length > 0
+              ? [...buildCheck.project.writeDirs]
+              : [baselineWorkDir];
+          preBuildGitSnapshot = await captureGitExecutionSnapshotNative(baselineWorkDir, false);
         }
       }
       const isCurrent = () => apiPending.get(key) === requestId && !opts?.queue?.cancelled;
@@ -3938,46 +3963,60 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         projectWorkDir &&
         isTauriRuntime()
       ) {
+        buildDiffFinalized = true;
+        baselineWorkDir = projectWorkDir;
+        baselineWriteDirs =
+          projectWriteDirs && projectWriteDirs.length > 0 ? [...projectWriteDirs] : [projectWorkDir];
         try {
-          let snap = await getGitContextNative(projectWorkDir, "diff", 10);
-          let snapKind: "diff" | "status" = "diff";
-          if (!snap.files || snap.files.length === 0) {
-            const statusSnap = await getGitContextNative(projectWorkDir, "status", 10);
-            if (statusSnap.files && statusSnap.files.length > 0) {
-              snap = statusSnap;
-              snapKind = "status";
+          if (
+            typeof captureGitExecutionSnapshotNative === "function" &&
+            typeof compareGitExecutionSnapshots === "function"
+          ) {
+            const postSnap = await captureGitExecutionSnapshotNative(projectWorkDir, true);
+            buildDiffSummary = compareGitExecutionSnapshots(preBuildGitSnapshot, postSnap, {
+              authorizedWriteDirs: baselineWriteDirs,
+            });
+          } else {
+            let snap = await getGitContextNative(projectWorkDir, "diff", 10);
+            let snapKind: "diff" | "status" = "diff";
+            if (!snap.files || snap.files.length === 0) {
+              const statusSnap = await getGitContextNative(projectWorkDir, "status", 10);
+              if (statusSnap.files && statusSnap.files.length > 0) {
+                snap = statusSnap;
+                snapKind = "status";
+              }
             }
-          }
-          if (snap.files && snap.files.length > 0) {
-            const MAX_BUILD_DIFF_TOTAL_CHARS = 48_000;
-            const MAX_BUILD_DIFF_FILE_CHARS = 12_000;
-            let usedChars = 0;
-            const trimmedFiles: BuildDiffSummary["files"] = [];
-            for (const f of snap.files.slice(0, 24)) {
-              const remaining = MAX_BUILD_DIFF_TOTAL_CHARS - usedChars;
-              if (remaining <= 0) break;
-              const cap = Math.min(MAX_BUILD_DIFF_FILE_CHARS, remaining);
-              const content =
-                f.content.length > cap
-                  ? `${f.content.slice(0, cap)}\n… (truncated)`
-                  : f.content;
-              trimmedFiles.push({
-                relPath: f.relPath,
-                content,
-                charCount: f.charCount,
-              });
-              usedChars += content.length;
-            }
-            if (trimmedFiles.length > 0) {
-              buildDiffSummary = {
-                branch: snap.branch || "",
-                workDir: projectWorkDir,
-                kind: snapKind,
-                files: trimmedFiles,
-                totalChars: snap.totalChars,
-                filteredSensitiveCount: snap.filteredSensitiveCount,
-                capturedAt: new Date().toISOString(),
-              };
+            if (snap.files && snap.files.length > 0) {
+              const MAX_BUILD_DIFF_TOTAL_CHARS = 48_000;
+              const MAX_BUILD_DIFF_FILE_CHARS = 12_000;
+              let usedChars = 0;
+              const trimmedFiles: BuildDiffSummary["files"] = [];
+              for (const f of snap.files.slice(0, 24)) {
+                const remaining = MAX_BUILD_DIFF_TOTAL_CHARS - usedChars;
+                if (remaining <= 0) break;
+                const cap = Math.min(MAX_BUILD_DIFF_FILE_CHARS, remaining);
+                const content =
+                  f.content.length > cap
+                    ? `${f.content.slice(0, cap)}\n… (truncated)`
+                    : f.content;
+                trimmedFiles.push({
+                  relPath: f.relPath,
+                  content,
+                  charCount: f.charCount,
+                });
+                usedChars += content.length;
+              }
+              if (trimmedFiles.length > 0) {
+                buildDiffSummary = {
+                  branch: snap.branch || "",
+                  workDir: projectWorkDir,
+                  kind: snapKind,
+                  files: trimmedFiles,
+                  totalChars: snap.totalChars,
+                  filteredSensitiveCount: snap.filteredSensitiveCount,
+                  capturedAt: new Date().toISOString(),
+                };
+              }
             }
           }
         } catch {
@@ -4084,6 +4123,41 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         apiPending.delete(key);
         delete progressByKey[key];
         cancelPhaseByChat[chatId] = "idle";
+      }
+      // GIT-01 Section 3.3: Check residual workspace changes after a failed or stopped writable turn
+      // once the execution process has terminated and while still holding the project write lock.
+      if (
+        !buildDiffFinalized &&
+        preBuildGitSnapshot?.isGitRepo &&
+        baselineWorkDir &&
+        typeof captureGitExecutionSnapshotNative === "function" &&
+        typeof compareGitExecutionSnapshots === "function" &&
+        typeof appendAndPersistMessage === "function" &&
+        typeof messagesByChat !== "undefined" &&
+        Boolean(messagesByChat[chatId]) &&
+        isChatTargetStillAlive({ chatId, requirements: requirements.value, bots: bots.value })
+      ) {
+        try {
+          const postInterrupted = await captureGitExecutionSnapshotNative(baselineWorkDir, true);
+          const residualSummary = compareGitExecutionSnapshots(preBuildGitSnapshot, postInterrupted, {
+            authorizedWriteDirs: baselineWriteDirs,
+            turnInterrupted: true,
+          });
+          if (residualSummary && residualSummary.outcome !== "no_net_change") {
+            await appendAndPersistMessage({
+              id: createId("sys"),
+              chatId,
+              botId: bot.id,
+              senderType: "system",
+              senderName: bot.name,
+              text: t("msg.buildDiffResidualSystemNotice"),
+              buildDiffSummary: residualSummary,
+              createdAt: new Date().toISOString(),
+            });
+          }
+        } catch {
+          // Best-effort residual snapshot check
+        }
       }
       if (releaseTurnWriteLock) {
         await releaseTurnWriteLock();

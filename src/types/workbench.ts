@@ -489,11 +489,81 @@ export interface ReplyQuote {
   sourceDeleted?: boolean;
 }
 
+export type GitDigestStatus = "ok" | "missing" | "too_large" | "unreadable";
+
+export interface GitExecutionFileEntry {
+  relPath: string;
+  origRelPath?: string;
+  indexStatus: string;
+  worktreeStatus: string;
+  indexOid?: string;
+  existsInWorktree: boolean;
+  worktreeSize?: number;
+  worktreeSha256?: string;
+  isBinary?: boolean;
+  digestStatus: GitDigestStatus;
+  unstagedDiff?: string;
+  stagedDiff?: string;
+  untrackedPreview?: string;
+}
+
+export interface GitExecutionSnapshot {
+  isGitRepo: boolean;
+  repoRoot: string;
+  workDir: string;
+  workDirRelPrefix: string;
+  branch: string;
+  headOid: string | null;
+  entries: GitExecutionFileEntry[];
+  filteredSensitiveCount: number;
+  truncated: boolean;
+  error?: string;
+  capturedAt: string;
+}
+
+export type GitChangeCategory =
+  | "added_in_turn"
+  | "preexisting_changed"
+  | "preexisting_unchanged"
+  | "uncertain";
+
+export type GitChangeScope = "worktree" | "staged" | "both" | "none";
+
+export type GitUncertainReason =
+  | "branch_changed"
+  | "head_changed"
+  | "snapshot_failed"
+  | "snapshot_truncated"
+  | "digest_incomplete"
+  | "external_edit";
+
+export interface BuildDiffFileEntry {
+  relPath: string;
+  origRelPath?: string;
+  content: string;
+  charCount: number;
+  category?: GitChangeCategory;
+  changeScope?: GitChangeScope;
+  mixedChange?: boolean;
+  outOfScope?: boolean;
+  uncertainReason?: GitUncertainReason;
+  defaultSelectedForReview?: boolean;
+  statusCode?: string;
+}
+
 export interface BuildDiffSummary {
   branch: string;
+  beforeBranch?: string;
+  beforeHeadOid?: string | null;
+  afterHeadOid?: string | null;
+  repoRoot?: string;
   workDir: string;
-  kind: "diff" | "status";
-  files: Array<{ relPath: string; content: string; charCount: number }>;
+  kind: "diff" | "status" | "snapshot_v2";
+  outcome?: "changes_detected" | "no_net_change" | "head_or_branch_changed" | "uncertain";
+  uncertainReasons?: GitUncertainReason[];
+  outOfScopeCount?: number;
+  turnInterrupted?: boolean;
+  files: BuildDiffFileEntry[];
   totalChars: number;
   filteredSensitiveCount: number;
   capturedAt: string;
