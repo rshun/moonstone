@@ -1243,6 +1243,7 @@ pub fn run() {
             extensions::list_mcp_servers,
             extensions::probe_mcp_server,
             extensions::open_extension_path,
+            extensions::read_agents_md,
             usage_ledger::record_bot_usage,
             usage_ledger::get_usage_ledger_summary,
             api_chat::probe_local_model_services,

@@ -1,5 +1,6 @@
 import { msgText, nativeError, diagnostic } from "../i18n/messages.ts";
 import type {
+  AgentsMdBundle,
   ApiChatChunkEvent,
   ApiChatResult,
   ApiImageInput,
@@ -180,6 +181,9 @@ export function defaultExtensionsConfig(): ExtensionsConfig {
     autoInjectSkillIndex: true,
     enableApiMcpTools: true,
     includeProjectSkills: true,
+    agentsMdEnabled: true,
+    agentsMdPath: "",
+    includeProjectAgentsMd: true,
   };
 }
 
@@ -235,7 +239,7 @@ export async function probeMcpServerNative(serverName: string): Promise<McpProbe
 }
 
 export async function openExtensionPathNative(
-  targetKind: "extensions_config" | "mcp_config" | "skills_dir",
+  targetKind: "extensions_config" | "mcp_config" | "skills_dir" | "agents_md",
   pathOverride?: string,
 ): Promise<string> {
   if (!isTauriRuntime()) {
@@ -245,6 +249,32 @@ export async function openExtensionPathNative(
     targetKind,
     pathOverride: pathOverride?.trim() || null,
   });
+}
+
+export async function readAgentsMdNative(workDir?: string): Promise<AgentsMdBundle> {
+  if (!isTauriRuntime()) {
+    return {
+      enabled: false,
+      global: null,
+      project: null,
+      combinedContent: "",
+    };
+  }
+  return tauriInvoke<AgentsMdBundle>("read_agents_md", {
+    workDir: workDir?.trim() || null,
+  });
+}
+
+export async function pickAgentsMdFileNative(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    directory: false,
+    multiple: false,
+    title: "Select AGENTS.md",
+    filters: [{ name: "Markdown", extensions: ["md", "txt"] }],
+  });
+  return typeof selected === "string" ? selected : null;
 }
 
 export async function pickMcpConfigFileNative(): Promise<string | null> {
@@ -1356,7 +1386,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "1.2.1"): Promise<string> {
+export async function getAppVersionNative(fallback = "1.2.2"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -1368,7 +1398,7 @@ export async function getAppVersionNative(fallback = "1.2.1"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "1.2.1"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "1.2.2"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }

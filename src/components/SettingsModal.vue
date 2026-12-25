@@ -19,6 +19,7 @@ import { THEME_PALETTES } from "@/utils/icons";
 import {
   detectCloudSyncDirsNative,
   getUsageLedgerSummaryNative,
+  pickAgentsMdFileNative,
   pickLocalDirectory,
   pickMcpConfigFileNative,
 } from "@/utils/nativeBridge";
@@ -44,11 +45,153 @@ type SettingsTab =
   | "skills"
   | "mcp"
   | "snippets"
+  | "agentsMd"
   | "sync"
   | "usage"
   | "about";
 
 const activeTab = ref<SettingsTab>("general");
+const settingsModalRef = ref<HTMLElement | null>(null);
+const SETTINGS_MODAL_SIZE_KEY = "moonstone_settings_modal_size";
+
+function readStoredSettingsSize(): { width: number; height: number } | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_MODAL_SIZE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { width?: unknown; height?: unknown };
+    if (
+      typeof parsed?.width === "number" &&
+      typeof parsed?.height === "number" &&
+      Number.isFinite(parsed.width) &&
+      Number.isFinite(parsed.height) &&
+      parsed.width >= 720 &&
+      parsed.height >= 500
+    ) {
+      return { width: Math.round(parsed.width), height: Math.round(parsed.height) };
+    }
+  } catch {
+    // ignore malformed localStorage
+  }
+  return null;
+}
+
+const modalCustomSize = ref<{ width: number; height: number } | null>(readStoredSettingsSize());
+const modalAnchorPos = ref<{ left: number; top: number } | null>(null);
+const modalResizeStyle = computed(() => {
+  const style: Record<string, string> = {};
+  if (modalCustomSize.value) {
+    style.width = `${modalCustomSize.value.width}px`;
+    style.height = `${modalCustomSize.value.height}px`;
+  }
+  if (modalAnchorPos.value) {
+    style.position = "fixed";
+    style.left = `${modalAnchorPos.value.left}px`;
+    style.top = `${modalAnchorPos.value.top}px`;
+    style.margin = "0";
+  }
+  return Object.keys(style).length > 0 ? style : undefined;
+});
+
+let resizeEdge: "right" | "bottom" | "corner" | null = null;
+let resizeStartX = 0;
+let resizeStartY = 0;
+let resizeStartW = 0;
+let resizeStartH = 0;
+
+function onModalResizeMove(ev: MouseEvent): void {
+  if (!resizeEdge || typeof window === "undefined") return;
+  const anchorLeft = modalAnchorPos.value?.left ?? 12;
+  const anchorTop = modalAnchorPos.value?.top ?? 12;
+  const maxW = Math.max(640, window.innerWidth - anchorLeft - 12);
+  const maxH = Math.max(460, window.innerHeight - anchorTop - 12);
+  const minW = Math.min(720, maxW);
+  const minH = Math.min(500, maxH);
+  let nextW = resizeStartW;
+  let nextH = resizeStartH;
+  if (resizeEdge === "right" || resizeEdge === "corner") {
+    nextW = Math.max(minW, Math.min(maxW, Math.round(resizeStartW + (ev.clientX - resizeStartX))));
+  }
+  if (resizeEdge === "bottom" || resizeEdge === "corner") {
+    nextH = Math.max(minH, Math.min(maxH, Math.round(resizeStartH + (ev.clientY - resizeStartY))));
+  }
+  modalCustomSize.value = { width: nextW, height: nextH };
+}
+
+function stopModalResize(): void {
+  if (!resizeEdge) return;
+  resizeEdge = null;
+  document.removeEventListener("mousemove", onModalResizeMove);
+  document.removeEventListener("mouseup", stopModalResize);
+  document.body.style.userSelect = "";
+  document.body.style.cursor = "";
+  if (modalCustomSize.value && typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(SETTINGS_MODAL_SIZE_KEY, JSON.stringify(modalCustomSize.value));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+}
+
+function startModalResize(edge: "right" | "bottom" | "corner", ev: MouseEvent): void {
+  if (ev.button !== 0) return;
+  const el = settingsModalRef.value;
+  if (!el) return;
+  ev.preventDefault();
+  const rect = el.getBoundingClientRect();
+  // Lock top-left corner while resizing so only the dragged edge moves 1:1 with the cursor.
+  modalAnchorPos.value = { left: Math.round(rect.left), top: Math.round(rect.top) };
+  resizeEdge = edge;
+  resizeStartX = ev.clientX;
+  resizeStartY = ev.clientY;
+  resizeStartW = Math.round(rect.width);
+  resizeStartH = Math.round(rect.height);
+  document.body.style.userSelect = "none";
+  document.body.style.cursor =
+    edge === "right" ? "ew-resize" : edge === "bottom" ? "ns-resize" : "nwse-resize";
+  document.addEventListener("mousemove", onModalResizeMove);
+  document.addEventListener("mouseup", stopModalResize);
+}
+
+function resetModalSize(): void {
+  modalCustomSize.value = null;
+  modalAnchorPos.value = null;
+  if (typeof window !== "undefined") {
+    window.localStorage.removeItem(SETTINGS_MODAL_SIZE_KEY);
+  }
+}
+
+const agentsMdPathDraft = ref("");
+const detectedAgentsMdFiles = computed(() =>
+  store.detectedExtensionPaths.items.filter((i) => i.kind === "agents_md_file"),
+);
+
+async function saveAgentsMdPath(rawPath?: string): Promise<void> {
+  const nextPath = (rawPath ?? agentsMdPathDraft.value).trim();
+  agentsMdPathDraft.value = nextPath;
+  await store.saveExtensionsConfig({
+    ...store.extensionsConfig,
+    agentsMdPath: nextPath,
+  });
+}
+
+async function browseAgentsMdFile(): Promise<void> {
+  const picked = await pickAgentsMdFileNative();
+  if (picked) {
+    await saveAgentsMdPath(picked);
+  } else {
+    store.showToast(t("settings.msg.filePickerUnsupported"));
+  }
+}
+
+async function openAgentsMdForEdit(pathOverride?: string): Promise<void> {
+  const target = (pathOverride ?? agentsMdPathDraft.value).trim() || "~/.moonstone/AGENTS.md";
+  if (!store.extensionsConfig.agentsMdPath?.trim() && target === "~/.moonstone/AGENTS.md") {
+    await saveAgentsMdPath(target);
+  }
+  await store.openExtensionPath("agents_md", target);
+}
 const newSkillsDirInput = ref("");
 const skillSearch = ref("");
 const customMcpPathInput = ref("");
@@ -534,15 +677,24 @@ watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
+      modalAnchorPos.value = null;
       zoomPercentDraft.value = String(Math.round(store.effectiveUiZoom * 100));
       fontSizeDraft.value = String(store.messageFontSize);
       aiTimeoutDraft.value = store.aiTimeoutMinutes ? String(store.aiTimeoutMinutes) : "";
+      agentsMdPathDraft.value = store.extensionsConfig.agentsMdPath || "";
       cancelEditShortcut();
       void store.refreshExtensions(store.activeProject?.workDir);
       if (activeTab.value === "usage") {
         void refreshUsageSummary();
       }
     }
+  },
+);
+
+watch(
+  () => store.extensionsConfig.agentsMdPath,
+  (val) => {
+    agentsMdPathDraft.value = val || "";
   },
 );
 
@@ -623,11 +775,20 @@ async function removeSkillsDir(dir: string): Promise<void> {
 }
 
 async function toggleExtFlag(
-  field: "autoInjectSkillIndex" | "includeProjectSkills" | "enableApiMcpTools",
+  field:
+    | "autoInjectSkillIndex"
+    | "includeProjectSkills"
+    | "enableApiMcpTools"
+    | "agentsMdEnabled"
+    | "includeProjectAgentsMd",
 ): Promise<void> {
+  const current =
+    field === "agentsMdEnabled" || field === "includeProjectAgentsMd"
+      ? store.extensionsConfig[field] !== false
+      : Boolean(store.extensionsConfig[field]);
   await store.saveExtensionsConfig({
     ...store.extensionsConfig,
-    [field]: !store.extensionsConfig[field],
+    [field]: !current,
   });
 }
 
@@ -651,11 +812,12 @@ async function togglePresetMcpSource(item: DetectedExtensionPathItem): Promise<v
     return;
   }
   const cleanLabel = item.label.replace(/\s*MCP$/, "").trim() || item.label;
+  const mcpFormat = item.format === "json" || item.format === "toml" ? item.format : "auto";
   await store.upsertMcpSource({
     id: item.sourceId || "custom",
     label: cleanLabel,
     path: item.path,
-    format: item.format || "auto",
+    format: mcpFormat,
     enabled: true,
   });
   store.showToast(t("settings.msg.mcpSourceLinked", { label: cleanLabel }));
@@ -679,11 +841,12 @@ async function enableAllDetectedMcpSources(): Promise<void> {
         addedCount += 1;
       }
     } else if (!existingPaths.has(pathLower)) {
+      const mcpFormat = item.format === "json" || item.format === "toml" ? item.format : "auto";
       next.push({
         id: item.sourceId || "custom",
         label: item.label.replace(/\s*MCP$/, "").trim() || item.label,
         path: item.path,
-        format: item.format || "auto",
+        format: mcpFormat,
         enabled: true,
       });
       existingPaths.add(pathLower);
@@ -771,13 +934,14 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  stopModalResize();
   document.removeEventListener("keydown", handleKeydown);
 });
 </script>
 
 <template>
   <div v-if="open" class="mf-modal-backdrop" @click.self="emit('close')">
-    <div class="mf-modal mf-settings-modal">
+    <div ref="settingsModalRef" class="mf-modal mf-settings-modal" :style="modalResizeStyle">
       <div class="mf-modal-header">
         <h3>⚙️ {{ t("settings.title") }}</h3>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
@@ -899,6 +1063,24 @@ onBeforeUnmount(() => {
               </span>
               <span>{{ t("settings.tabSnippets") }}</span>
               <span class="mf-settings-nav-badge">{{ store.quickSnippets.length }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="mf-settings-nav-item"
+              :class="{ active: activeTab === 'agentsMd' }"
+              :aria-selected="activeTab === 'agentsMd'"
+              @click="activeTab = 'agentsMd'"
+            >
+              <span class="mf-settings-nav-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <polyline points="14 2 14 8 20 8" />
+                  <line x1="8" y1="13" x2="16" y2="13" />
+                  <line x1="8" y1="17" x2="13" y2="17" />
+                </svg>
+              </span>
+              <span>{{ t("settings.tabAgentsMd") }}</span>
             </button>
           </div>
 
@@ -1791,6 +1973,128 @@ onBeforeUnmount(() => {
             </section>
           </template>
 
+          <!-- 6b. AGENTS.md Configuration -->
+          <template v-else-if="activeTab === 'agentsMd'">
+            <section class="mf-settings-section">
+              <div class="mf-settings-row">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("settings.agentsMdTitle") }}</div>
+                  <div class="mf-muted">{{ t("settings.agentsMdDesc") }}</div>
+                </div>
+                <button
+                  type="button"
+                  class="mf-mini-btn"
+                  :disabled="store.loadingExtensions"
+                  @click="store.refreshExtensions(store.activeProject?.workDir)"
+                >
+                  {{ store.loadingExtensions ? t("header.refreshing") : `↻ ${t("common.refresh")}` }}
+                </button>
+              </div>
+
+              <div class="mf-ext-toggles">
+                <label class="mf-checkbox-line">
+                  <input
+                    type="checkbox"
+                    :checked="store.extensionsConfig.agentsMdEnabled !== false"
+                    @change="toggleExtFlag('agentsMdEnabled')"
+                  />
+                  <span>{{ t("settings.agentsMdEnableLabel") }}</span>
+                </label>
+                <label class="mf-checkbox-line">
+                  <input
+                    type="checkbox"
+                    :checked="store.extensionsConfig.includeProjectAgentsMd !== false"
+                    @change="toggleExtFlag('includeProjectAgentsMd')"
+                  />
+                  <span>{{ t("settings.agentsMdIncludeProject") }}</span>
+                </label>
+              </div>
+            </section>
+
+            <section class="mf-settings-section">
+              <div class="mf-settings-section-title">{{ t("settings.agentsMdGlobalPathTitle") }}</div>
+              <div class="mf-inline-row" style="margin-top: 6px">
+                <input
+                  v-model="agentsMdPathDraft"
+                  type="text"
+                  class="mf-input"
+                  :placeholder="t('settings.agentsMdPathPlaceholder')"
+                  @keydown.enter.prevent="void saveAgentsMdPath()"
+                />
+                <button type="button" class="mf-mini-btn" @click="void browseAgentsMdFile()">
+                  {{ t("common.browseFile") }}
+                </button>
+                <button type="button" class="mf-mini-btn primary" @click="void saveAgentsMdPath()">
+                  {{ t("common.save") }}
+                </button>
+                <button type="button" class="mf-mini-btn" @click="void openAgentsMdForEdit()">
+                  {{ t("settings.agentsMdOpenEdit") }}
+                </button>
+                <button
+                  v-if="agentsMdPathDraft.trim()"
+                  type="button"
+                  class="mf-mini-btn danger"
+                  @click="void saveAgentsMdPath('')"
+                >
+                  {{ t("common.remove") }}
+                </button>
+              </div>
+
+              <div v-if="detectedAgentsMdFiles.length > 0" class="mf-ext-presets" style="margin-top: 8px">
+                <span class="mf-muted">{{ t("settings.agentsMdCommonPaths") }}</span>
+                <button
+                  v-for="item in detectedAgentsMdFiles"
+                  :key="item.path"
+                  type="button"
+                  class="mf-mini-btn"
+                  :class="{ primary: agentsMdPathDraft.trim().toLowerCase() === item.path.toLowerCase() }"
+                  :title="item.resolvedPath"
+                  @click="void saveAgentsMdPath(item.path)"
+                >
+                  {{ item.label }} ({{ item.exists ? t("settings.existsYes") : t("settings.existsNo") }})
+                </button>
+              </div>
+            </section>
+
+            <section class="mf-settings-section">
+              <div class="mf-settings-section-title">{{ t("settings.agentsMdStatusTitle") }}</div>
+              <div
+                v-if="store.agentsMdBundle.global || store.agentsMdBundle.project"
+                class="mf-ext-cards-list"
+              >
+                <div v-if="store.agentsMdBundle.global" class="mf-ext-card" style="flex-direction: column; align-items: stretch">
+                  <div class="mf-ext-card-title">
+                    <span class="mf-ext-scope-badge">{{ t("settings.agentsMdGlobalScope") }}</span>
+                    <code>{{ store.agentsMdBundle.global.resolvedPath }}</code>
+                    <span v-if="store.agentsMdBundle.global.exists" class="mf-muted">
+                      {{ t("settings.agentsMdChars", { count: store.agentsMdBundle.global.charCount }) }}
+                    </span>
+                    <span v-else class="mf-model-popover-err">{{ t("settings.agentsMdNotFound") }}</span>
+                    <span v-if="store.agentsMdBundle.global.truncated" class="mf-ext-scope-badge warn">
+                      {{ t("settings.agentsMdTruncated") }}
+                    </span>
+                  </div>
+                  <pre v-if="store.agentsMdBundle.global.content" class="mf-agents-md-preview">{{ store.agentsMdBundle.global.content.slice(0, 1200) }}</pre>
+                </div>
+
+                <div v-if="store.agentsMdBundle.project" class="mf-ext-card" style="flex-direction: column; align-items: stretch">
+                  <div class="mf-ext-card-title">
+                    <span class="mf-ext-scope-badge project">{{ t("settings.agentsMdProjectScope") }}</span>
+                    <code>{{ store.agentsMdBundle.project.resolvedPath }}</code>
+                    <span class="mf-muted">
+                      {{ t("settings.agentsMdChars", { count: store.agentsMdBundle.project.charCount }) }}
+                    </span>
+                    <span v-if="store.agentsMdBundle.project.truncated" class="mf-ext-scope-badge warn">
+                      {{ t("settings.agentsMdTruncated") }}
+                    </span>
+                  </div>
+                  <pre v-if="store.agentsMdBundle.project.content" class="mf-agents-md-preview">{{ store.agentsMdBundle.project.content.slice(0, 1200) }}</pre>
+                </div>
+              </div>
+              <div v-else class="mf-muted">{{ t("settings.agentsMdEmpty") }}</div>
+            </section>
+          </template>
+
           <!-- 7. Cloud Sync -->
           <template v-else-if="activeTab === 'sync'">
             <section class="mf-settings-section mf-sync-card">
@@ -2263,6 +2567,25 @@ onBeforeUnmount(() => {
         <div class="mf-spacer" />
         <button type="button" class="mf-btn primary" @click="emit('close')">{{ t("common.close") }}</button>
       </div>
+
+      <div
+        class="mf-modal-resize-right"
+        :title="t('settings.resizeHint')"
+        @mousedown="startModalResize('right', $event)"
+        @dblclick="resetModalSize"
+      />
+      <div
+        class="mf-modal-resize-bottom"
+        :title="t('settings.resizeHint')"
+        @mousedown="startModalResize('bottom', $event)"
+        @dblclick="resetModalSize"
+      />
+      <div
+        class="mf-modal-resize-corner"
+        :title="t('settings.resizeHint')"
+        @mousedown="startModalResize('corner', $event)"
+        @dblclick="resetModalSize"
+      />
     </div>
   </div>
 </template>
