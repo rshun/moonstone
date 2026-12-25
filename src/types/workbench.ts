@@ -107,6 +107,7 @@ export interface SyncDeviceState {
   topicReasoningOverrides?: Record<string, Record<string, ReasoningEffort>>;
   peerReplyPolicyByChat?: Record<string, PeerReplyContextPolicy>;
   promptPresets?: SystemPromptPreset[];
+  turnAdoptionsByChat?: Record<string, Record<string, TurnAdoptionRecord>>;
 }
 
 export interface SyncRemoteOpEntry {
@@ -483,6 +484,9 @@ export interface ReplyQuote {
   excerpt: string;
   quoteOnly?: boolean;
   selectedText?: string;
+  versionId?: string;
+  versionIndex?: number;
+  sourceDeleted?: boolean;
 }
 
 export interface BuildDiffSummary {
@@ -496,6 +500,32 @@ export interface BuildDiffSummary {
 }
 
 export type SyncField = Exclude<keyof NonNullable<SyncOpRecord["patch"]>, "updatedAt">;
+
+export interface ReplyVersion {
+  versionId: string;
+  botId?: string;
+  botHandle?: string;
+  senderName: string;
+  senderAvatar?: string;
+  senderColor?: string;
+  text: string;
+  reasoning?: string;
+  usage?: ApiChatUsage;
+  durationMs?: number;
+  modelName?: string;
+  buildDiffSummary?: BuildDiffSummary;
+  createdAt: string;
+}
+
+export interface TurnAdoptionRecord {
+  turnKey: string;
+  action: "adopt" | "undo";
+  adoptedMessageId: string;
+  adoptedVersionId: string;
+  autoExcludedIds: string[];
+  updatedAt: string;
+  opId: string;
+}
 
 export interface ChatMessage {
   syncFieldVersions?: Partial<Record<SyncField, { at: string; opId: string }>>;
@@ -524,6 +554,12 @@ export interface ChatMessage {
   attachments?: AttachmentMeta[];
   reactions?: Array<{ emoji: string; botId: string }>;
   excludeFromContext?: boolean;
+  manualExcludeFromContext?: boolean;
+  replyVersions?: ReplyVersion[];
+  activeVersionId?: string;
+  activeVersionUpdatedAt?: string;
+  activeVersionOpId?: string;
+  adoptionRecord?: TurnAdoptionRecord;
   summary?: string;
   summaryMode?: "meeting_report" | "compact";
   summarySourceIds?: string[];
@@ -736,6 +772,7 @@ export interface PersistedWorkbenchState {
   deletedProjectTombstones?: Record<string, string>;
   deletedRequirementTombstones?: Record<string, string>;
   deletedMessageTombstones?: Record<string, string>;
+  turnAdoptionsByChat?: Record<string, Record<string, TurnAdoptionRecord>>;
   bots: BotConfig[];
   group: DefaultGroupConfig;
   groups?: DefaultGroupConfig[];
@@ -830,6 +867,26 @@ export interface ExtensionsConfig {
   autoInjectSkillIndex: boolean;
   enableApiMcpTools: boolean;
   includeProjectSkills: boolean;
+  agentsMdEnabled?: boolean;
+  agentsMdPath?: string;
+  includeProjectAgentsMd?: boolean;
+}
+
+export interface AgentsMdEntry {
+  scope: "global" | "project";
+  path: string;
+  resolvedPath: string;
+  exists: boolean;
+  charCount: number;
+  truncated: boolean;
+  content: string;
+}
+
+export interface AgentsMdBundle {
+  enabled: boolean;
+  global: AgentsMdEntry | null;
+  project: AgentsMdEntry | null;
+  combinedContent: string;
 }
 
 export interface DetectedExtensionPathItem {
@@ -837,9 +894,9 @@ export interface DetectedExtensionPathItem {
   path: string;
   resolvedPath: string;
   exists: boolean;
-  kind: "skills_dir" | "mcp_file";
+  kind: "skills_dir" | "mcp_file" | "agents_md_file";
   sourceId?: string | null;
-  format?: "auto" | "json" | "toml" | null;
+  format?: "auto" | "json" | "toml" | "md" | null;
 }
 
 export interface DetectedExtensionPaths {

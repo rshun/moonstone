@@ -41,6 +41,16 @@ import {
   type TopicSnapshotAuditEntry,
 } from "@/services/transfer";
 import {
+  appendReplyVersion,
+  computeUndoAdoptionPreview,
+  evaluateTurnAdoption,
+  getActiveVersion,
+  resolveTurnKeyForReply,
+  setActiveReplyVersion,
+  type TurnAdoptionResolution,
+  type UndoAdoptionPreviewItem,
+} from "@/services/replyVersions";
+import {
   buildContextPlan,
   restorePromptImages,
   buildMeetingReportPrompt,
@@ -140,6 +150,7 @@ import {
 } from "@/utils/nativeBridge";
 import type {
   ActiveChatTarget,
+  AgentsMdBundle,
   ActiveProgress,
   ApiImageInput,
   ApiProfile,
@@ -185,6 +196,7 @@ import type {
   ReadingReturnPosition,
   ReasoningEffort,
   ReplyQuote,
+  ReplyVersion,
   RequirementItem,
   RequirementStatus,
   SkillSummary,
@@ -193,6 +205,7 @@ import type {
   SyncOpRecord,
   SyncStreamPosition,
   ThemeMode,
+  TurnAdoptionRecord,
   TurnBotExclusionState,
   UiLocale,
   UiZoomMode,
@@ -243,6 +256,7 @@ import {
   ackSyncJournal,
   openAttachmentNative,
   openExtensionPathNative,
+  readAgentsMdNative,
   openExternalUrlNative,
   openProjectFileNative,
   persistMessage,
@@ -530,7 +544,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.2.1");
+  const appVersion = ref<string>("1.2.2");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -601,6 +615,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const deletedProjectTombstones = reactive<Record<string, string>>({});
   const deletedRequirementTombstones = reactive<Record<string, string>>({});
   const deletedMessageTombstones = reactive<Record<string, string>>({});
+  const turnAdoptionsByChat = reactive<Record<string, Record<string, TurnAdoptionRecord>>>({});
+  const viewingVersionByMsgId = reactive<Record<string, string>>({});
   const syncStatus = ref<"idle" | "syncing" | "synced" | "warning" | "error">("idle");
   const syncStatusMessage = ref<string>("");
   const syncHasPassphrase = ref<boolean>(false);
@@ -693,6 +709,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const skills = ref<SkillSummary[]>([]);
   const mcpServers = ref<McpServerSummary[]>([]);
   const mcpProbeResults = reactive<Record<string, McpProbeResult>>({});
+  const agentsMdBundle = ref<AgentsMdBundle>({
+    enabled: true,
+    global: null,
+    project: null,
+    combinedContent: "",
+  });
   const loadingExtensions = ref<boolean>(false);
 
   const pendingButtonKeys = reactive<Record<string, boolean>>({});
@@ -1106,6 +1128,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       deletedProjectTombstones: { ...deletedProjectTombstones },
       deletedRequirementTombstones: { ...deletedRequirementTombstones },
       deletedMessageTombstones: { ...deletedMessageTombstones },
+      turnAdoptionsByChat: JSON.parse(JSON.stringify(turnAdoptionsByChat)),
       bots: snapshotBots,
       group: groups.value[0] || group.value,
       groups: JSON.parse(JSON.stringify(groups.value)),
@@ -1252,6 +1275,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     if (loaded.deletedMessageTombstones) {
       Object.assign(deletedMessageTombstones, loaded.deletedMessageTombstones);
+    }
+    if (loaded.turnAdoptionsByChat) {
+      for (const [cid, byTurn] of Object.entries(loaded.turnAdoptionsByChat)) {
+        if (byTurn && typeof byTurn === "object") {
+          turnAdoptionsByChat[cid] = JSON.parse(JSON.stringify(byTurn));
+        }
+      }
     }
     unassignedOps = rawLegacyPending;
     await restoreSyncOutboxes(loaded.syncOutboxes);
@@ -1548,7 +1578,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void refreshSyncPassphraseStatus();
     }
     rescheduleSyncPollTimer();
-    void getAppVersionNative("1.2.1").then((ver) => {
+    void getAppVersionNative("1.2.2").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -2174,6 +2204,40 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     for (const id of cleanIds) deletedMessageTombstones[id] = deletedAt;
     for (const op of ops) enqueueSyncOp(spaceKey, op);
+    // P-02: If any deleted message was an adopted reply, clear adoption and restore non-manual peer exclusions.
+    const chatAdoptions = turnAdoptionsByChat[chatId];
+    if (chatAdoptions) {
+      let adoptionChanged = false;
+      const memById = new Map((messagesByChat[chatId] || []).map((m) => [m.id, m]));
+      for (const [turnKey, rec] of Object.entries(chatAdoptions)) {
+        if (rec.action === "adopt" && idSet.has(rec.adoptedMessageId)) {
+          chatAdoptions[turnKey] = {
+            ...rec,
+            action: "undo",
+            updatedAt: deletedAt,
+            opId: createId("adopt"),
+          };
+          adoptionChanged = true;
+          for (const peerId of rec.autoExcludedIds) {
+            if (idSet.has(peerId)) continue;
+            const peer = curList.find((m) => m.id === peerId && !m.deletedAt);
+            if (peer && !peer.manualExcludeFromContext && peer.excludeFromContext) {
+              peer.excludeFromContext = false;
+              peer.updatedAt = deletedAt;
+              const memPeer = memById.get(peer.id);
+              if (memPeer && memPeer !== peer) {
+                memPeer.excludeFromContext = false;
+                memPeer.updatedAt = deletedAt;
+              }
+              await persistPatch(spaceKey, peer, { excludeFromContext: false, updatedAt: deletedAt });
+            }
+          }
+        }
+      }
+      if (adoptionChanged) {
+        await saveState();
+      }
+    }
     selectedMessageIds.value = selectedMessageIds.value.filter((id) => !idSet.has(id));
     if (selectedMessageIds.value.length === 0 || (messagesByChat[chatId]?.length || 0) === 0) {
       exitMessageSelectMode();
@@ -3352,12 +3416,15 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       resolvedTargets.some(
         (b) => b.api && isDirect(b.api.provider) && b.api.directMode !== "build",
       );
-    const [readonlyGitHeadSummary, gitBranch] = workDir
-      ? await Promise.all([
-          needsReadonlyGitHead ? getReadonlyGitHeadSummaryNative(workDir) : Promise.resolve(null),
-          getGitBranchNative(workDir),
-        ])
-      : [null, null];
+    const [readonlyGitHeadSummary, gitBranch, agentsMdForPreview] = await Promise.all([
+      workDir && needsReadonlyGitHead
+        ? getReadonlyGitHeadSummaryNative(workDir)
+        : Promise.resolve(null),
+      workDir ? getGitBranchNative(workDir) : Promise.resolve(null),
+      extensionsConfig.value.agentsMdEnabled !== false
+        ? readAgentsMdNative(workDir).catch(() => null)
+        : Promise.resolve(null),
+    ]);
 
     const autoIndexSkills = extensionsConfig.value.autoInjectSkillIndex
       ? skills.value.filter((s) => s.enabled)
@@ -3397,11 +3464,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     const chatGid = resolveGroupIdForChat(cid);
     const specs: BotPreviewTargetSpec[] = resolvedTargets.map((bot, index) => {
-      const chatPrompt =
+      const baseChatPrompt =
         chatSystemPrompts[cid]?.trim() ||
         (chatGid ? chatSystemPrompts[chatGid]?.trim() : "") ||
         bot.api?.systemPrompt?.trim() ||
         "";
+      const agentsSection =
+        bot.api && !isDirect(bot.api.provider) && agentsMdForPreview?.combinedContent?.trim()
+          ? agentsMdForPreview.combinedContent.trim()
+          : "";
+      const chatPrompt = [baseChatPrompt, agentsSection].filter(Boolean).join("\n\n");
       const resolvedModel = bot.api ? resolveBotModelForChat(bot, cid, proj?.id) : null;
       const resolvedEffort = bot.api ? resolveBotReasoningForChat(bot, cid) : { effort: undefined };
       const resolvedModelId = bot.api
@@ -3552,9 +3624,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           autoIndexSkills: enabledSkills,
           activeSkills: activeSkillsLoaded,
         });
+    const agentsMdSection =
+      !frozenSnap &&
+      !isDirect(bot.api.provider) &&
+      extensionsConfig.value.agentsMdEnabled !== false &&
+      typeof readAgentsMdNative === "function"
+        ? await readAgentsMdNative(projectWorkDir)
+            .then((b) => b.combinedContent.trim())
+            .catch(() => "")
+        : "";
     const combinedSystemPrompt = frozenSnap
       ? (effectiveSysPromptFromSnap ?? "")
-      : [chatPrompt, skillSystemSection].filter(Boolean).join("\n\n");
+      : [chatPrompt, agentsMdSection, skillSystemSection].filter(Boolean).join("\n\n");
     const effectiveProjBg = frozenExclusions?.excludeProjectBg ? "" : projectBackground;
     const effectiveImages = frozenSnap
       ? (frozenSnap.includedImages.length > 0 ? [...frozenSnap.includedImages] : undefined)
@@ -3636,6 +3717,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       prepared?: Promise<Awaited<ReturnType<typeof prepareApiTurn>>>;
       queue?: SequentialQueueEntry;
       onFailure?: (reason: string) => void;
+      regenerateTargetMessageId?: string;
     },
   ): Promise<void> {
     if (!bot.api) return;
@@ -3903,24 +3985,81 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         }
       }
       const resolvedTriggerId = opts?.cutoffMessageId?.trim() || plan.targetUserMessageId;
-      await appendAndPersistMessage({
-        id: createId("amsg"),
-        chatId,
-        botId: bot.id,
-        senderType: "bot",
-        senderName: bot.name,
-        senderAvatar: bot.avatar,
-        senderColor: bot.color,
-        text: result.content,
-        reasoning: result.reasoning || undefined,
-        usage: result.usage || undefined,
-        durationMs: result.durationMs,
-        modelName: resolvedModel ? resolvedModel.displayLabel : displayBotModelLabel(bot.api, uiLocale.value),
-        ...(resolvedTriggerId ? { triggerMessageId: resolvedTriggerId } : {}),
-        ...(opts?.allowCutoffTargetWithoutRecipient ? { regenerateRecipientId: bot.id } : {}),
-        ...(buildDiffSummary ? { buildDiffSummary } : {}),
-        createdAt: new Date().toISOString(),
-      });
+      const nowIso = new Date().toISOString();
+      const resolvedModelLabel = resolvedModel
+        ? resolvedModel.displayLabel
+        : displayBotModelLabel(bot.api, uiLocale.value);
+      const regenTargetId = opts?.regenerateTargetMessageId?.trim();
+      const existingTarget = regenTargetId
+        ? (messagesByChat[chatId] || []).find((m) => m.id === regenTargetId && !m.deletedAt)
+        : undefined;
+
+      if (existingTarget) {
+        const newVersion: ReplyVersion = {
+          versionId: createId("ver"),
+          botId: bot.id,
+          botHandle: bot.api.handle,
+          senderName: bot.name,
+          senderAvatar: bot.avatar,
+          senderColor: bot.color,
+          text: result.content,
+          reasoning: result.reasoning || undefined,
+          usage: result.usage || undefined,
+          durationMs: result.durationMs,
+          modelName: resolvedModelLabel,
+          ...(buildDiffSummary ? { buildDiffSummary } : {}),
+          createdAt: nowIso,
+        };
+        const isAdopted = getTurnAdoptionForMessage(chatId, existingTarget.id).status === "adopted";
+        const { updated } = appendReplyVersion(existingTarget, newVersion, {
+          preserveActiveBecauseAdopted: isAdopted,
+          updatedAt: nowIso,
+          opId: newVersion.versionId,
+        });
+        if (opts?.allowCutoffTargetWithoutRecipient) {
+          updated.regenerateRecipientId = bot.id;
+        }
+        const list = messagesByChat[chatId] || [];
+        const idx = list.findIndex((m) => m.id === existingTarget.id);
+        if (idx >= 0) {
+          list[idx] = updated;
+        }
+        viewingVersionByMsgId[existingTarget.id] = newVersion.versionId;
+        delete authoritativeContextCache[chatId];
+        const spaceKey = captureSyncSpace();
+        const op: SyncOpRecord = {
+          schema: "moonstone.sync_op.v1",
+          opId: createId("sop"),
+          deviceId: syncConfig.value.deviceId || "local",
+          createdAt: nowIso,
+          op: "upsert_message",
+          targetId: updated.id,
+          chatId,
+          message: updated,
+        };
+        await persistMessage(updated, spaceKey ? [{ spaceKey, op }] : undefined);
+        if (spaceKey) enqueueSyncOp(spaceKey, op);
+        void refreshChatOutline(chatId);
+      } else {
+        await appendAndPersistMessage({
+          id: createId("amsg"),
+          chatId,
+          botId: bot.id,
+          senderType: "bot",
+          senderName: bot.name,
+          senderAvatar: bot.avatar,
+          senderColor: bot.color,
+          text: result.content,
+          reasoning: result.reasoning || undefined,
+          usage: result.usage || undefined,
+          durationMs: result.durationMs,
+          modelName: resolvedModelLabel,
+          ...(resolvedTriggerId ? { triggerMessageId: resolvedTriggerId } : {}),
+          ...(opts?.allowCutoffTargetWithoutRecipient ? { regenerateRecipientId: bot.id } : {}),
+          ...(buildDiffSummary ? { buildDiffSummary } : {}),
+          createdAt: nowIso,
+        });
+      }
       notifyIfInactive(chatId, bot.name, result.content);
     } catch (err) {
       if (apiPending.get(key) === requestId) {
@@ -5653,10 +5792,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     if (!msg || msg.kind === "context_divider") return;
     msg.excludeFromContext = !msg.excludeFromContext;
+    msg.manualExcludeFromContext = msg.excludeFromContext;
     msg.updatedAt = new Date().toISOString();
     const inMem = list.find((m) => m.id === msgId);
     if (inMem && inMem !== msg) {
       inMem.excludeFromContext = msg.excludeFromContext;
+      inMem.manualExcludeFromContext = msg.manualExcludeFromContext;
       inMem.updatedAt = msg.updatedAt;
     }
     delete authoritativeContextCache[chatId];
@@ -5684,10 +5825,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       if (msg.kind === "context_divider" || !idSet.has(msg.id)) continue;
       if (Boolean(msg.excludeFromContext) !== exclude) {
         msg.excludeFromContext = exclude;
+        msg.manualExcludeFromContext = exclude;
         msg.updatedAt = now;
         const memRow = memById.get(msg.id);
         if (memRow && memRow !== msg) {
           memRow.excludeFromContext = exclude;
+          memRow.manualExcludeFromContext = exclude;
           memRow.updatedAt = now;
         }
         await persistPatch(spaceKey, msg, { excludeFromContext: exclude, updatedAt: now });
@@ -5704,6 +5847,92 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         exclude ? msgText("excludedMessagesFromContext", changed) : msgText("restoredMessagesToContext", changed),
       );
     }
+  }
+
+  function getTurnAdoptionForMessage(
+    chatId: string,
+    msgId: string,
+  ): TurnAdoptionResolution {
+    const list = messagesByChat[chatId] || [];
+    const byTurn = turnAdoptionsByChat[chatId];
+    if (!byTurn) {
+      return {
+        turnKey: "",
+        status: "none",
+        record: null,
+        adoptedMessageId: null,
+        adoptedVersionId: null,
+        autoExcludedIds: [],
+      };
+    }
+    for (const rec of Object.values(byTurn)) {
+      if (rec.adoptedMessageId === msgId) {
+        return evaluateTurnAdoption(list, rec, deletedMessageTombstones);
+      }
+    }
+    return {
+      turnKey: "",
+      status: "none",
+      record: null,
+      adoptedMessageId: null,
+      adoptedVersionId: null,
+      autoExcludedIds: [],
+    };
+  }
+
+  function getUndoAdoptionPreviewForMessage(
+    chatId: string,
+    msgId: string,
+  ): UndoAdoptionPreviewItem[] {
+    const res = getTurnAdoptionForMessage(chatId, msgId);
+    if (res.status !== "adopted" || !res.record) return [];
+    return computeUndoAdoptionPreview(messagesByChat[chatId] || [], res.record);
+  }
+
+  function setViewingReplyVersion(msgId: string, versionId: string): void {
+    if (!msgId || !versionId) return;
+    viewingVersionByMsgId[msgId] = versionId;
+  }
+
+  async function setActiveReplyVersionInChat(
+    chatId: string,
+    msgId: string,
+    versionId: string,
+  ): Promise<void> {
+    if (!chatId || !msgId || !versionId) return;
+    const list = messagesByChat[chatId] || [];
+    const idx = list.findIndex((m) => m.id === msgId && !m.deletedAt);
+    if (idx < 0) return;
+    const now = new Date().toISOString();
+    const opId = createId("verop");
+    const updated = setActiveReplyVersion(list[idx], versionId, { updatedAt: now, opId });
+    if (!updated) return;
+    list[idx] = updated;
+    viewingVersionByMsgId[msgId] = versionId;
+    delete authoritativeContextCache[chatId];
+    const byTurn = turnAdoptionsByChat[chatId];
+    if (byTurn) {
+      for (const [tk, rec] of Object.entries(byTurn)) {
+        if (rec.action === "adopt" && rec.adoptedMessageId === msgId) {
+          byTurn[tk] = { ...rec, adoptedVersionId: versionId, updatedAt: now, opId };
+          await saveState();
+        }
+      }
+    }
+    const spaceKey = captureSyncSpace();
+    const op: SyncOpRecord = {
+      schema: "moonstone.sync_op.v1",
+      opId: createId("sop"),
+      deviceId: syncConfig.value.deviceId || "local",
+      createdAt: now,
+      op: "upsert_message",
+      targetId: updated.id,
+      chatId,
+      message: updated,
+    };
+    await persistMessage(updated, spaceKey ? [{ spaceKey, op }] : undefined);
+    if (spaceKey) enqueueSyncOp(spaceKey, op);
+    void refreshChatOutline(chatId);
   }
 
   async function adoptCompareReply(
@@ -5728,14 +5957,17 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const spaceKey = captureSyncSpace();
     const now = new Date().toISOString();
     const excludedIds = new Set<string>();
+    const autoExcludedIds: string[] = [];
     let excludedCount = 0;
 
     if (chosen.excludeFromContext) {
       chosen.excludeFromContext = false;
+      chosen.manualExcludeFromContext = false;
       chosen.updatedAt = now;
       const memChosen = memById.get(chosen.id);
       if (memChosen && memChosen !== chosen) {
         memChosen.excludeFromContext = false;
+        memChosen.manualExcludeFromContext = false;
         memChosen.updatedAt = now;
       }
       await persistPatch(spaceKey, chosen, { excludeFromContext: false, updatedAt: now });
@@ -5745,18 +5977,39 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     for (const msg of authList) {
       if (msg.kind === "context_divider" || !otherSet.has(msg.id)) continue;
       if (!msg.excludeFromContext) {
+        if (msg.manualExcludeFromContext === undefined) {
+          msg.manualExcludeFromContext = false;
+        }
         msg.excludeFromContext = true;
         msg.updatedAt = now;
         const memPeer = memById.get(msg.id);
         if (memPeer && memPeer !== msg) {
+          if (memPeer.manualExcludeFromContext === undefined) {
+            memPeer.manualExcludeFromContext = false;
+          }
           memPeer.excludeFromContext = true;
           memPeer.updatedAt = now;
         }
         await persistPatch(spaceKey, msg, { excludeFromContext: true, updatedAt: now });
         excludedIds.add(msg.id);
+        autoExcludedIds.push(msg.id);
         excludedCount += 1;
       }
     }
+
+    const turnKey = resolveTurnKeyForReply(authList, chosenMsgId);
+    const activeVer = getActiveVersion(chosen);
+    if (!turnAdoptionsByChat[chatId]) turnAdoptionsByChat[chatId] = {};
+    turnAdoptionsByChat[chatId][turnKey] = {
+      turnKey,
+      action: "adopt",
+      adoptedMessageId: chosen.id,
+      adoptedVersionId: activeVer.versionId,
+      autoExcludedIds,
+      updatedAt: now,
+      opId: createId("adopt"),
+    };
+    await saveState();
     delete authoritativeContextCache[chatId];
     void refreshChatOutline(chatId);
     if (excludedIds.size > 0) {
@@ -5769,6 +6022,67 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }),
       3600,
     );
+  }
+
+  async function undoAdoptCompareReply(
+    chatId: string,
+    chosenMsgId: string,
+  ): Promise<{ restoredCount: number; restoredNames: string[] }> {
+    if (!chatId || !chosenMsgId) return { restoredCount: 0, restoredNames: [] };
+    const byTurn = turnAdoptionsByChat[chatId];
+    const matchEntry = byTurn
+      ? Object.entries(byTurn).find(
+          ([, rec]) => rec.action === "adopt" && rec.adoptedMessageId === chosenMsgId,
+        )
+      : undefined;
+    const authList = await getAuthoritativeChatMessages(chatId);
+    const memById = new Map((messagesByChat[chatId] || []).map((m) => [m.id, m]));
+    const spaceKey = captureSyncSpace();
+    const now = new Date().toISOString();
+    const restoredNames: string[] = [];
+
+    const targetPeerIds = matchEntry
+      ? matchEntry[1].autoExcludedIds
+      : resolveSameTurnPeerReplyIds(authList, chosenMsgId);
+
+    for (const peerId of targetPeerIds) {
+      if (peerId === chosenMsgId) continue;
+      const peer = authList.find((m) => m.id === peerId && !m.deletedAt);
+      if (!peer) continue;
+      if (peer.manualExcludeFromContext) continue;
+      if (peer.excludeFromContext) {
+        peer.excludeFromContext = false;
+        peer.updatedAt = now;
+        const memPeer = memById.get(peer.id);
+        if (memPeer && memPeer !== peer) {
+          memPeer.excludeFromContext = false;
+          memPeer.updatedAt = now;
+        }
+        await persistPatch(spaceKey, peer, { excludeFromContext: false, updatedAt: now });
+        restoredNames.push(peer.senderName);
+      }
+    }
+
+    if (matchEntry && byTurn) {
+      const [turnKey, rec] = matchEntry;
+      byTurn[turnKey] = {
+        ...rec,
+        action: "undo",
+        updatedAt: now,
+        opId: createId("adopt"),
+      };
+      await saveState();
+    }
+    delete authoritativeContextCache[chatId];
+    void refreshChatOutline(chatId);
+    showToast(
+      t("msg.undoAdoptedToast", {
+        count: restoredNames.length,
+        names: restoredNames.join("、") || "-",
+      }),
+      3600,
+    );
+    return { restoredCount: restoredNames.length, restoredNames };
   }
 
   function openMeetingReportModal(opts?: { chatId?: string; messageIds?: string[] }): void {
@@ -6843,6 +7157,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       cutoffMessageId: triggerUserMsg.id,
       allowCutoffTargetWithoutRecipient: switchingBot || targetMsg.regenerateRecipientId === bot.id,
       latestImages: images.length ? images : undefined,
+      regenerateTargetMessageId: targetMsg.id,
     });
   }
 
@@ -8899,14 +9214,26 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     loadingExtensions.value = true;
     try {
       const targetWorkDir = workDir ?? activeProject.value?.workDir;
-      const [cfg, detected, skillList, mcpList] = await Promise.all([
+      const [cfg, detected, skillList, mcpList, agentsMd] = await Promise.all([
         getExtensionsConfigNative(),
         detectCommonExtensionPathsNative(),
         listSkillsNative(targetWorkDir),
         listMcpServersNative().catch(() => [] as McpServerSummary[]),
+        readAgentsMdNative(targetWorkDir).catch(
+          () =>
+            ({
+              enabled: true,
+              global: null,
+              project: null,
+              combinedContent: "",
+            }) as AgentsMdBundle,
+        ),
       ]);
       extensionsConfig.value = {
         ...cfg,
+        agentsMdEnabled: cfg.agentsMdEnabled !== false,
+        agentsMdPath: cfg.agentsMdPath || "",
+        includeProjectAgentsMd: cfg.includeProjectAgentsMd !== false,
         disabledMcpServers: (cfg.disabledMcpServers || []).map((k) =>
           k.startsWith("mayflower::") ? `moonstone::${k.slice("mayflower::".length)}` : k,
         ),
@@ -8914,6 +9241,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       detectedExtensionPaths.value = detected;
       skills.value = skillList;
       mcpServers.value = mcpList;
+      agentsMdBundle.value = agentsMd;
     } catch {
       // Keep previous extension snapshot on transient errors
     } finally {
@@ -9065,7 +9393,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   async function openExtensionPath(
-    targetKind: "extensions_config" | "mcp_config" | "skills_dir",
+    targetKind: "extensions_config" | "mcp_config" | "skills_dir" | "agents_md",
     pathOverride?: string,
   ): Promise<void> {
     try {
@@ -9451,6 +9779,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     composerPrefillText,
     extensionsConfig,
     detectedExtensionPaths,
+    agentsMdBundle,
     skills,
     mcpServers,
     mcpProbeResults,
@@ -9500,6 +9829,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     toggleMessageExcludeFromContext,
     setMessagesExcludeFromContext,
     adoptCompareReply,
+    undoAdoptCompareReply,
+    getTurnAdoptionForMessage,
+    getUndoAdoptionPreviewForMessage,
+    turnAdoptionsByChat,
+    viewingVersionByMsgId,
+    setViewingReplyVersion,
+    setActiveReplyVersionInChat,
     toggleMessagePin,
     openConsolidatePinnedToBg,
     forkTopicFromMessage,

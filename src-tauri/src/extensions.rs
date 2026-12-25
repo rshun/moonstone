@@ -43,6 +43,12 @@ pub struct ExtensionsConfig {
     pub enable_api_mcp_tools: bool,
     #[serde(default = "default_true")]
     pub include_project_skills: bool,
+    #[serde(default = "default_true")]
+    pub agents_md_enabled: bool,
+    #[serde(default)]
+    pub agents_md_path: String,
+    #[serde(default = "default_true")]
+    pub include_project_agents_md: bool,
 }
 
 fn default_true() -> bool {
@@ -81,12 +87,17 @@ fn known_mcp_presets() -> [(&'static str, &'static str, &'static str, &'static s
         ),
         ("codex", "Codex", "~/.codex/config.toml", "toml"),
         ("claude", "Claude", "~/.claude.json", "json"),
-        (
-            "opencode",
-            "OpenCode",
-            "~/.config/opencode/opencode.json",
-            "json",
-        ),
+        ("opencode", "OpenCode", "~/.config/opencode/opencode.json", "json"),
+    ]
+}
+
+fn known_agents_md_presets() -> [(&'static str, &'static str); 5] {
+    [
+        ("Moonstone AGENTS.md", "~/.moonstone/AGENTS.md"),
+        ("Codex AGENTS.md", "~/.codex/AGENTS.md"),
+        ("Claude CLAUDE.md", "~/.claude/CLAUDE.md"),
+        ("Gemini GEMINI.md", "~/.gemini/GEMINI.md"),
+        ("Shared AGENTS.md", "~/.agents/AGENTS.md"),
     ]
 }
 
@@ -101,8 +112,32 @@ impl Default for ExtensionsConfig {
             auto_inject_skill_index: true,
             enable_api_mcp_tools: true,
             include_project_skills: true,
+            agents_md_enabled: true,
+            agents_md_path: String::new(),
+            include_project_agents_md: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentsMdEntry {
+    pub scope: String,
+    pub path: String,
+    pub resolved_path: String,
+    pub exists: bool,
+    pub char_count: usize,
+    pub truncated: bool,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentsMdBundle {
+    pub enabled: bool,
+    pub global: Option<AgentsMdEntry>,
+    pub project: Option<AgentsMdEntry>,
+    pub combined_content: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -484,6 +519,20 @@ pub fn detect_common_extension_paths() -> Result<DetectedExtensionPaths, String>
             kind: "mcp_file".to_owned(),
             source_id: Some(source_id.to_owned()),
             format: Some(format.to_owned()),
+        });
+    }
+
+    for (label, path) in known_agents_md_presets() {
+        let resolved = expand_tilde(path);
+        let exists = fs::metadata(&resolved).map(|m| m.is_file()).unwrap_or(false);
+        items.push(DetectedExtensionPathItem {
+            label: label.to_owned(),
+            path: path.to_owned(),
+            resolved_path: resolved.to_string_lossy().into_owned(),
+            exists,
+            kind: "agents_md_file".to_owned(),
+            source_id: None,
+            format: Some("md".to_owned()),
         });
     }
 
@@ -1240,6 +1289,39 @@ pub fn open_extension_path(
             }
             p
         }
+        "agents_md" => {
+            let req_raw = path_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(cfg.agents_md_path.trim());
+            if req_raw.is_empty() {
+                return Err(native_text!("No AGENTS.md path configured", "尚未配置 AGENTS.md 路径").into());
+            }
+            let allowed = req_raw.eq_ignore_ascii_case(cfg.agents_md_path.trim())
+                || known_agents_md_presets()
+                    .iter()
+                    .any(|(_, preset_path)| preset_path.eq_ignore_ascii_case(req_raw));
+            if !allowed {
+                return Err(native_text!("Only configured or standard AGENTS.md files may be opened", "仅允许打开已配置或标准预设的 AGENTS.md 文件").into());
+            }
+            let p = expand_tilde(req_raw);
+            let default_p = expand_tilde("~/.moonstone/AGENTS.md");
+            if !p.exists() && p == default_p {
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent).map_err(|e| native_format!("Could not create folder: {e}", "创建目录失败: {e}"))?;
+                }
+                fs::write(
+                    &p,
+                    "# AGENTS.md\n\n<!-- Write your global AI agent instructions here -->\n",
+                )
+                .map_err(|e| native_format!("Could not create AGENTS.md: {e}", "创建 AGENTS.md 失败: {e}"))?;
+            }
+            if !fs::metadata(&p).map(|m| m.is_file()).unwrap_or(false) {
+                return Err(native_format!("AGENTS.md file missing: {}", "AGENTS.md 文件不存在：{}", p.to_string_lossy()));
+            }
+            p
+        }
         _ => return Err(native_text!("Unknown extension path type", "未知的扩展路径类型").into()),
     };
 
@@ -1248,6 +1330,124 @@ pub fn open_extension_path(
         .open_path(target_str.clone(), None::<&str>)
         .map_err(|e| native_format!("Could not open path: {e}", "无法打开路径: {e}"))?;
     Ok(target_str)
+}
+
+fn read_agents_md_entry(scope: &str, raw_path: &str, resolved: &Path) -> AgentsMdEntry {
+    let resolved_str = resolved.to_string_lossy().into_owned();
+    let Ok(meta) = fs::metadata(resolved) else {
+        return AgentsMdEntry {
+            scope: scope.to_owned(),
+            path: raw_path.to_owned(),
+            resolved_path: resolved_str,
+            exists: false,
+            char_count: 0,
+            truncated: false,
+            content: String::new(),
+        };
+    };
+    if !meta.is_file() {
+        return AgentsMdEntry {
+            scope: scope.to_owned(),
+            path: raw_path.to_owned(),
+            resolved_path: resolved_str,
+            exists: false,
+            char_count: 0,
+            truncated: false,
+            content: String::new(),
+        };
+    }
+    let Ok(bytes) = fs::read(resolved) else {
+        return AgentsMdEntry {
+            scope: scope.to_owned(),
+            path: raw_path.to_owned(),
+            resolved_path: resolved_str,
+            exists: true,
+            char_count: 0,
+            truncated: false,
+            content: String::new(),
+        };
+    };
+    let max_bytes = MAX_SKILL_READ_BYTES as usize;
+    let truncated = bytes.len() > max_bytes;
+    let slice = if truncated { &bytes[..max_bytes] } else { &bytes[..] };
+    let text = String::from_utf8_lossy(slice)
+        .replace("\r\n", "\n")
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .to_owned();
+    let char_count = text.chars().count();
+    AgentsMdEntry {
+        scope: scope.to_owned(),
+        path: raw_path.to_owned(),
+        resolved_path: resolved_str,
+        exists: true,
+        char_count,
+        truncated,
+        content: text,
+    }
+}
+
+pub(crate) fn read_agents_md_with_config(
+    cfg: &ExtensionsConfig,
+    work_dir: Option<&str>,
+) -> AgentsMdBundle {
+    let global = {
+        let trimmed = cfg.agents_md_path.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            let resolved = expand_tilde(trimmed);
+            Some(read_agents_md_entry("global", trimmed, &resolved))
+        }
+    };
+
+    let project = if cfg.include_project_agents_md {
+        work_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|dir| {
+                let base = expand_tilde(dir);
+                if !base.is_dir() {
+                    return None;
+                }
+                for name in ["AGENTS.md", "AGENT.md"] {
+                    let cand = base.join(name);
+                    if fs::metadata(&cand).map(|m| m.is_file()).unwrap_or(false) {
+                        return Some(read_agents_md_entry("project", name, &cand));
+                    }
+                }
+                None
+            })
+    } else {
+        None
+    };
+
+    let mut sections = Vec::new();
+    if cfg.agents_md_enabled {
+        if let Some(ref g) = global {
+            if !g.content.is_empty() {
+                sections.push(format!("[Global AGENTS.md: {}]\n{}", g.path, g.content));
+            }
+        }
+        if let Some(ref p) = project {
+            if !p.content.is_empty() {
+                sections.push(format!("[Project {}]\n{}", p.path, p.content));
+            }
+        }
+    }
+
+    AgentsMdBundle {
+        enabled: cfg.agents_md_enabled,
+        global,
+        project,
+        combined_content: sections.join("\n\n"),
+    }
+}
+
+#[tauri::command]
+pub fn read_agents_md(work_dir: Option<String>) -> Result<AgentsMdBundle, String> {
+    let cfg = load_extensions_config();
+    Ok(read_agents_md_with_config(&cfg, work_dir.as_deref()))
 }
 
 #[cfg(test)]
@@ -1510,5 +1710,39 @@ X-Api-Key = "codex_header_secret_999"
         assert_eq!(cfg.mcp_sources[0].id, "codex");
         assert_eq!(cfg.mcp_sources[0].format, "toml");
         assert!(cfg.mcp_sources[0].enabled);
+    }
+
+    #[test]
+    fn reads_global_and_project_agents_md_and_respects_flags() {
+        let root = temp_dir("agents_md");
+        let global_file = root.join("GLOBAL_AGENTS.md");
+        let project_dir = root.join("proj");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(&global_file, "# Global Rule\nAlways use UTF-8.").unwrap();
+        fs::write(project_dir.join("AGENTS.md"), "# Project Rule\nKeep minimal diff.").unwrap();
+
+        let cfg = ExtensionsConfig {
+            agents_md_enabled: true,
+            agents_md_path: global_file.to_string_lossy().into_owned(),
+            include_project_agents_md: true,
+            ..ExtensionsConfig::default()
+        };
+        let bundle = read_agents_md_with_config(&cfg, Some(&project_dir.to_string_lossy()));
+        assert!(bundle.enabled);
+        assert!(bundle.global.as_ref().is_some_and(|g| g.exists && g.content.contains("UTF-8")));
+        assert!(bundle.project.as_ref().is_some_and(|p| p.exists && p.content.contains("minimal diff")));
+        assert!(bundle.combined_content.contains("Always use UTF-8."));
+        assert!(bundle.combined_content.contains("Keep minimal diff."));
+
+        let disabled_cfg = ExtensionsConfig {
+            agents_md_enabled: false,
+            ..cfg
+        };
+        let disabled_bundle =
+            read_agents_md_with_config(&disabled_cfg, Some(&project_dir.to_string_lossy()));
+        assert!(!disabled_bundle.enabled);
+        assert!(disabled_bundle.combined_content.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

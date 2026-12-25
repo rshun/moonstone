@@ -1,4 +1,5 @@
 import { msgText } from "../i18n/messages.ts";
+import { mergeReplyVersionsUnion, mergeTurnAdoptionRecord } from "./replyVersions.ts";
 import type {
   BotConfig,
   ChatMessage,
@@ -13,6 +14,7 @@ import type {
   SyncPullResult,
   SyncStreamPosition,
   SystemPromptPreset,
+  TurnAdoptionRecord,
 } from "@/types/workbench";
 
 export const CLOUD_PINNED_SUBDIR = "moonstone";
@@ -1146,6 +1148,7 @@ export function buildSyncStateSnapshot(input: {
   topicModelOverrides?: Record<string, Record<string, string>>;
   peerReplyPolicyByChat?: Record<string, PeerReplyContextPolicy>;
   promptPresets?: SystemPromptPreset[];
+  turnAdoptionsByChat?: Record<string, Record<string, TurnAdoptionRecord>>;
 }): SyncDeviceState {
   const sanitizedProjects: ProjectItem[] = input.projects.map((p) => {
     const repoHint = inferRepoHintFromWorkDir(p.workDir, p.repoHint);
@@ -1172,7 +1175,36 @@ export function buildSyncStateSnapshot(input: {
     topicModelOverrides: input.topicModelOverrides ? { ...input.topicModelOverrides } : {},
     peerReplyPolicyByChat: input.peerReplyPolicyByChat ? { ...input.peerReplyPolicyByChat } : {},
     promptPresets: input.promptPresets ? input.promptPresets.map((p) => ({ ...p })) : [],
+    ...(input.turnAdoptionsByChat
+      ? { turnAdoptionsByChat: JSON.parse(JSON.stringify(input.turnAdoptionsByChat)) }
+      : {}),
   };
+}
+
+/** Deterministic P-01 merge of turn adoption maps across devices (order-independent). */
+export function mergeTurnAdoptionsMaps(
+  localMap: Record<string, Record<string, TurnAdoptionRecord>> | undefined,
+  remoteMap: Record<string, Record<string, TurnAdoptionRecord>> | undefined,
+): Record<string, Record<string, TurnAdoptionRecord>> {
+  const out: Record<string, Record<string, TurnAdoptionRecord>> = {};
+  const chatIds = new Set([
+    ...Object.keys(localMap || {}),
+    ...Object.keys(remoteMap || {}),
+  ]);
+  for (const cid of chatIds) {
+    const lTurns = localMap?.[cid] || {};
+    const rTurns = remoteMap?.[cid] || {};
+    const turnKeys = new Set([...Object.keys(lTurns), ...Object.keys(rTurns)]);
+    const mergedChat: Record<string, TurnAdoptionRecord> = {};
+    for (const tk of turnKeys) {
+      const winner = mergeTurnAdoptionRecord(lTurns[tk], rTurns[tk]);
+      if (winner) mergedChat[tk] = winner;
+    }
+    if (Object.keys(mergedChat).length > 0) {
+      out[cid] = mergedChat;
+    }
+  }
+  return out;
 }
 
 function isoNewerOrEqual(a?: string | null, b?: string | null): boolean {
@@ -1420,6 +1452,14 @@ function preserveMissingExtensionFields(winner: ChatMessage, older: ChatMessage)
 
 function mergeVersionedFields(base: ChatMessage, other: ChatMessage): ChatMessage {
   let merged = preserveMissingExtensionFields(base, other);
+  if (
+    merged.replyVersions ||
+    other.replyVersions ||
+    merged.activeVersionId ||
+    other.activeVersionId
+  ) {
+    merged = mergeReplyVersionsUnion(merged, other);
+  }
   for (const key of patchFields) {
     const version = other.syncFieldVersions?.[key];
     if (version) {
@@ -1495,7 +1535,13 @@ export function mergeSyncMessages(input: {
       if (loc) {
         const list = byChat[loc.chatId] || [];
         const existing = list.find((m) => m.id === op.targetId);
-        if (existing && isoNewerOrEqual(delTs, existing.updatedAt || existing.createdAt)) {
+        // P-02: Deletion tombstones take precedence over bot reply chains & offline regenerations.
+        if (
+          existing &&
+          (isoNewerOrEqual(delTs, existing.updatedAt || existing.createdAt) ||
+            existing.senderType === "bot" ||
+            Boolean(existing.replyVersions?.length))
+        ) {
           byChat[loc.chatId] = list.filter((m) => m.id !== op.targetId);
           msgLoc.delete(op.targetId);
           touched.add(loc.chatId);
@@ -1510,8 +1556,8 @@ export function mergeSyncMessages(input: {
     if (op.op === "upsert_message" && op.message) {
       const rawMsg = op.message;
       const msgTs = rawMsg.updatedAt || rawMsg.createdAt;
-      const tombTs = rawMsg.deletedAt || nextTombstones[rawMsg.id];
-      if (tombTs && isoNewerOrEqual(tombTs, msgTs)) {
+      // P-02: Never resurrect a message that already has a deletion tombstone.
+      if (rawMsg.deletedAt || nextTombstones[rawMsg.id]) {
         continue;
       }
 

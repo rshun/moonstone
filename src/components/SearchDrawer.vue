@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "@/i18n";
+import { findMatchingReplyVersion } from "@/services/replyVersions";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { SearchHit } from "@/types/workbench";
 import { searchPersistedMessages } from "@/utils/nativeBridge";
@@ -121,6 +122,15 @@ onBeforeUnmount(() => {
 
 async function jumpToHit(hit: SearchHit): Promise<void> {
   await store.navigateToChatId(hit.chat_id, hit.id);
+  const q = query.value.trim();
+  if (!q) return;
+  const target = (store.messagesByChat[hit.chat_id] || []).find((m) => m.id === hit.id);
+  if (target && target.senderType === "bot") {
+    const matched = findMatchingReplyVersion(target, q);
+    if (matched) {
+      store.setViewingReplyVersion(target.id, matched.versionId);
+    }
+  }
 }
 
 function chatLabel(chatId: string): string {

@@ -4,6 +4,7 @@ import { msgText, diagnostic, botReplyText, inlineLabel, quoteSender } from "@/i
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n } from "@/i18n";
 import { groupMessagesForDisplay, type CompareDisplayItem } from "@/services/compare";
+import { getMessageVersions, getViewingVersion } from "@/services/replyVersions";
 import { useWorkbenchStore } from "@/stores/workbench";
 import {
   filterChatMessagesByBots,
@@ -148,9 +149,58 @@ function sendBuildDiffForReview(msg: ChatMessage): void {
   store.prefillComposer(`${prompt}\n\n\`\`\`${fenceLang}\n${body}\n\`\`\``);
 }
 
+const undoConfirmMsgId = ref<string | null>(null);
+
+function viewingMeta(msg: ChatMessage) {
+  return getViewingVersion(msg, store.viewingVersionByMsgId[msg.id]);
+}
+
+function stepReplyVersion(msg: ChatMessage, delta: -1 | 1): void {
+  const versions = getMessageVersions(msg);
+  if (versions.length <= 1) return;
+  const cur = viewingMeta(msg);
+  const nextIdx = Math.max(0, Math.min(versions.length - 1, cur.index + delta));
+  const nextVer = versions[nextIdx];
+  if (nextVer) {
+    store.setViewingReplyVersion(msg.id, nextVer.versionId);
+  }
+}
+
 function isReplyAdopted(msg: ChatMessage, peerReplies: ChatMessage[]): boolean {
+  const adoption = store.getTurnAdoptionForMessage(msg.chatId, msg.id);
+  if (adoption.status === "adopted") return true;
+  if (adoption.status === "undone" || adoption.status === "deleted") return false;
   if (peerReplies.length < 2 || msg.excludeFromContext) return false;
   return peerReplies.every((peer) => peer.id === msg.id || Boolean(peer.excludeFromContext));
+}
+
+function isReplyWaitingSync(msg: ChatMessage): boolean {
+  return store.getTurnAdoptionForMessage(msg.chatId, msg.id).status === "waiting_sync";
+}
+
+function undoPreviewNames(msg: ChatMessage): string[] {
+  return store
+    .getUndoAdoptionPreviewForMessage(msg.chatId, msg.id)
+    .filter((item) => item.willRestore)
+    .map((item) => item.senderName);
+}
+
+function handleAdoptOrUndoClick(msg: ChatMessage, peers: ChatMessage[]): void {
+  if (isReplyAdopted(msg, peers)) {
+    undoConfirmMsgId.value = undoConfirmMsgId.value === msg.id ? null : msg.id;
+    return;
+  }
+  undoConfirmMsgId.value = null;
+  void store.adoptCompareReply(
+    msg.chatId,
+    msg.id,
+    peers.map((r) => r.id),
+  );
+}
+
+async function confirmUndoAdoption(msg: ChatMessage): Promise<void> {
+  undoConfirmMsgId.value = null;
+  await store.undoAdoptCompareReply(msg.chatId, msg.id);
 }
 
 function closeSelectionPopover(): void {
@@ -876,10 +926,12 @@ function handleContentClick(ev: MouseEvent): void {
 }
 
 function startReply(msg: ChatMessage): void {
+  const vm = viewingMeta(msg);
   store.replyDraft = {
     messageId: msg.id,
-    senderName: msg.senderName,
-    excerpt: msg.text.replace(/\s+/g, " ").slice(0, 140) || t("msg.attachmentPlaceholder"),
+    senderName: vm.version.senderName || msg.senderName,
+    excerpt: vm.version.text.replace(/\s+/g, " ").slice(0, 140) || t("msg.attachmentPlaceholder"),
+    ...(vm.total > 1 ? { versionId: vm.version.versionId, versionIndex: vm.index } : {}),
   };
 }
 
@@ -1423,16 +1475,16 @@ onBeforeUnmount(() => {
                     type="button"
                     class="mf-msg-action-btn"
                     :class="{ 'is-adopted': isReplyAdopted(msg, item.replies) }"
-                    :title="t('msg.adoptSolutionTitle')"
-                    @click.stop="
-                      void store.adoptCompareReply(
-                        msg.chatId,
-                        msg.id,
-                        item.replies.map((r) => r.id),
-                      )
-                    "
+                    :title="isReplyAdopted(msg, item.replies) ? t('msg.undoAdoptTitle') : t('msg.adoptSolutionTitle')"
+                    @click.stop="handleAdoptOrUndoClick(msg, item.replies)"
                   >
-                    {{ isReplyAdopted(msg, item.replies) ? t("msg.adoptedBtn") : t("msg.adoptBtn") }}
+                    {{
+                      isReplyWaitingSync(msg)
+                        ? t("msg.adoptWaitingSync")
+                        : isReplyAdopted(msg, item.replies)
+                          ? t("msg.adoptedBtn")
+                          : t("msg.adoptBtn")
+                    }}
                   </button>
                   <button
                     type="button"
@@ -1467,13 +1519,70 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
               </div>
-              <details v-if="msg.reasoning" class="mf-reasoning-box">
-                <summary>💭 {{ msg.reasoning.length }} chars</summary>
+              <div v-if="undoConfirmMsgId === msg.id" class="mf-undo-adopt-bar" @click.stop>
+                <span>
+                  {{
+                    undoPreviewNames(msg).length > 0
+                      ? t("msg.undoAdoptConfirmHint", { names: undoPreviewNames(msg).join("、") })
+                      : t("msg.undoAdoptConfirmNone")
+                  }}
+                </span>
+                <div class="mf-settings-actions-inline">
+                  <button type="button" class="mf-mini-btn" @click="undoConfirmMsgId = null">
+                    {{ t("common.cancel") }}
+                  </button>
+                  <button type="button" class="mf-mini-btn primary" @click="void confirmUndoAdoption(msg)">
+                    {{ t("msg.undoAdoptConfirmBtn") }}
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="viewingMeta(msg).total > 1" class="mf-version-bar" @click.stop>
+                <button
+                  type="button"
+                  class="mf-version-nav-btn"
+                  :disabled="viewingMeta(msg).index <= 0"
+                  :title="t('msg.versionPrevTitle')"
+                  @click="stepReplyVersion(msg, -1)"
+                >
+                  ‹
+                </button>
+                <strong>{{ viewingMeta(msg).index + 1 }} / {{ viewingMeta(msg).total }}</strong>
+                <button
+                  type="button"
+                  class="mf-version-nav-btn"
+                  :disabled="viewingMeta(msg).index >= viewingMeta(msg).total - 1"
+                  :title="t('msg.versionNextTitle')"
+                  @click="stepReplyVersion(msg, 1)"
+                >
+                  ›
+                </button>
+                <span>{{ viewingMeta(msg).version.senderName }}</span>
+                <span v-if="viewingMeta(msg).version.modelName">· {{ viewingMeta(msg).version.modelName }}</span>
+                <span>· {{ formatTime(viewingMeta(msg).version.createdAt) }}</span>
+                <span
+                  class="mf-version-pill"
+                  :class="viewingMeta(msg).isActive ? 'active' : 'history'"
+                >
+                  {{ viewingMeta(msg).isActive ? t("msg.versionActiveBadge") : t("msg.versionHistoryBadge") }}
+                </span>
+                <button
+                  v-if="!viewingMeta(msg).isActive"
+                  type="button"
+                  class="mf-mini-btn primary"
+                  @click="void store.setActiveReplyVersionInChat(msg.chatId, msg.id, viewingMeta(msg).version.versionId)"
+                >
+                  {{ t("msg.versionSetActiveBtn") }}
+                </button>
+              </div>
+
+              <details v-if="viewingMeta(msg).version.reasoning" class="mf-reasoning-box">
+                <summary>💭 {{ viewingMeta(msg).version.reasoning!.length }} chars</summary>
                 <!-- eslint-disable-next-line vue/no-v-html -->
-                <div class="mf-markdown mf-reasoning-body" v-html="renderMarkdown(msg.reasoning)" />
+                <div class="mf-markdown mf-reasoning-body" v-html="renderMarkdown(viewingMeta(msg).version.reasoning!)" />
               </details>
               <!-- eslint-disable-next-line vue/no-v-html -->
-              <div v-if="msg.text" class="mf-markdown" v-html="renderMarkdown(botReplyText(msg.text))" />
+              <div v-if="viewingMeta(msg).version.text" class="mf-markdown" v-html="renderMarkdown(botReplyText(viewingMeta(msg).version.text))" />
               <!-- Auto Readonly Git Diff Summary Card after Build-Mode Turn -->
         <div
           v-if="msg.buildDiffSummary && msg.buildDiffSummary.files.length > 0"
@@ -1815,19 +1924,19 @@ onBeforeUnmount(() => {
                 type="button"
                 class="mf-msg-action-btn"
                 :class="{ 'is-adopted': isReplyAdopted(msg, timelinePeerRepliesByMsgId.get(msg.id) || []) }"
-                :title="t('msg.adoptSolutionTitle')"
-                @click.stop="
-                  void store.adoptCompareReply(
-                    msg.chatId,
-                    msg.id,
-                    (timelinePeerRepliesByMsgId.get(msg.id) || []).map((r) => r.id),
-                  )
+                :title="
+                  isReplyAdopted(msg, timelinePeerRepliesByMsgId.get(msg.id) || [])
+                    ? t('msg.undoAdoptTitle')
+                    : t('msg.adoptSolutionTitle')
                 "
+                @click.stop="handleAdoptOrUndoClick(msg, timelinePeerRepliesByMsgId.get(msg.id) || [])"
               >
                 {{
-                  isReplyAdopted(msg, timelinePeerRepliesByMsgId.get(msg.id) || [])
-                    ? t("msg.adoptedBtn")
-                    : t("msg.adoptBtn")
+                  isReplyWaitingSync(msg)
+                    ? t("msg.adoptWaitingSync")
+                    : isReplyAdopted(msg, timelinePeerRepliesByMsgId.get(msg.id) || [])
+                      ? t("msg.adoptedBtn")
+                      : t("msg.adoptBtn")
                 }}
               </button>
               <button
@@ -1880,14 +1989,71 @@ onBeforeUnmount(() => {
           <div class="mf-quote-text">{{ msg.replyTo.excerpt }}</div>
         </div>
 
-        <details v-if="msg.reasoning" class="mf-reasoning-box">
-          <summary>{{ t("msg.reasoningChars", { count: msg.reasoning.length }) }}</summary>
+        <div v-if="undoConfirmMsgId === msg.id" class="mf-undo-adopt-bar" @click.stop>
+          <span>
+            {{
+              undoPreviewNames(msg).length > 0
+                ? t("msg.undoAdoptConfirmHint", { names: undoPreviewNames(msg).join("、") })
+                : t("msg.undoAdoptConfirmNone")
+            }}
+          </span>
+          <div class="mf-settings-actions-inline">
+            <button type="button" class="mf-mini-btn" @click="undoConfirmMsgId = null">
+              {{ t("common.cancel") }}
+            </button>
+            <button type="button" class="mf-mini-btn primary" @click="void confirmUndoAdoption(msg)">
+              {{ t("msg.undoAdoptConfirmBtn") }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="msg.senderType === 'bot' && viewingMeta(msg).total > 1" class="mf-version-bar" @click.stop>
+          <button
+            type="button"
+            class="mf-version-nav-btn"
+            :disabled="viewingMeta(msg).index <= 0"
+            :title="t('msg.versionPrevTitle')"
+            @click="stepReplyVersion(msg, -1)"
+          >
+            ‹
+          </button>
+          <strong>{{ viewingMeta(msg).index + 1 }} / {{ viewingMeta(msg).total }}</strong>
+          <button
+            type="button"
+            class="mf-version-nav-btn"
+            :disabled="viewingMeta(msg).index >= viewingMeta(msg).total - 1"
+            :title="t('msg.versionNextTitle')"
+            @click="stepReplyVersion(msg, 1)"
+          >
+            ›
+          </button>
+          <span>{{ viewingMeta(msg).version.senderName }}</span>
+          <span v-if="viewingMeta(msg).version.modelName">· {{ viewingMeta(msg).version.modelName }}</span>
+          <span>· {{ formatTime(viewingMeta(msg).version.createdAt) }}</span>
+          <span
+            class="mf-version-pill"
+            :class="viewingMeta(msg).isActive ? 'active' : 'history'"
+          >
+            {{ viewingMeta(msg).isActive ? t("msg.versionActiveBadge") : t("msg.versionHistoryBadge") }}
+          </span>
+          <button
+            v-if="!viewingMeta(msg).isActive"
+            type="button"
+            class="mf-mini-btn primary"
+            @click="void store.setActiveReplyVersionInChat(msg.chatId, msg.id, viewingMeta(msg).version.versionId)"
+          >
+            {{ t("msg.versionSetActiveBtn") }}
+          </button>
+        </div>
+
+        <details v-if="viewingMeta(msg).version.reasoning" class="mf-reasoning-box">
+          <summary>{{ t("msg.reasoningChars", { count: viewingMeta(msg).version.reasoning!.length }) }}</summary>
           <!-- eslint-disable-next-line vue/no-v-html -->
-          <div class="mf-markdown mf-reasoning-body" v-html="renderMarkdown(msg.reasoning)" />
+          <div class="mf-markdown mf-reasoning-body" v-html="renderMarkdown(viewingMeta(msg).version.reasoning!)" />
         </details>
 
-        <template v-if="msg.text">
-          <template v-for="(seg, segIdx) in splitAttachmentTextBlocks(msg.senderType === 'bot' ? botReplyText(msg.text) : msg.text)" :key="`${msg.id}_seg_${segIdx}`">
+        <template v-if="viewingMeta(msg).version.text">
+          <template v-for="(seg, segIdx) in splitAttachmentTextBlocks(msg.senderType === 'bot' ? botReplyText(viewingMeta(msg).version.text) : viewingMeta(msg).version.text)" :key="`${msg.id}_seg_${segIdx}`">
             <!-- eslint-disable-next-line vue/no-v-html -->
             <div v-if="seg.kind === 'text'" class="mf-markdown" v-html="renderMarkdown(seg.content)" />
             <div v-else class="mf-doc-preview-card" @click.stop>
