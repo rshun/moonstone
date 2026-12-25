@@ -55,6 +55,57 @@ where
     out
 }
 
+fn decode_process_stderr(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        if !bytes.is_empty() && bytes.len() <= i32::MAX as usize {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn MultiByteToWideChar(
+                    code_page: u32,
+                    dw_flags: u32,
+                    lp_multi_byte_str: *const u8,
+                    cb_multi_byte: i32,
+                    lp_wide_char_str: *mut u16,
+                    cch_wide_char: i32,
+                ) -> i32;
+            }
+            const CP_ACP: u32 = 0;
+            // SAFETY: Passing valid pointer/length to Win32 MultiByteToWideChar for read-only size query then fill.
+            let wide_len = unsafe {
+                MultiByteToWideChar(
+                    CP_ACP,
+                    0,
+                    bytes.as_ptr(),
+                    bytes.len() as i32,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if wide_len > 0 {
+                let mut wide = vec![0u16; wide_len as usize];
+                let written = unsafe {
+                    MultiByteToWideChar(
+                        CP_ACP,
+                        0,
+                        bytes.as_ptr(),
+                        bytes.len() as i32,
+                        wide.as_mut_ptr(),
+                        wide_len,
+                    )
+                };
+                if written > 0 {
+                    return String::from_utf16_lossy(&wide[..written as usize]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_owned();
@@ -390,6 +441,9 @@ impl HttpMcpSession {
         config_lines.push(format!("data-binary = {}", json!(body)));
         let config_str = format!("{}\n", config_lines.join("\n"));
 
+        #[cfg(windows)]
+        cmd.arg("--ssl-no-revoke");
+
         cmd.args([
             "-q",
             "--silent",
@@ -424,7 +478,7 @@ impl HttpMcpSession {
             .wait_with_output()
             .map_err(|_| native_text!("Failed waiting for MCP HTTP response", "等待 MCP HTTP 响应失败").to_owned())?;
         if !output.status.success() {
-            let err_raw = String::from_utf8_lossy(&output.stderr);
+            let err_raw = decode_process_stderr(&output.stderr);
             return Err(redact_secrets(
                 &native_format!("MCP HTTP request failed: {}", "MCP HTTP 请求失败: {}", err_raw.trim()),
                 self.secret_iter(),
@@ -1037,5 +1091,14 @@ mod tests {
         assert_eq!(t1, "mcp__gemini__docs__search");
         assert_eq!(t2, "mcp__codex__docs__search");
         assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn decode_process_stderr_handles_utf8_and_non_utf8() {
+        assert_eq!(decode_process_stderr(b"curl: (35) schannel"), "curl: (35) schannel");
+        // Non-UTF-8 bytes (e.g. GBK) should decode without panicking or losing ASCII prefix.
+        let decoded = decode_process_stderr(b"curl: (35) \xb4\xed\xce\xf3");
+        assert!(decoded.starts_with("curl: (35) "));
+        assert!(!decoded.is_empty());
     }
 }

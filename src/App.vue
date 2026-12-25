@@ -149,30 +149,67 @@ function openProjectModal(project?: ProjectItem): void {
   projectModalOpen.value = true;
 }
 
+function matchesShortcutBinding(ev: KeyboardEvent, binding: string): boolean {
+  const parts = binding
+    .split("+")
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  if (parts.length === 0) return false;
+  const needCtrl = parts.includes("ctrl") || parts.includes("cmd") || parts.includes("meta") || parts.includes("commandorcontrol");
+  const needShift = parts.includes("shift");
+  const needAlt = parts.includes("alt") || parts.includes("option");
+  const keyPart = parts.find(
+    (p) => !["ctrl", "cmd", "meta", "commandorcontrol", "shift", "alt", "option"].includes(p),
+  );
+  if (!keyPart) return false;
+  if (needCtrl !== Boolean(ev.ctrlKey || ev.metaKey)) return false;
+  if (needShift !== Boolean(ev.shiftKey)) return false;
+  if (needAlt !== Boolean(ev.altKey)) return false;
+  const evKey = ev.key.toLowerCase();
+  if (keyPart === "=" || keyPart === "+") {
+    return evKey === "=" || evKey === "+" || ev.code === "NumpadAdd";
+  }
+  if (keyPart === "-") {
+    return evKey === "-" || ev.code === "NumpadSubtract";
+  }
+  if (keyPart === "0") {
+    return evKey === "0" || ev.code === "Numpad0";
+  }
+  if (keyPart === "\\") {
+    return evKey === "\\" || ev.code === "Backslash";
+  }
+  if (keyPart === "space") {
+    return evKey === " " || ev.code === "Space";
+  }
+  return evKey === keyPart;
+}
+
 function handleGlobalKeydown(ev: KeyboardEvent): void {
-  if (!(ev.ctrlKey || ev.metaKey)) return;
-  const key = ev.key.toLowerCase();
-  if (key === "k") {
+  const target = ev.target as HTMLElement | null;
+  if (target?.dataset?.shortcutCapture === "1") return;
+  const getBinding = (id: string) =>
+    store.customShortcuts[id] || store.DEFAULT_APP_SHORTCUTS[id] || "";
+  if (matchesShortcutBinding(ev, getBinding("quickSwitch"))) {
     ev.preventDefault();
     quickSwitchOpen.value = !quickSwitchOpen.value;
     return;
   }
-  if (key === "=" || key === "+" || ev.code === "NumpadAdd") {
+  if (matchesShortcutBinding(ev, getBinding("zoomIn"))) {
     ev.preventDefault();
     void store.adjustUiZoom(0.05);
     return;
   }
-  if (key === "-" || ev.code === "NumpadSubtract") {
+  if (matchesShortcutBinding(ev, getBinding("zoomOut"))) {
     ev.preventDefault();
     void store.adjustUiZoom(-0.05);
     return;
   }
-  if (key === "0" || ev.code === "Numpad0") {
+  if (matchesShortcutBinding(ev, getBinding("zoomReset"))) {
     ev.preventDefault();
     void store.resetUiZoomAuto();
     return;
   }
-  if (key === "\\" || ev.code === "Backslash") {
+  if (matchesShortcutBinding(ev, getBinding("toggleSidebar"))) {
     ev.preventDefault();
     toggleSidebar();
   }

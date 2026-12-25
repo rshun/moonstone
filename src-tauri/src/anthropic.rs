@@ -1,8 +1,9 @@
 use super::{
-    check_http_status, curl_command, emit_chunk, emit_status, exchange, exchange_streaming,
-    http_code_error, merge_usage, normalize_base_url, normalized_to_api_usage,
-    record_api_round_ledger, redact, valid_image_mime, AccumulatedToolCall, ApiChatResult,
-    ApiProfile, RoundError, RoundOutcome, Turn, STATUS_MARKER,
+    check_http_status, curl_command, curl_command_with_timeout, emit_chunk, emit_status, exchange,
+    exchange_streaming_with_limits, http_code_error, merge_usage, normalize_base_url,
+    normalized_to_api_usage, record_api_round_ledger, redact, valid_image_mime,
+    AccumulatedToolCall, ApiChatResult, ApiProfile, RoundError, RoundOutcome, StreamLimits, Turn,
+    STATUS_MARKER,
 };
 use crate::mcp_client::ActiveMcpHub;
 use crate::usage_ledger::{self, NormalizedUsage};
@@ -251,7 +252,8 @@ fn execute_round(
         "header = \"x-api-key: {key}\"\nheader = \"anthropic-version: {ANTHROPIC_VERSION}\"\ndata-binary = {}\n",
         json!(body)
     );
-    let cmd = curl_command(url, &profile.key_env, true).map_err(RoundError::simple)?;
+    let cmd = curl_command_with_timeout(url, &profile.key_env, true, profile.timeout_minutes)
+        .map_err(RoundError::simple)?;
 
     let req_id_emit = id.to_owned();
     let key_clone = key.to_owned();
@@ -262,12 +264,13 @@ fn execute_round(
     let mut usage_acc: Option<NormalizedUsage> = None;
     let mut tool_calls_map: BTreeMap<u64, AccumulatedToolCall> = BTreeMap::new();
 
-    let raw = exchange_streaming(
+    let raw = exchange_streaming_with_limits(
         cmd,
         id.to_owned(),
         config,
         native_text!("Could not start system curl", "无法启动系统 curl"),
         native_text!("Connection failed or timed out. Check the network and Anthropic endpoint.", "连接失败或超时，请检查网络与 Anthropic 接口地址"),
+        StreamLimits::for_api_with_timeout(profile.timeout_minutes),
         |line_bytes| {
             let Ok(line_str) = std::str::from_utf8(line_bytes) else {
                 return;
@@ -347,6 +350,7 @@ fn execute_round(
             }
         },
     )
+    .map(|o| o.stdout)
     .map_err(RoundError::simple)?;
 
     let raw_str = std::str::from_utf8(&raw).map_err(|_| RoundError::simple(native_text!("Invalid response encoding", "响应编码无效")))?;

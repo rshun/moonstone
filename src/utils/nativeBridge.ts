@@ -115,7 +115,16 @@ export async function requestApiChat(
   isCurrent?: () => boolean,
   authorizedWriteDirs?: string[],
   pinnedGitSummary?: string | null,
+  timeoutMinutes?: number,
 ): Promise<ApiChatResult> {
+  const effectiveTimeoutMinutes =
+    typeof timeoutMinutes === "number" && Number.isFinite(timeoutMinutes) && timeoutMinutes > 0
+      ? Math.round(timeoutMinutes)
+      : typeof profile.timeoutMinutes === "number" &&
+          Number.isFinite(profile.timeoutMinutes) &&
+          profile.timeoutMinutes > 0
+        ? Math.round(profile.timeoutMinutes)
+        : null;
   if (!isTauriRuntime() || !onChunk) {
     return tauriInvoke<ApiChatResult>("api_chat", {
       profile,
@@ -125,6 +134,7 @@ export async function requestApiChat(
       authorizedWriteDirs: authorizedWriteDirs ?? null,
       pinnedGitSummary: pinnedGitSummary ?? null,
       enableMcp: Boolean(enableMcp),
+      timeoutMinutes: effectiveTimeoutMinutes,
     }, isCurrent);
   }
   const { listen } = await import("@tauri-apps/api/event");
@@ -145,6 +155,7 @@ export async function requestApiChat(
       authorizedWriteDirs: authorizedWriteDirs ?? null,
       pinnedGitSummary: pinnedGitSummary ?? null,
       enableMcp: Boolean(enableMcp),
+      timeoutMinutes: effectiveTimeoutMinutes,
     }, isCurrent);
   } finally {
     unlisten();
@@ -1345,7 +1356,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "1.2.0"): Promise<string> {
+export async function getAppVersionNative(fallback = "1.2.1"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -1357,7 +1368,7 @@ export async function getAppVersionNative(fallback = "1.2.0"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "1.2.0"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "1.2.1"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }

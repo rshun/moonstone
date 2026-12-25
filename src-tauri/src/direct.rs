@@ -1488,6 +1488,7 @@ fn execute_direct_attempt(
     req_id: &str,
     app: Option<&AppHandle>,
     duration_started: Instant,
+    timeout_minutes: Option<u32>,
 ) -> Result<DirectParseOutcome, String> {
     let mut cmd = Command::new(bin);
     configure(&mut cmd, provider, opts)?;
@@ -1512,7 +1513,7 @@ fn execute_direct_attempt(
         input,
         native_text!("Could not start local CLI", "无法启动本机 CLI"),
         native_text!("CLI failed or timed out. Check installation, login and permissions.", "CLI 执行失败或超时，请检查 CLI 版本、登录状态和模型权限"),
-        super::StreamLimits::for_direct_cli(opts.direct_mode),
+        super::StreamLimits::for_direct_cli_with_timeout(opts.direct_mode, timeout_minutes),
         |line_bytes| {
             if let Ok(line_str) = std::str::from_utf8(line_bytes) {
                 let (delta, reasoning_delta) = stream_line_delta(provider, line_str);
@@ -1601,6 +1602,7 @@ pub(super) fn run(
         &id,
         app,
         started,
+        profile.timeout_minutes,
     ) {
         Ok(out) => out,
         Err(err) if effective_effort.is_some() && is_effort_rejection_error(&err) => {
@@ -1626,6 +1628,7 @@ pub(super) fn run(
                 &id,
                 app,
                 started,
+                profile.timeout_minutes,
             )?
         }
         Err(err) => return Err(err),
@@ -1666,6 +1669,7 @@ pub(super) fn run(
                     &id,
                     app,
                     started,
+                    profile.timeout_minutes,
                 )? {
                     DirectParseOutcome::Completed(mut completion) => {
                         completion.result.duration_ms = started.elapsed().as_millis() as u64;
@@ -1720,6 +1724,7 @@ pub(super) fn run(
                 &id,
                 app,
                 started,
+                profile.timeout_minutes,
             )? {
                 DirectParseOutcome::Completed(mut completion) => {
                     completion.result.duration_ms = started.elapsed().as_millis() as u64;

@@ -64,6 +64,8 @@ pub struct ApiProfile {
     pub(crate) thinking_budget: Option<u32>,
     #[serde(default)]
     pub(crate) reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub(crate) timeout_minutes: Option<u32>,
 }
 
 pub(crate) fn sanitize_reasoning_effort(raw: Option<&str>) -> Result<Option<&'static str>, String> {
@@ -412,7 +414,16 @@ fn resolve_base_and_key(
     Ok((base, key))
 }
 
-fn curl_command(url: &str, key_env: &str, stream: bool) -> Result<Command, String> {
+pub(super) fn curl_command(url: &str, key_env: &str, stream: bool) -> Result<Command, String> {
+    curl_command_with_timeout(url, key_env, stream, None)
+}
+
+pub(super) fn curl_command_with_timeout(
+    url: &str,
+    key_env: &str,
+    stream: bool,
+    timeout_minutes: Option<u32>,
+) -> Result<Command, String> {
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
@@ -432,6 +443,12 @@ fn curl_command(url: &str, key_env: &str, stream: bool) -> Result<Command, Strin
     } else {
         "\n%{http_code}"
     };
+    let max_time_str = match (stream, timeout_minutes) {
+        (true, Some(m)) => ((m.clamp(1, 120) as u64) * 60).to_string(),
+        (true, None) => "420".to_owned(),
+        (false, Some(m)) => ((m.clamp(1, 120) as u64) * 60).to_string(),
+        (false, None) => "45".to_owned(),
+    };
     cmd.args([
         "-q",
         "--silent",
@@ -441,7 +458,7 @@ fn curl_command(url: &str, key_env: &str, stream: bool) -> Result<Command, Strin
         "--connect-timeout",
         "12",
         "--max-time",
-        if stream { "420" } else { "45" },
+        &max_time_str,
         "--header",
         "Content-Type: application/json",
         "--write-out",
@@ -1031,7 +1048,8 @@ fn execute_chat_round(
             json!(body)
         )
     };
-    let cmd = curl_command(url, &profile.key_env, true).map_err(RoundError::simple)?;
+    let cmd = curl_command_with_timeout(url, &profile.key_env, true, profile.timeout_minutes)
+        .map_err(RoundError::simple)?;
 
     let req_id_emit = id.to_owned();
     let key_clone = key.to_owned();
@@ -1043,12 +1061,13 @@ fn execute_chat_round(
     let mut usage_acc: Option<NormalizedUsage> = None;
     let mut tool_calls_map: BTreeMap<u64, AccumulatedToolCall> = BTreeMap::new();
 
-    let raw = exchange_streaming(
+    let raw = exchange_streaming_with_limits(
         cmd,
         id.to_owned(),
         config,
         native_text!("Could not start system curl", "无法启动系统 curl"),
         native_text!("Connection failed or timed out. Check the network and API endpoint.", "连接失败或超时，请检查网络与 API 地址"),
+        StreamLimits::for_api_with_timeout(profile.timeout_minutes),
         |line_bytes| {
             let Ok(line_str) = std::str::from_utf8(line_bytes) else {
                 return;
@@ -1107,6 +1126,7 @@ fn execute_chat_round(
             emit_chunk(app, &req_id_emit, delta, r_delta);
         },
     )
+    .map(|o| o.stdout)
     .map_err(RoundError::simple)?;
 
     let raw_str = std::str::from_utf8(&raw).map_err(|_| RoundError::simple(native_text!("Invalid response encoding", "响应编码无效")))?;
@@ -1408,6 +1428,37 @@ impl StreamLimits {
             total_timeout: None,
         }
     }
+
+    pub(super) fn for_api_with_timeout(timeout_minutes: Option<u32>) -> Self {
+        match timeout_minutes.filter(|&m| m > 0) {
+            Some(m) => {
+                let secs = (m.clamp(1, 120) as u64) * 60;
+                Self {
+                    max_output: Self::DEFAULT.max_output,
+                    idle_timeout: std::time::Duration::from_secs(secs),
+                    total_timeout: Some(std::time::Duration::from_secs(secs.saturating_add(15))),
+                }
+            }
+            None => Self::DEFAULT,
+        }
+    }
+
+    pub(super) fn for_direct_cli_with_timeout(
+        direct_mode: &str,
+        timeout_minutes: Option<u32>,
+    ) -> Self {
+        match timeout_minutes.filter(|&m| m > 0) {
+            Some(m) => {
+                let secs = (m.clamp(1, 120) as u64) * 60;
+                Self {
+                    max_output: 32 * 1024 * 1024,
+                    idle_timeout: std::time::Duration::from_secs(secs),
+                    total_timeout: None,
+                }
+            }
+            None => Self::for_direct_cli(direct_mode),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1692,16 +1743,20 @@ where
 pub async fn api_chat(
     app: AppHandle,
     state: State<'_, AppState>,
-    profile: ApiProfile,
+    mut profile: ApiProfile,
     messages: Vec<Turn>,
     request_id: String,
     work_dir: Option<String>,
     authorized_write_dirs: Option<Vec<String>>,
     pinned_git_summary: Option<String>,
     enable_mcp: Option<bool>,
+    timeout_minutes: Option<u32>,
 ) -> Result<ApiChatResult, String> {
     let data_dir = state.data_dir.clone();
     let mcp_enabled = enable_mcp.unwrap_or(false);
+    if profile.timeout_minutes.is_none() {
+        profile.timeout_minutes = timeout_minutes.filter(|&m| m > 0);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         complete(
             profile,
@@ -1815,6 +1870,7 @@ mod tests {
             direct_mode: None,
             thinking_budget: None,
             reasoning_effort: None,
+            timeout_minutes: None,
         };
         let turns = vec![
             Turn {
@@ -1862,6 +1918,7 @@ mod tests {
             direct_mode: None,
             thinking_budget: None,
             reasoning_effort: None,
+            timeout_minutes: None,
         };
         let res2 = send(
             profile2,
@@ -1991,6 +2048,7 @@ mod tests {
             direct_mode: None,
             thinking_budget: None,
             reasoning_effort: None,
+            timeout_minutes: None,
         };
         let (base, key) = resolve_base_and_key(&profile, Some(&dir), true).unwrap();
         assert_eq!(base, "https://api.example.com/v1");
@@ -2229,6 +2287,7 @@ mod tests {
             direct_mode: None,
             thinking_budget: None,
             reasoning_effort: None,
+            timeout_minutes: None,
         };
         let ledger_dir = std::env::temp_dir().join(format!(
             "moonstone_api_mcp_ledger_test_{}",
@@ -2354,6 +2413,7 @@ mod tests {
             direct_mode: None,
             thinking_budget: None,
             reasoning_effort: None,
+            timeout_minutes: None,
         };
         let res = send_with_mcp(
             profile,
@@ -2428,6 +2488,7 @@ mod tests {
             direct_mode: None,
             thinking_budget: None,
             reasoning_effort: None,
+            timeout_minutes: None,
         };
         assert!(resolve_base_and_key(&bad_ollama, None, true).is_err());
 
@@ -2443,6 +2504,7 @@ mod tests {
             direct_mode: None,
             thinking_budget: None,
             reasoning_effort: None,
+            timeout_minutes: None,
         };
         let (loc_base, loc_key) = resolve_base_and_key(&good_ollama, None, true).unwrap();
         assert_eq!(loc_base, "http://127.0.0.1:11434/v1");
@@ -2514,6 +2576,7 @@ mod tests {
             direct_mode: None,
             thinking_budget: Some(2048),
             reasoning_effort: None,
+            timeout_minutes: None,
         };
         let res = anthropic::send_with_mcp(
             profile,
@@ -2572,6 +2635,7 @@ mod tests {
             direct_mode: None,
             thinking_budget: budget,
             reasoning_effort: effort.map(str::to_owned),
+            timeout_minutes: None,
         };
         assert_eq!(
             anthropic::resolve_anthropic_thinking_budget(&make_ant(Some("none"), Some(4096)))
@@ -2650,6 +2714,7 @@ mod tests {
             direct_mode: None,
             thinking_budget: None,
             reasoning_effort: Some("high".into()),
+            timeout_minutes: None,
         };
         let res = send_with_mcp(
             profile,
@@ -2686,6 +2751,7 @@ mod tests {
             direct_mode: None,
             thinking_budget: None,
             reasoning_effort: None,
+            timeout_minutes: None,
         };
         let err = complete(
             profile,
@@ -2804,5 +2870,27 @@ mod tests {
             size_err.contains("响应或事件流输出超过上限"),
             "got: {size_err}"
         );
+    }
+
+    #[test]
+    fn stream_limits_respect_optional_timeout_minutes() {
+        let default_api = StreamLimits::for_api_with_timeout(None);
+        assert_eq!(default_api.idle_timeout, StreamLimits::DEFAULT.idle_timeout);
+        assert_eq!(default_api.total_timeout, StreamLimits::DEFAULT.total_timeout);
+
+        let custom_api = StreamLimits::for_api_with_timeout(Some(10));
+        assert_eq!(custom_api.idle_timeout, std::time::Duration::from_secs(600));
+        assert_eq!(
+            custom_api.total_timeout,
+            Some(std::time::Duration::from_secs(615))
+        );
+
+        let default_cli = StreamLimits::for_direct_cli_with_timeout("plan", None);
+        assert_eq!(default_cli.idle_timeout, std::time::Duration::from_secs(300));
+        assert!(default_cli.total_timeout.is_none());
+
+        let custom_cli = StreamLimits::for_direct_cli_with_timeout("build", Some(12));
+        assert_eq!(custom_cli.idle_timeout, std::time::Duration::from_secs(720));
+        assert!(custom_cli.total_timeout.is_none());
     }
 }
