@@ -1235,6 +1235,7 @@ pub fn run() {
             project_files::get_git_branch,
             project_files::get_readonly_git_head_summary,
             project_files::get_git_context,
+            project_files::capture_git_execution_snapshot,
             extensions::get_extensions_config,
             extensions::save_extensions_config,
             extensions::detect_common_extension_paths,

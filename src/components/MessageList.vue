@@ -4,6 +4,7 @@ import { msgText, diagnostic, botReplyText, inlineLabel, quoteSender } from "@/i
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n } from "@/i18n";
 import { groupMessagesForDisplay, type CompareDisplayItem } from "@/services/compare";
+import { buildReviewPayloadFromSummary } from "@/services/gitSnapshot";
 import { getMessageVersions, getViewingVersion } from "@/services/replyVersions";
 import { useWorkbenchStore } from "@/stores/workbench";
 import {
@@ -15,7 +16,13 @@ import {
   splitAttachmentTextBlocks,
   stripAttachmentTextBlocks,
 } from "@/services/apiChat";
-import type { BotConfig, ChatMessage } from "@/types/workbench";
+import type {
+  BotConfig,
+  BuildDiffFileEntry,
+  BuildDiffSummary,
+  ChatMessage,
+  GitUncertainReason,
+} from "@/types/workbench";
 import {
   copyCodeFromButton,
   downloadSvgMarkup,
@@ -35,7 +42,7 @@ const emit = defineEmits<{
 }>();
 
 const store = useWorkbenchStore();
-const { t } = useI18n();
+const { t, locale } = useI18n();
 
 function senderLabel(msg: ChatMessage): string {
   if (msg.senderType === "user" && ["你", "You"].includes(msg.senderName)) return msgText("you");
@@ -70,6 +77,7 @@ const reportContextMenu = ref<{ x: number; y: number; msg: ChatMessage } | null>
 const reportContextMenuRef = ref<HTMLElement | null>(null);
 const openReportExportId = ref<string | null>(null);
 const expandedBuildDiffIds = ref<Record<string, boolean>>({});
+const buildDiffSelectedByMsgId = ref<Record<string, Record<string, boolean>>>({});
 const selectionPopover = ref<{
   x: number;
   y: number;
@@ -124,6 +132,22 @@ async function handleExportReportMarkdown(msg: ChatMessage): Promise<void> {
   await store.exportReportToMarkdown(msg);
 }
 
+function activeBuildDiff(msg: ChatMessage): BuildDiffSummary | undefined {
+  const verSummary =
+    msg.senderType === "bot" ? viewingMeta(msg).version.buildDiffSummary : undefined;
+  const summary = verSummary ?? msg.buildDiffSummary;
+  if (!summary) return undefined;
+  if (summary.kind === "snapshot_v2") return summary;
+  return summary.files.length > 0 ? summary : undefined;
+}
+
+function buildDiffStateKey(msg: ChatMessage): string {
+  if (msg.senderType === "bot") {
+    return `${msg.id}:${viewingMeta(msg).version.versionId}`;
+  }
+  return msg.id;
+}
+
 function isBuildDiffExpanded(msgId: string): boolean {
   return Boolean(expandedBuildDiffIds.value[msgId]);
 }
@@ -135,18 +159,138 @@ function toggleBuildDiffExpanded(msgId: string): void {
   };
 }
 
+function defaultBuildDiffFileSelected(f: BuildDiffFileEntry): boolean {
+  if (f.defaultSelectedForReview !== undefined) return f.defaultSelectedForReview;
+  return f.category !== "preexisting_unchanged" && f.category !== "uncertain";
+}
+
+function isBuildDiffFileSelected(msg: ChatMessage, f: BuildDiffFileEntry): boolean {
+  const key = buildDiffStateKey(msg);
+  const map = buildDiffSelectedByMsgId.value[key];
+  if (map && Object.prototype.hasOwnProperty.call(map, f.relPath)) {
+    return Boolean(map[f.relPath]);
+  }
+  return defaultBuildDiffFileSelected(f);
+}
+
+function toggleBuildDiffFileSelected(msg: ChatMessage, f: BuildDiffFileEntry): void {
+  const key = buildDiffStateKey(msg);
+  const prev = buildDiffSelectedByMsgId.value[key] || {};
+  const nextVal = !isBuildDiffFileSelected(msg, f);
+  buildDiffSelectedByMsgId.value = {
+    ...buildDiffSelectedByMsgId.value,
+    [key]: {
+      ...prev,
+      [f.relPath]: nextVal,
+    },
+  };
+}
+
+function buildDiffChangedCount(summary: BuildDiffSummary): number {
+  if (summary.kind !== "snapshot_v2") return summary.files.length;
+  return summary.files.filter((f) => f.category !== "preexisting_unchanged").length;
+}
+
+function buildDiffCardTitleText(summary: BuildDiffSummary): string {
+  const branch = summary.branch || "git";
+  const count = buildDiffChangedCount(summary);
+  if (summary.turnInterrupted) {
+    return t("msg.buildDiffCardTitleInterrupt", {
+      branch,
+      count: count || summary.files.length,
+    });
+  }
+  if (summary.outcome === "head_or_branch_changed" && count === 0) {
+    return t("msg.buildDiffCardTitleHeadChanged", { branch });
+  }
+  if (summary.outcome === "no_net_change") {
+    return t("msg.buildDiffCardTitleNoNet", { branch });
+  }
+  return t("msg.buildDiffCardTitle", { branch, count });
+}
+
+function formatShortOid(oid: string | null | undefined): string {
+  return oid ? oid.slice(0, 7) : "HEAD (unborn)";
+}
+
+function formatUncertainReasons(reasons: readonly GitUncertainReason[] | undefined): string {
+  if (!reasons || reasons.length === 0) return "";
+  return reasons
+    .map((r) => {
+      switch (r) {
+        case "snapshot_failed":
+          return t("msg.buildDiffReasonSnapshotFailed");
+        case "snapshot_truncated":
+          return t("msg.buildDiffReasonTruncated");
+        case "head_changed":
+          return t("msg.buildDiffReasonHeadChanged");
+        case "branch_changed":
+          return t("msg.buildDiffReasonBranchChanged");
+        case "digest_incomplete":
+          return t("msg.buildDiffReasonDigestIncomplete");
+        case "external_edit":
+          return t("msg.buildDiffReasonExternalEdit");
+      }
+    })
+    .join(" / ");
+}
+
+function buildDiffCategoryLabel(f: BuildDiffFileEntry): string {
+  switch (f.category) {
+    case "added_in_turn":
+      return t("msg.buildDiffCatAdded");
+    case "preexisting_changed":
+      return t("msg.buildDiffCatPreChanged");
+    case "preexisting_unchanged":
+      return t("msg.buildDiffCatPreUnchanged");
+    case "uncertain":
+      return t("msg.buildDiffCatUncertain");
+    default:
+      return "";
+  }
+}
+
+function buildDiffCategoryClass(f: BuildDiffFileEntry): string {
+  if (f.category === "added_in_turn") return "added";
+  if (f.category === "preexisting_changed" || f.category === "uncertain") return "changed";
+  return "";
+}
+
+function buildDiffScopeLabel(f: BuildDiffFileEntry, includeWorktree = false): string {
+  if (f.changeScope === "staged") return t("msg.buildDiffScopeStaged");
+  if (f.changeScope === "both") return t("msg.buildDiffScopeBoth");
+  if (includeWorktree && f.changeScope === "worktree") return t("msg.buildDiffScopeWorktree");
+  return "";
+}
+
 function sendBuildDiffForReview(msg: ChatMessage): void {
-  const summary = msg.buildDiffSummary;
-  if (!summary || summary.files.length === 0) return;
-  const fenceLang = summary.kind === "diff" ? "diff" : "text";
-  const body = summary.files.map((f) => f.content).join("\n\n");
-  const fileList = summary.files.map((f) => `- ${f.relPath}`).join("\n");
+  const summary = activeBuildDiff(msg);
+  if (!summary) return;
+  const selectedPaths = summary.files
+    .filter((f) => isBuildDiffFileSelected(msg, f))
+    .map((f) => f.relPath);
+  const payload = buildReviewPayloadFromSummary(summary, {
+    selectedPaths,
+    locale: locale.value === "en" ? "en" : "zh-CN",
+  });
+  if (payload.includedFiles.length === 0 && payload.attributionNotes.length === 0) {
+    store.showToast(t("msg.buildDiffSelectNoneToast"));
+    return;
+  }
+  const fenceLang = summary.kind === "status" ? "text" : "diff";
   const prompt = t("msg.buildDiffReviewPrompt", {
     bot: msg.senderName,
     branch: summary.branch || "HEAD",
-    files: fileList,
+    files: payload.fileListMarkdown || "- (HEAD / branch baseline change)",
   });
-  store.prefillComposer(`${prompt}\n\n\`\`\`${fenceLang}\n${body}\n\`\`\``);
+  const sections: string[] = [prompt];
+  if (payload.attributionNotes.length > 0) {
+    sections.push(payload.attributionNotes.map((n) => `> ${n}`).join("\n"));
+  }
+  if (payload.diffBody.trim()) {
+    sections.push(`\`\`\`${fenceLang}\n${payload.diffBody}\n\`\`\``);
+  }
+  store.prefillComposer(sections.join("\n\n"));
 }
 
 const undoConfirmMsgId = ref<string | null>(null);
@@ -1038,6 +1182,7 @@ watch(
     openReportExportId.value = null;
     closeSelectionPopover();
     expandedBuildDiffIds.value = {};
+    buildDiffSelectedByMsgId.value = {};
     batchConfirmKind.value = null;
     singleDeleteConfirmId.value = null;
     lastSelectedAnchorId.value = null;
@@ -1585,28 +1730,32 @@ onBeforeUnmount(() => {
               <div v-if="viewingMeta(msg).version.text" class="mf-markdown" v-html="renderMarkdown(botReplyText(viewingMeta(msg).version.text))" />
               <!-- Auto Readonly Git Diff Summary Card after Build-Mode Turn -->
         <div
-          v-if="msg.buildDiffSummary && msg.buildDiffSummary.files.length > 0"
+          v-if="activeBuildDiff(msg)"
           class="mf-build-diff-card"
           @click.stop
         >
           <div class="mf-build-diff-head">
             <span class="mf-build-diff-title">
-              📝 {{
-                t("msg.buildDiffCardTitle", {
-                  branch: msg.buildDiffSummary.branch || "git",
-                  count: msg.buildDiffSummary.files.length,
-                })
-              }}
+              📝 {{ buildDiffCardTitleText(activeBuildDiff(msg)!) }}
             </span>
             <div class="mf-build-diff-actions">
               <button
+                v-if="activeBuildDiff(msg)!.files.length > 0"
                 type="button"
                 class="mf-mini-btn"
-                @click="toggleBuildDiffExpanded(msg.id)"
+                @click="toggleBuildDiffExpanded(buildDiffStateKey(msg))"
               >
-                {{ isBuildDiffExpanded(msg.id) ? t("msg.collapse") : t("msg.buildDiffViewBtn") }}
+                {{
+                  isBuildDiffExpanded(buildDiffStateKey(msg))
+                    ? t("msg.collapse")
+                    : t("msg.buildDiffViewBtn")
+                }}
               </button>
               <button
+                v-if="
+                  activeBuildDiff(msg)!.files.length > 0 ||
+                  activeBuildDiff(msg)!.outcome === 'head_or_branch_changed'
+                "
                 type="button"
                 class="mf-mini-btn primary"
                 :title="t('msg.buildDiffReviewTitle')"
@@ -1616,25 +1765,181 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </div>
-          <div class="mf-build-diff-files">
-            <span
-              v-for="f in msg.buildDiffSummary.files"
+
+          <div
+            v-if="(activeBuildDiff(msg)!.outOfScopeCount ?? 0) > 0"
+            class="mf-build-diff-alert danger"
+          >
+            {{
+              t("msg.buildDiffOutOfScopeAlert", {
+                count: activeBuildDiff(msg)!.outOfScopeCount ?? 0,
+              })
+            }}
+          </div>
+
+          <div
+            v-if="
+              activeBuildDiff(msg)!.beforeBranch &&
+              activeBuildDiff(msg)!.branch &&
+              activeBuildDiff(msg)!.beforeBranch !== activeBuildDiff(msg)!.branch
+            "
+            class="mf-build-diff-alert warn"
+          >
+            {{
+              t("msg.buildDiffBranchChangeBanner", {
+                before: activeBuildDiff(msg)!.beforeBranch || "",
+                after: activeBuildDiff(msg)!.branch,
+              })
+            }}
+          </div>
+
+          <div
+            v-if="
+              activeBuildDiff(msg)!.beforeHeadOid !== undefined &&
+              activeBuildDiff(msg)!.afterHeadOid !== undefined &&
+              activeBuildDiff(msg)!.beforeHeadOid !== activeBuildDiff(msg)!.afterHeadOid
+            "
+            class="mf-build-diff-alert warn"
+          >
+            {{
+              t("msg.buildDiffHeadChangeBanner", {
+                before: formatShortOid(activeBuildDiff(msg)!.beforeHeadOid),
+                after: formatShortOid(activeBuildDiff(msg)!.afterHeadOid),
+              })
+            }}
+          </div>
+
+          <div
+            v-if="
+              activeBuildDiff(msg)!.uncertainReasons &&
+              activeBuildDiff(msg)!.uncertainReasons!.length > 0
+            "
+            class="mf-build-diff-alert warn"
+          >
+            {{
+              t("msg.buildDiffUncertainBanner", {
+                reasons: formatUncertainReasons(activeBuildDiff(msg)!.uncertainReasons),
+              })
+            }}
+          </div>
+
+          <div
+            v-if="
+              activeBuildDiff(msg)!.outcome === 'no_net_change' &&
+              activeBuildDiff(msg)!.files.length === 0
+            "
+            class="mf-build-diff-audit-note"
+          >
+            {{ t("msg.buildDiffNoNetBody") }}
+          </div>
+
+          <div v-if="activeBuildDiff(msg)!.files.length > 0" class="mf-build-diff-files">
+            <label
+              v-for="f in activeBuildDiff(msg)!.files"
               :key="f.relPath"
               class="mf-build-diff-file-chip"
+              :class="{
+                'is-unchanged': f.category === 'preexisting_unchanged',
+                'is-out-of-scope': Boolean(f.outOfScope),
+              }"
               :title="f.relPath"
             >
-              {{ f.relPath }}
-            </span>
+              <input
+                type="checkbox"
+                :checked="isBuildDiffFileSelected(msg, f)"
+                @change="toggleBuildDiffFileSelected(msg, f)"
+              />
+              <span class="mf-build-diff-chip-path">{{ f.relPath }}</span>
+              <span
+                v-if="buildDiffCategoryLabel(f)"
+                class="mf-build-diff-badge"
+                :class="buildDiffCategoryClass(f)"
+              >
+                {{ buildDiffCategoryLabel(f) }}
+              </span>
+              <span
+                v-if="buildDiffScopeLabel(f)"
+                class="mf-build-diff-badge"
+              >
+                {{ buildDiffScopeLabel(f) }}
+              </span>
+              <span
+                v-if="f.outOfScope"
+                class="mf-build-diff-badge danger"
+              >
+                {{ t("msg.buildDiffOutOfScopeTag") }}
+              </span>
+              <span
+                v-if="f.mixedChange"
+                class="mf-build-diff-badge changed"
+              >
+                {{ t("msg.buildDiffMixedTag") }}
+              </span>
+            </label>
           </div>
-          <div v-if="isBuildDiffExpanded(msg.id)" class="mf-build-diff-body">
+
+          <div
+            v-if="
+              isBuildDiffExpanded(buildDiffStateKey(msg)) &&
+              activeBuildDiff(msg)!.files.length > 0
+            "
+            class="mf-build-diff-body"
+          >
             <div
-              v-for="f in msg.buildDiffSummary.files"
+              v-for="f in activeBuildDiff(msg)!.files"
               :key="`diff_${f.relPath}`"
               class="mf-build-diff-file-block"
             >
-              <div class="mf-build-diff-file-name">{{ f.relPath }}</div>
+              <div class="mf-build-diff-file-name">
+                <span>{{ f.relPath }}</span>
+                <span class="mf-build-diff-actions">
+                  <span
+                    v-if="buildDiffCategoryLabel(f)"
+                    class="mf-build-diff-badge"
+                    :class="buildDiffCategoryClass(f)"
+                  >
+                    {{ buildDiffCategoryLabel(f) }}
+                  </span>
+                  <span
+                    v-if="buildDiffScopeLabel(f, true)"
+                    class="mf-build-diff-badge"
+                  >
+                    {{ buildDiffScopeLabel(f, true) }}
+                  </span>
+                  <span
+                    v-if="f.outOfScope"
+                    class="mf-build-diff-badge danger"
+                  >
+                    {{ t("msg.buildDiffOutOfScopeTag") }}
+                  </span>
+                  <span
+                    v-if="f.mixedChange"
+                    class="mf-build-diff-badge changed"
+                  >
+                    {{ t("msg.buildDiffMixedTag") }}
+                  </span>
+                </span>
+              </div>
               <pre class="mf-build-diff-pre"><code>{{ f.content }}</code></pre>
             </div>
+          </div>
+
+          <div
+            v-if="activeBuildDiff(msg)!.filteredSensitiveCount > 0"
+            class="mf-build-diff-audit-note"
+          >
+            🛡
+            {{
+              t("msg.buildDiffFilteredSensitive", {
+                count: activeBuildDiff(msg)!.filteredSensitiveCount,
+              })
+            }}
+          </div>
+          <div
+            v-if="activeBuildDiff(msg)!.kind === 'snapshot_v2'"
+            class="mf-build-diff-audit-note"
+          >
+            {{ t("msg.buildDiffAuditNote") }}
           </div>
         </div>
 
@@ -1662,6 +1967,116 @@ onBeforeUnmount(() => {
             </div>
             <!-- eslint-disable-next-line vue/no-v-html -->
             <div v-if="item.message.text" class="mf-markdown" v-html="renderMarkdown(item.message.text)" />
+            <div
+              v-if="activeBuildDiff(item.message)"
+              class="mf-build-diff-card"
+              @click.stop
+            >
+              <div class="mf-build-diff-head">
+                <span class="mf-build-diff-title">
+                  📝 {{ buildDiffCardTitleText(activeBuildDiff(item.message)!) }}
+                </span>
+                <div class="mf-build-diff-actions">
+                  <button
+                    v-if="activeBuildDiff(item.message)!.files.length > 0"
+                    type="button"
+                    class="mf-mini-btn"
+                    @click="toggleBuildDiffExpanded(buildDiffStateKey(item.message))"
+                  >
+                    {{
+                      isBuildDiffExpanded(buildDiffStateKey(item.message))
+                        ? t("msg.collapse")
+                        : t("msg.buildDiffViewBtn")
+                    }}
+                  </button>
+                  <button
+                    v-if="
+                      activeBuildDiff(item.message)!.files.length > 0 ||
+                      activeBuildDiff(item.message)!.outcome === 'head_or_branch_changed'
+                    "
+                    type="button"
+                    class="mf-mini-btn primary"
+                    :title="t('msg.buildDiffReviewTitle')"
+                    @click="sendBuildDiffForReview(item.message)"
+                  >
+                    🔍 {{ t("msg.buildDiffReviewBtn") }}
+                  </button>
+                </div>
+              </div>
+              <div
+                v-if="(activeBuildDiff(item.message)!.outOfScopeCount ?? 0) > 0"
+                class="mf-build-diff-alert danger"
+              >
+                {{
+                  t("msg.buildDiffOutOfScopeAlert", {
+                    count: activeBuildDiff(item.message)!.outOfScopeCount ?? 0,
+                  })
+                }}
+              </div>
+              <div
+                v-if="
+                  activeBuildDiff(item.message)!.beforeHeadOid !== undefined &&
+                  activeBuildDiff(item.message)!.afterHeadOid !== undefined &&
+                  activeBuildDiff(item.message)!.beforeHeadOid !== activeBuildDiff(item.message)!.afterHeadOid
+                "
+                class="mf-build-diff-alert warn"
+              >
+                {{
+                  t("msg.buildDiffHeadChangeBanner", {
+                    before: formatShortOid(activeBuildDiff(item.message)!.beforeHeadOid),
+                    after: formatShortOid(activeBuildDiff(item.message)!.afterHeadOid),
+                  })
+                }}
+              </div>
+              <div v-if="activeBuildDiff(item.message)!.files.length > 0" class="mf-build-diff-files">
+                <label
+                  v-for="f in activeBuildDiff(item.message)!.files"
+                  :key="f.relPath"
+                  class="mf-build-diff-file-chip"
+                  :class="{
+                    'is-unchanged': f.category === 'preexisting_unchanged',
+                    'is-out-of-scope': Boolean(f.outOfScope),
+                  }"
+                  :title="f.relPath"
+                >
+                  <input
+                    type="checkbox"
+                    :checked="isBuildDiffFileSelected(item.message, f)"
+                    @change="toggleBuildDiffFileSelected(item.message, f)"
+                  />
+                  <span class="mf-build-diff-chip-path">{{ f.relPath }}</span>
+                  <span
+                    v-if="buildDiffCategoryLabel(f)"
+                    class="mf-build-diff-badge"
+                    :class="buildDiffCategoryClass(f)"
+                  >
+                    {{ buildDiffCategoryLabel(f) }}
+                  </span>
+                </label>
+              </div>
+              <div
+                v-if="
+                  isBuildDiffExpanded(buildDiffStateKey(item.message)) &&
+                  activeBuildDiff(item.message)!.files.length > 0
+                "
+                class="mf-build-diff-body"
+              >
+                <div
+                  v-for="f in activeBuildDiff(item.message)!.files"
+                  :key="`diff_${f.relPath}`"
+                  class="mf-build-diff-file-block"
+                >
+                  <div class="mf-build-diff-file-name">{{ f.relPath }}</div>
+                  <pre class="mf-build-diff-pre"><code>{{ f.content }}</code></pre>
+                </div>
+              </div>
+              <div
+                v-if="activeBuildDiff(item.message)!.kind === 'snapshot_v2'"
+                class="mf-build-diff-audit-note"
+              >
+                {{ t("msg.buildDiffAuditNote") }}
+              </div>
+            </div>
           </div>
         </div>
       </template>
@@ -2154,28 +2569,32 @@ onBeforeUnmount(() => {
 
         <!-- Auto Readonly Git Diff Summary Card after Build-Mode Turn -->
         <div
-          v-if="msg.buildDiffSummary && msg.buildDiffSummary.files.length > 0"
+          v-if="activeBuildDiff(msg)"
           class="mf-build-diff-card"
           @click.stop
         >
           <div class="mf-build-diff-head">
             <span class="mf-build-diff-title">
-              📝 {{
-                t("msg.buildDiffCardTitle", {
-                  branch: msg.buildDiffSummary.branch || "git",
-                  count: msg.buildDiffSummary.files.length,
-                })
-              }}
+              📝 {{ buildDiffCardTitleText(activeBuildDiff(msg)!) }}
             </span>
             <div class="mf-build-diff-actions">
               <button
+                v-if="activeBuildDiff(msg)!.files.length > 0"
                 type="button"
                 class="mf-mini-btn"
-                @click="toggleBuildDiffExpanded(msg.id)"
+                @click="toggleBuildDiffExpanded(buildDiffStateKey(msg))"
               >
-                {{ isBuildDiffExpanded(msg.id) ? t("msg.collapse") : t("msg.buildDiffViewBtn") }}
+                {{
+                  isBuildDiffExpanded(buildDiffStateKey(msg))
+                    ? t("msg.collapse")
+                    : t("msg.buildDiffViewBtn")
+                }}
               </button>
               <button
+                v-if="
+                  activeBuildDiff(msg)!.files.length > 0 ||
+                  activeBuildDiff(msg)!.outcome === 'head_or_branch_changed'
+                "
                 type="button"
                 class="mf-mini-btn primary"
                 :title="t('msg.buildDiffReviewTitle')"
@@ -2185,25 +2604,181 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </div>
-          <div class="mf-build-diff-files">
-            <span
-              v-for="f in msg.buildDiffSummary.files"
+
+          <div
+            v-if="(activeBuildDiff(msg)!.outOfScopeCount ?? 0) > 0"
+            class="mf-build-diff-alert danger"
+          >
+            {{
+              t("msg.buildDiffOutOfScopeAlert", {
+                count: activeBuildDiff(msg)!.outOfScopeCount ?? 0,
+              })
+            }}
+          </div>
+
+          <div
+            v-if="
+              activeBuildDiff(msg)!.beforeBranch &&
+              activeBuildDiff(msg)!.branch &&
+              activeBuildDiff(msg)!.beforeBranch !== activeBuildDiff(msg)!.branch
+            "
+            class="mf-build-diff-alert warn"
+          >
+            {{
+              t("msg.buildDiffBranchChangeBanner", {
+                before: activeBuildDiff(msg)!.beforeBranch || "",
+                after: activeBuildDiff(msg)!.branch,
+              })
+            }}
+          </div>
+
+          <div
+            v-if="
+              activeBuildDiff(msg)!.beforeHeadOid !== undefined &&
+              activeBuildDiff(msg)!.afterHeadOid !== undefined &&
+              activeBuildDiff(msg)!.beforeHeadOid !== activeBuildDiff(msg)!.afterHeadOid
+            "
+            class="mf-build-diff-alert warn"
+          >
+            {{
+              t("msg.buildDiffHeadChangeBanner", {
+                before: formatShortOid(activeBuildDiff(msg)!.beforeHeadOid),
+                after: formatShortOid(activeBuildDiff(msg)!.afterHeadOid),
+              })
+            }}
+          </div>
+
+          <div
+            v-if="
+              activeBuildDiff(msg)!.uncertainReasons &&
+              activeBuildDiff(msg)!.uncertainReasons!.length > 0
+            "
+            class="mf-build-diff-alert warn"
+          >
+            {{
+              t("msg.buildDiffUncertainBanner", {
+                reasons: formatUncertainReasons(activeBuildDiff(msg)!.uncertainReasons),
+              })
+            }}
+          </div>
+
+          <div
+            v-if="
+              activeBuildDiff(msg)!.outcome === 'no_net_change' &&
+              activeBuildDiff(msg)!.files.length === 0
+            "
+            class="mf-build-diff-audit-note"
+          >
+            {{ t("msg.buildDiffNoNetBody") }}
+          </div>
+
+          <div v-if="activeBuildDiff(msg)!.files.length > 0" class="mf-build-diff-files">
+            <label
+              v-for="f in activeBuildDiff(msg)!.files"
               :key="f.relPath"
               class="mf-build-diff-file-chip"
+              :class="{
+                'is-unchanged': f.category === 'preexisting_unchanged',
+                'is-out-of-scope': Boolean(f.outOfScope),
+              }"
               :title="f.relPath"
             >
-              {{ f.relPath }}
-            </span>
+              <input
+                type="checkbox"
+                :checked="isBuildDiffFileSelected(msg, f)"
+                @change="toggleBuildDiffFileSelected(msg, f)"
+              />
+              <span class="mf-build-diff-chip-path">{{ f.relPath }}</span>
+              <span
+                v-if="buildDiffCategoryLabel(f)"
+                class="mf-build-diff-badge"
+                :class="buildDiffCategoryClass(f)"
+              >
+                {{ buildDiffCategoryLabel(f) }}
+              </span>
+              <span
+                v-if="buildDiffScopeLabel(f)"
+                class="mf-build-diff-badge"
+              >
+                {{ buildDiffScopeLabel(f) }}
+              </span>
+              <span
+                v-if="f.outOfScope"
+                class="mf-build-diff-badge danger"
+              >
+                {{ t("msg.buildDiffOutOfScopeTag") }}
+              </span>
+              <span
+                v-if="f.mixedChange"
+                class="mf-build-diff-badge changed"
+              >
+                {{ t("msg.buildDiffMixedTag") }}
+              </span>
+            </label>
           </div>
-          <div v-if="isBuildDiffExpanded(msg.id)" class="mf-build-diff-body">
+
+          <div
+            v-if="
+              isBuildDiffExpanded(buildDiffStateKey(msg)) &&
+              activeBuildDiff(msg)!.files.length > 0
+            "
+            class="mf-build-diff-body"
+          >
             <div
-              v-for="f in msg.buildDiffSummary.files"
+              v-for="f in activeBuildDiff(msg)!.files"
               :key="`diff_${f.relPath}`"
               class="mf-build-diff-file-block"
             >
-              <div class="mf-build-diff-file-name">{{ f.relPath }}</div>
+              <div class="mf-build-diff-file-name">
+                <span>{{ f.relPath }}</span>
+                <span class="mf-build-diff-actions">
+                  <span
+                    v-if="buildDiffCategoryLabel(f)"
+                    class="mf-build-diff-badge"
+                    :class="buildDiffCategoryClass(f)"
+                  >
+                    {{ buildDiffCategoryLabel(f) }}
+                  </span>
+                  <span
+                    v-if="buildDiffScopeLabel(f, true)"
+                    class="mf-build-diff-badge"
+                  >
+                    {{ buildDiffScopeLabel(f, true) }}
+                  </span>
+                  <span
+                    v-if="f.outOfScope"
+                    class="mf-build-diff-badge danger"
+                  >
+                    {{ t("msg.buildDiffOutOfScopeTag") }}
+                  </span>
+                  <span
+                    v-if="f.mixedChange"
+                    class="mf-build-diff-badge changed"
+                  >
+                    {{ t("msg.buildDiffMixedTag") }}
+                  </span>
+                </span>
+              </div>
               <pre class="mf-build-diff-pre"><code>{{ f.content }}</code></pre>
             </div>
+          </div>
+
+          <div
+            v-if="activeBuildDiff(msg)!.filteredSensitiveCount > 0"
+            class="mf-build-diff-audit-note"
+          >
+            🛡
+            {{
+              t("msg.buildDiffFilteredSensitive", {
+                count: activeBuildDiff(msg)!.filteredSensitiveCount,
+              })
+            }}
+          </div>
+          <div
+            v-if="activeBuildDiff(msg)!.kind === 'snapshot_v2'"
+            class="mf-build-diff-audit-note"
+          >
+            {{ t("msg.buildDiffAuditNote") }}
           </div>
         </div>
 

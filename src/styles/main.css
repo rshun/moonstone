@@ -4796,6 +4796,114 @@ select {
   color: var(--text-primary);
 }
 
+/* --- GIT-01 Execution Snapshot Badges & UX-07 Prompt Variables --- */
+.mf-build-diff-alert {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+}
+
+.mf-build-diff-alert.danger {
+  border-color: color-mix(in srgb, #ef4444 45%, var(--border));
+  background: color-mix(in srgb, #ef4444 10%, var(--bg-surface));
+  color: var(--text-primary);
+}
+
+.mf-build-diff-alert.warn {
+  border-color: color-mix(in srgb, #f59e0b 45%, var(--border));
+  background: color-mix(in srgb, #f59e0b 10%, var(--bg-surface));
+  color: var(--text-primary);
+}
+
+.mf-build-diff-file-chip.is-unchanged {
+  opacity: 0.58;
+}
+
+.mf-build-diff-file-chip.is-out-of-scope {
+  border-color: color-mix(in srgb, #ef4444 55%, var(--border));
+}
+
+.mf-build-diff-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+}
+
+.mf-build-diff-badge.added {
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.mf-build-diff-badge.changed {
+  border-color: color-mix(in srgb, #f59e0b 40%, var(--border));
+  color: var(--text-primary);
+}
+
+.mf-build-diff-badge.danger {
+  border-color: color-mix(in srgb, #ef4444 50%, var(--border));
+  background: color-mix(in srgb, #ef4444 12%, transparent);
+  color: #ef4444;
+}
+
+.mf-build-diff-audit-note {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.mf-prompt-vars-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mf-prompt-var-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mf-prompt-var-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.mf-prompt-vars-preview {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
 .mf-settings-layout {
   display: flex;
   flex: 1;
@@ -6856,14 +6964,27 @@ select {
 }
 
 .mf-build-diff-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 11px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  padding: 2px 6px;
+  padding: 3px 7px;
   border-radius: 6px;
   background: var(--bg-panel);
   border: 1px solid var(--border);
   color: var(--text-secondary);
-  max-width: 260px;
+  max-width: 100%;
+  cursor: pointer;
+}
+
+.mf-build-diff-file-chip input[type="checkbox"] {
+  margin: 0;
+  cursor: pointer;
+}
+
+.mf-build-diff-chip-path {
+  max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -6886,6 +7007,11 @@ select {
 }
 
 .mf-build-diff-file-name {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
   font-size: 11px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   padding: 4px 8px;
