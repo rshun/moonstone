@@ -1,4 +1,4 @@
-import { msgText, ProjectFileMissing, diagnostic } from "../i18n/messages.ts";
+import { msgText, ProjectFileMissing } from "../i18n/messages.ts";
 import { defineStore } from "pinia";
 import { computed, reactive, ref, shallowRef } from "vue";
 import {
@@ -118,7 +118,6 @@ import {
   createWriteLockCoordinator,
   describeDispatchRecipient,
   evaluateChannelWriteScope,
-  evaluateTargetContextSync,
   findRegenerateTriggerUserMessage,
   isBotBusyInChat,
   isChatTargetStillAlive,
@@ -130,26 +129,34 @@ import {
   reorderById,
   resolveChatGroupId,
   resolveLiveDispatchableBot,
-  selectContextSyncBots,
-  takeLocalTrigger,
-  waitForLocalTurn,
   tryReserveSequentialQueue,
   validateChatDispatchTarget,
   validateOpenCodeBuildContext,
   type SequentialQueueEntry,
 } from "@/services/workspace";
 import {
-  isLocalInstanceAlreadyAdded,
   shouldAutoOpenOnboarding,
 } from "@/services/onboarding";
+import {
+  applyRemoteModelsRefresh,
+  buildApiProfileForEngineModel,
+  CLI_DEFAULT_MODEL_KEY,
+  createCustomCompatibleEngine,
+  enableEngineSubModel,
+  ensureAndMigrateEngines,
+  findBotForEngineModel,
+  isSharedSecretReferenced,
+  listOwnedPrivateProjects,
+  replaceEngineSubModel,
+  syncBotsWithEngine,
+} from "@/services/engines";
 import { currentLocale, setLocale, t } from "@/i18n";
 import {
   cancelApiChat,
   checkApiProfile,
   deleteApiSecret,
-  loadLocalBotToken,
+  listApiModels,
   requestApiChat,
-  saveApiSecret,
 } from "@/utils/nativeBridge";
 import type {
   ActiveChatTarget,
@@ -162,27 +169,21 @@ import type {
   AttachmentMeta,
   BotConfig,
   BuildDiffSummary,
-  BotMetaResponse,
   BotRuntimeState,
-  BotUpgradeCheckInfo,
-  BotUpgradeRunInfo,
-  BotUpgradeTarget,
   ChatMessage,
   ChatOutlineNode,
   ColorPalette,
-  ConnectionStatus,
   ContextBudgetPreset,
   CustomPromptPreset,
   DefaultGroupConfig,
-  DesktopEventEnvelope,
   DetectedExtensionPaths,
   DiscoveredAiProject,
-  DiscoveredLocalBot,
+  EngineProviderConfig,
+  EngineTabCategory,
   ExportIntegritySummary,
   ExtensionsConfig,
   GitExecutionSnapshot,
   InlineButton,
-  LedgerChannel,
   LocalProjectPathBinding,
   McpProbeResult,
   McpServerSummary,
@@ -217,7 +218,6 @@ import type {
 } from "@/types/workbench";
 import {
   createId,
-  createIdempotencyKey,
   dmChatId,
   requirementChatId,
 } from "@/utils/id";
@@ -232,13 +232,11 @@ import {
   deleteSyncPassphraseNative,
   detectCommonExtensionPathsNative,
   discoverLocalAiProjects,
-  discoverLocalBots,
   downloadAndInstallAppUpdateNative,
   ensureNativeNotificationPermission,
   exportJsonDocument,
   exportMarkdownDocument,
   getAppVersionNative,
-  getBotCursor,
   getExtensionsConfigNative,
   getGitBranchNative,
   getGitContextNative,
@@ -259,7 +257,6 @@ import {
   loadSyncJournal,
   locateChatMessageWindow,
   ackSyncJournal,
-  openAttachmentNative,
   openExtensionPathNative,
   readAgentsMdNative,
   openExternalUrlNative,
@@ -270,35 +267,23 @@ import {
   probeMcpServerNative,
   queryChatMessagesPage,
   readCompleteChatMessages,
-  readLocalBotLog,
   readProjectFileNative,
   readSkillNative,
-  recordBotUsageNative,
   releaseProjectWriteLock,
   saveExtensionsConfigNative,
   saveSyncPassphraseNative,
   saveWorkbenchState,
   sendNativeNotification,
-  setBotCursor,
   setNativeLanguage,
   setCloseToTrayNative,
   setGlobalShortcutNative,
-  setLocalBotAutostart,
   setWebviewZoomNative,
   setWindowTitleNative,
-  startLocalBot,
   syncAppendDeviceOpsNative,
   syncMatchLocalReposNative,
   syncPullRemoteChangesNative,
   syncWriteDeviceStateNative,
 } from "@/utils/nativeBridge";
-import {
-  BotConnection,
-  checkBotUpgrade,
-  restartBot,
-  runBotUpgrade,
-  shutdownBot,
-} from "@/services/botClient";
 import { exportHtmlToPdf } from "@/utils/exportPdf";
 import { renderMarkdown } from "@/utils/markdown";
 import {
@@ -316,60 +301,6 @@ import {
   sortAndDedupeMessages,
   type ChatWindowState,
 } from "@/services/messageHistory";
-
-function isPlaceholderToken(token: string): boolean {
-  const t = (token || "").trim();
-  return !t || /^your_[a-z0-9_]+_here$/i.test(t);
-}
-
-function normalizeLedgerBotEngine(raw?: string): "opencode" | "grok" | "antigravity" | null {
-  const norm = (raw || "").trim().toLowerCase();
-  if (norm === "opencode") return "opencode";
-  if (norm === "grok") return "grok";
-  if (norm === "antigravity" || norm === "agy") return "antigravity";
-  return null;
-}
-
-function resolveLedgerChannel(raw: unknown): LedgerChannel {
-  if (
-    raw === "direct_api" ||
-    raw === "subscription" ||
-    raw === "litellm" ||
-    raw === "unknown"
-  ) {
-    return raw;
-  }
-  return "subscription";
-}
-
-function maybeRecordBotUsage(
-  botId: string,
-  bot: BotConfig | undefined,
-  rt: BotRuntimeState,
-  ev: DesktopEventEnvelope,
-  msg: ChatMessage,
-): void {
-  if (msg.senderType !== "bot" || !(ev.seq_id > 0)) return;
-  const provider = normalizeLedgerBotEngine(bot?.engine || rt.engine);
-  if (!provider) return;
-  const p = ev.payload || {};
-  const rawModel = typeof p.model === "string" ? p.model.trim() : "";
-  const model = rawModel && rawModel !== "CLI 默认模型" ? rawModel : "unknown";
-  const rawUsage = p.usage;
-  const usage =
-    rawUsage && typeof rawUsage === "object" && !Array.isArray(rawUsage)
-      ? (rawUsage as Record<string, unknown>)
-      : null;
-  void recordBotUsageNative({
-    eventId: `bot:${botId}:seq:${ev.seq_id}`,
-    endedAt: ev.created_at || new Date().toISOString(),
-    channel: resolveLedgerChannel(p.channel),
-    provider,
-    model,
-    usage,
-    requests: 1,
-  }).catch(() => {});
-}
 
 /**
  * Detects backend CLI replies indicating a cached session UUID does not exist remotely/locally
@@ -393,35 +324,6 @@ function attachStaleSessionRecoveryButton(msg: ChatMessage): void {
     { label: msgText("resetExpiredSessionNew"), command: "/new", style: "primary" },
   ];
   msg.buttons = msg.buttons && msg.buttons.length > 0 ? [...msg.buttons, resetRow] : [resetRow];
-}
-
-function defaultAppearanceForEngine(
-  engine: string,
-  fallbackIndex = 0,
-): { avatar: string; color: string } {
-  const norm = (engine || "").trim().toLowerCase();
-  switch (norm) {
-    case "codex":
-      return { avatar: "⚡", color: "#10a37f" };
-    case "antigravity":
-    case "agy":
-      return { avatar: "🚀", color: "#3b82f6" };
-    case "opencode":
-      return { avatar: "🧩", color: "#8b5cf6" };
-    case "grok":
-      return { avatar: "🌌", color: "#f59e0b" };
-    case "claude":
-      return { avatar: "✴️", color: "#d97757" };
-    default: {
-      const palette = [
-        { avatar: "🤖", color: "#4f8cff" },
-        { avatar: "🛠️", color: "#0ea5e9" },
-        { avatar: "🧠", color: "#6366f1" },
-        { avatar: "🛰️", color: "#14b8a6" },
-      ];
-      return palette[fallbackIndex % palette.length];
-    }
-  }
 }
 
 function createInitialState(): PersistedWorkbenchState {
@@ -499,7 +401,15 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       ? window.matchMedia("(prefers-color-scheme: dark)").matches
       : false,
   );
+  const engineProviders = ref<EngineProviderConfig[]>([]);
+  const settingsOpenRequest = ref<{ tab: string; seq: number } | null>(null);
   const bots = ref<BotConfig[]>([]);
+  const sidebarBots = computed<BotConfig[]>(() =>
+    bots.value.filter((b) => Boolean(b.api) && b.enabled && b.inSidebar !== false),
+  );
+  const enabledModels = computed<BotConfig[]>(() =>
+    bots.value.filter((b) => Boolean(b.api) && b.enabled),
+  );
   const botRuntime = reactive<Record<string, BotRuntimeState>>({});
   const groups = ref<DefaultGroupConfig[]>([
     {
@@ -549,7 +459,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.2.3");
+  const appVersion = ref<string>("1.2.4");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -723,7 +633,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const loadingExtensions = ref<boolean>(false);
 
   const pendingButtonKeys = reactive<Record<string, boolean>>({});
-  const seenBotSeqs = new Set<string>();
   const pendingLocalTriggerIds = new Map<string, string[]>();
   const writeLockCoordinator = createWriteLockCoordinator({
     acquireBackendLock: (projectId, requirementId, requirementTitle, force, opts) =>
@@ -744,46 +653,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     },
   });
 
-  function enqueueLocalTriggerId(botId: string, chatId: string, triggerMsgId: string): void {
-    const key = `${botId}:${chatId}`;
-    const arr = pendingLocalTriggerIds.get(key);
-    if (arr) arr.push(triggerMsgId);
-    else pendingLocalTriggerIds.set(key, [triggerMsgId]);
-  }
-
-  function consumeLocalTriggerId(
-    botId: string,
-    chatId: string,
-    explicitId?: string,
-  ): string | undefined {
-    const key = `${botId}:${chatId}`;
-    const arr = pendingLocalTriggerIds.get(key);
-    if (!arr) return explicitId;
-    const head = takeLocalTrigger(arr, explicitId);
-    if (arr.length === 0) pendingLocalTriggerIds.delete(key);
-    return head;
-  }
-
-  async function completeLocalTurn(botId: string, chatId: string, triggerId?: string): Promise<void> {
-    const turn = sequentialQueues.get(chatId)?.localTurn;
-    if (turn?.botId === botId && triggerId && turn.triggerId !== triggerId) return;
-    if (!pendingLocalTriggerIds.get(`${botId}:${chatId}`)?.length) {
-      writeLockCoordinator.clearLocalBotPending(chatId, botId);
-    }
-    if (turn?.botId === botId) turn.finish();
-    await maybeReleaseProjectLock(chatId);
-  }
-
-  function removeQueuedLocalTriggerId(botId: string, chatId: string, triggerMsgId: string): void {
-    const key = `${botId}:${chatId}`;
-    const arr = pendingLocalTriggerIds.get(key);
-    if (!arr) return;
-    const idx = arr.lastIndexOf(triggerMsgId);
-    if (idx >= 0) arr.splice(idx, 1);
-    if (arr.length === 0) pendingLocalTriggerIds.delete(key);
-  }
-
-  const connections = new Map<string, BotConnection>();
   let initialized = false;
   let toastTimer: number | null = null;
   let lastDesktopNotifyAt = 0;
@@ -1055,41 +924,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     return null;
   });
 
-  const syncedLocalTokenMap = new Map<string, string>();
-
-  function buildLocalTokenSecretId(botId: string): string {
-    const clean = botId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48) || createId("bot");
-    return `local_tok_${clean}`;
-  }
-
-  async function syncLocalBotSecrets(): Promise<void> {
-    if (!isTauriRuntime()) return;
-    for (const bot of bots.value) {
-      if (bot.api) continue;
-      if (bot.token && !isPlaceholderToken(bot.token)) {
-        if (!bot.tokenSecretId || !bot.tokenSecretId.startsWith("local_tok_")) {
-          bot.tokenSecretId = buildLocalTokenSecretId(bot.id);
-        }
-        if (syncedLocalTokenMap.get(bot.tokenSecretId) !== bot.token) {
-          try {
-            await saveApiSecret(bot.tokenSecretId, bot.token);
-            syncedLocalTokenMap.set(bot.tokenSecretId, bot.token);
-          } catch {
-            // Fall back cleanly if platform storage is unavailable
-          }
-        }
-      }
-    }
-  }
-
   async function saveState(): Promise<void> {
-    await syncLocalBotSecrets();
-    const tauri = isTauriRuntime();
-    const snapshotBots = bots.value.map((b) =>
-      tauri && !b.api && b.tokenSecretId && syncedLocalTokenMap.has(b.tokenSecretId)
-        ? { ...b, token: "" }
-        : b,
-    );
     const snapshot: PersistedWorkbenchState = {
       locale: uiLocale.value,
       themeMode: themeMode.value,
@@ -1134,7 +969,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       deletedRequirementTombstones: { ...deletedRequirementTombstones },
       deletedMessageTombstones: { ...deletedMessageTombstones },
       turnAdoptionsByChat: JSON.parse(JSON.stringify(turnAdoptionsByChat)),
-      bots: snapshotBots,
+      engineProviders: JSON.parse(JSON.stringify(engineProviders.value)),
+      bots: JSON.parse(JSON.stringify(bots.value)),
       group: groups.value[0] || group.value,
       groups: JSON.parse(JSON.stringify(groups.value)),
       projects: projects.value,
@@ -1418,7 +1254,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void listenWindowMetricsChanged(scheduleWindowMetricsSync);
     }
 
-    bots.value = loaded.bots;
+    const engineMigration = ensureAndMigrateEngines(loaded.engineProviders, loaded.bots);
+    engineProviders.value = engineMigration.engines;
+    bots.value = engineMigration.bots;
     onboardingCompleted.value =
       loaded.onboardingCompleted === true || bots.value.length > 0;
     if (
@@ -1428,28 +1266,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       })
     ) {
       onboardingModalOpen.value = true;
-    }
-    if (isTauriRuntime()) {
-      let migratedPlainToken = false;
-      for (const bot of bots.value) {
-        if (bot.api) continue;
-        if (bot.tokenSecretId && bot.tokenSecretId.startsWith("local_tok_")) {
-          try {
-            const loadedToken = await loadLocalBotToken(bot.tokenSecretId);
-            if (loadedToken) {
-              bot.token = loadedToken;
-              syncedLocalTokenMap.set(bot.tokenSecretId, loadedToken);
-            }
-          } catch {
-            // Keep existing fallback token if secret missing
-          }
-        } else if (bot.token && !isPlaceholderToken(bot.token)) {
-          migratedPlainToken = true;
-        }
-      }
-      if (migratedPlainToken) {
-        await saveState();
-      }
     }
     const normProjects = loaded.projects.map((p) => ({
       ...p,
@@ -1505,11 +1321,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         cleanedStaleTombstones = true;
       }
     }
-    if (cleanedStaleTombstones) {
+    if (cleanedStaleTombstones || engineMigration.migrated) {
       await saveState();
     }
     Object.assign(unreadByChat, loaded.unreadByChat || {});
-    activeTarget.value = loaded.activeTarget;
+    const loadedTarget = loaded.activeTarget;
+    if (
+      loadedTarget?.kind === "dm" &&
+      !bots.value.some((b) => b.id === loadedTarget.botId)
+    ) {
+      activeTarget.value = null;
+    } else {
+      activeTarget.value = loadedTarget;
+    }
 
     // UX-11: Restore chat-isolated drafts, merging SQLite state with emergency crash-recovery mirror
     for (const k of Object.keys(chatDraftsByChat)) {
@@ -1525,10 +1349,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     Object.assign(chatDraftsByChat, mergedDrafts);
     writeEmergencyDraftsMirror(chatDraftsByChat);
 
-    // Load persisted seq_id watermarks before opening WebSocket connections
     for (const bot of bots.value) {
-      const rt = ensureRuntime(bot.id);
-      rt.lastSeqId = await getBotCursor(bot.id);
+      ensureRuntime(bot.id);
     }
 
     // Load persisted messages for current chat
@@ -1542,7 +1364,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       projectLocks[l.project_id] = l;
     }
 
-    // Start connections for all configured bots
+    // Check status for all configured models
     for (const bot of bots.value) {
       ensureBotConnection(bot);
     }
@@ -1583,7 +1405,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void refreshSyncPassphraseStatus();
     }
     rescheduleSyncPollTimer();
-    void getAppVersionNative("1.2.3").then((ver) => {
+    void getAppVersionNative("1.2.4").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1619,76 +1441,22 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
   }
 
-  function ensureBotConnection(bot: BotConfig): BotConnection | undefined {
+  function ensureBotConnection(bot: BotConfig): void {
     if (bot.api) {
       void checkApiBot(bot);
       return;
     }
-    const existing = connections.get(bot.id);
-    if (existing) {
-      existing.updateConfig(bot);
-      return existing;
-    }
-    ensureRuntime(bot.id);
-    const conn = new BotConnection(bot, {
-      onStatusChange: (botId: string, status: ConnectionStatus, error?: string) => {
-        const rt = ensureRuntime(botId);
-        rt.status = status;
-        rt.lastError = error ? diagnostic(error) : undefined;
-        if (status === "online") {
-          if (typeof activeTarget !== "undefined" && activeTarget.value?.kind === "requirement") {
-            void syncRequirementContext(activeTarget.value.requirementId, [botId]);
-          }
-          if (requirements.value.some((r) => writeLockCoordinator.hasRunningLocalTask(r.chatId, botId))) {
-            void connections.get(botId)?.catchUpHttp(rt.lastSeqId ?? 0)?.catch?.(() => {});
-          }
-        } else if (status === "offline" || status === "error") {
-          // A dropped event stream says nothing about the remote write outcome.
-          for (const prog of Object.values(progressByKey)) {
-            if (prog.botId === botId && prog.source === "local") {
-              prog.text = msgText("disconnectedWaitingForTaskStatus");
-            }
-          }
-          if (requirements.value.some((r) => writeLockCoordinator.hasRunningLocalTask(r.chatId, botId))) {
-            showToast(msgText("disconnectedTheProjectWriteLockRemainsActive"), 6000);
-          }
-        }
-      },
-      onMeta: (botId: string, meta: BotMetaResponse, latencyMs: number) => {
-        const rt = ensureRuntime(botId);
-        rt.agentId = meta.agent_id;
-        rt.displayName = meta.display_name;
-        rt.botHandle = meta.bot_handle;
-        rt.engine = meta.engine;
-        rt.version = meta.version;
-        rt.groupBusEnabled = meta.group_bus_enabled;
-        if (latencyMs > 0) rt.latencyMs = latencyMs;
-      },
-      onEvent: (botId: string, ev: DesktopEventEnvelope) => {
-        void handleBotEvent(botId, ev);
-      },
-      getLastSeq: (botId: string) => ensureRuntime(botId).lastSeqId,
-    });
-    connections.set(bot.id, conn);
-    if (bot.enabled) {
-      conn.connect();
-    }
-    return conn;
+    const rt = ensureRuntime(bot.id);
+    rt.status = "offline";
   }
 
   async function syncAllConnections(): Promise<void> {
     await Promise.all(bots.value.filter((bot) => bot.api).map(checkApiBot));
-    for (const conn of connections.values()) {
-      await conn.syncNow();
-    }
   }
 
   function decorateLoadedMessages(rows: ChatMessage[]): void {
     for (const m of rows) {
       attachStaleSessionRecoveryButton(m);
-      if (m.botId && m.seqId) {
-        seenBotSeqs.add(`${m.botId}:${m.seqId}`);
-      }
     }
   }
 
@@ -2455,204 +2223,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function resetActiveDmSession(): Promise<void> {
     const target = activeTarget.value;
     if (!target || !isPrivate.value) return;
-    await sendChatMessage("/new");
-  }
-
-  async function handleBotEvent(botId: string, ev: DesktopEventEnvelope): Promise<void> {
-    const rt = ensureRuntime(botId);
-    const dedupKey = `${botId}:${ev.seq_id}`;
-    if (ev.seq_id > 0 && seenBotSeqs.has(dedupKey)) {
-      return;
-    }
-    if (ev.seq_id > 0) {
-      seenBotSeqs.add(dedupKey);
-      if (ev.seq_id > rt.lastSeqId) {
-        rt.lastSeqId = ev.seq_id;
-        void setBotCursor(botId, ev.seq_id);
-      }
-    }
-
-    const bot = bots.value.find((b) => b.id === botId);
-    const p = ev.payload || {};
-    const chatId = ev.chat_id || String(p.chat_id || "");
-    if (!chatId) return;
-    if (!isChatTargetStillAlive({ chatId, requirements: requirements.value, bots: bots.value })) {
-      return;
-    }
-
-    const senderName = String(p.display_name || bot?.name || botId);
-    const explicitTrigger = String(p.trigger_message_id || p.reply_to || "").trim() || undefined;
-
-    switch (ev.type) {
-      case "progress_start": {
-        const progressId = String(p.progress_id || createId("prog"));
-        cancelPhaseByChat[chatId] = "idle";
-        progressByKey[`${botId}:${progressId}`] = {
-          source: "local",
-          progressId,
-          chatId,
-          botId,
-          displayName: senderName,
-          text: String(p.text || msgText("processing")),
-          startedAt: Date.now(),
-          updatedAt: Date.now(),
-          cancelPhase: "idle",
-        };
-        break;
-      }
-      case "progress_update": {
-        const progressId = String(p.progress_id || "");
-        const key = `${botId}:${progressId}`;
-        const cur = progressByKey[key];
-        if (cur) {
-          cur.text = String(p.text || cur.text);
-          cur.updatedAt = Date.now();
-        } else {
-          progressByKey[key] = {
-            source: "local",
-            progressId,
-            chatId,
-            botId,
-            displayName: senderName,
-            text: String(p.text || msgText("working")),
-            startedAt: Date.now(),
-            updatedAt: Date.now(),
-            cancelPhase: "idle",
-          };
-        }
-        break;
-      }
-      case "progress_finish": {
-        const progressId = String(p.progress_id || "");
-        delete progressByKey[`${botId}:${progressId}`];
-        cancelPhaseByChat[chatId] = "idle";
-        const triggerId = consumeLocalTriggerId(botId, chatId, explicitTrigger);
-        const msg: ChatMessage = {
-          id: String(p.message_id || `${botId}_seq_${ev.seq_id}`),
-          chatId,
-          botId,
-          seqId: ev.seq_id,
-          senderType: "bot",
-          senderName,
-          senderAvatar: bot?.avatar || "🤖",
-          senderColor: bot?.color || "#4f8cff",
-          text: String(p.text || ""),
-          ...(triggerId ? { triggerMessageId: triggerId } : {}),
-          createdAt: ev.created_at || new Date().toISOString(),
-        };
-        attachStaleSessionRecoveryButton(msg);
-        await appendAndPersistMessage(msg);
-        maybeRecordBotUsage(botId, bot, rt, ev, msg);
-        await completeLocalTurn(botId, chatId, triggerId);
-        notifyIfInactive(chatId, senderName, msg.text);
-        if (isMissingRemoteSessionReply(msg.text)) {
-          showToast(msgText("sessionExpiredUseTheResetButtonIn"));
-        }
-        break;
-      }
-      case "progress_delete": {
-        const progressId = String(p.progress_id || "");
-        delete progressByKey[`${botId}:${progressId}`];
-        const triggerId = consumeLocalTriggerId(botId, chatId, explicitTrigger);
-        await completeLocalTurn(botId, chatId, triggerId);
-        break;
-      }
-      case "cancel_status": {
-        const status = String(p.status || "cancelled");
-        if (status === "cancelling") {
-          cancelPhaseByChat[chatId] = "cancelling";
-          for (const prog of Object.values(progressByKey)) {
-            if (prog.chatId === chatId && prog.botId === botId) {
-              prog.cancelPhase = "cancelling";
-            }
-          }
-        } else if (status === "cancelled") {
-          cancelPhaseByChat[chatId] = "cancelled";
-          for (const [k, prog] of Object.entries(progressByKey)) {
-            if (prog.chatId === chatId && prog.botId === botId) {
-              delete progressByKey[k];
-            }
-          }
-          pendingLocalTriggerIds.delete(`${botId}:${chatId}`);
-          await completeLocalTurn(botId, chatId);
-          window.setTimeout(() => {
-            if (cancelPhaseByChat[chatId] === "cancelled") {
-              cancelPhaseByChat[chatId] = "idle";
-            }
-          }, 3000);
-        }
-        break;
-      }
-      case "message": {
-        const rawButtons = Array.isArray(p.buttons) ? (p.buttons as InlineButton[][]) : undefined;
-        // A side message during streaming is not the progress completion event.
-        const hasProgress = Object.values(progressByKey).some(
-          (p) => p.source === "local" && p.chatId === chatId && p.botId === botId,
-        );
-        const triggerId = hasProgress ? explicitTrigger : consumeLocalTriggerId(botId, chatId, explicitTrigger);
-        const msg: ChatMessage = {
-          id: String(p.message_id || `${botId}_seq_${ev.seq_id}`),
-          chatId,
-          botId,
-          seqId: ev.seq_id,
-          senderType: "bot",
-          senderName,
-          senderAvatar: bot?.avatar || "🤖",
-          senderColor: bot?.color || "#4f8cff",
-          text: String(p.text || ""),
-          ...(triggerId ? { triggerMessageId: triggerId } : {}),
-          buttons: rawButtons,
-          createdAt: ev.created_at || new Date().toISOString(),
-        };
-        attachStaleSessionRecoveryButton(msg);
-        await appendAndPersistMessage(msg);
-        maybeRecordBotUsage(botId, bot, rt, ev, msg);
-        if (!hasProgress) await completeLocalTurn(botId, chatId, triggerId);
-        notifyIfInactive(chatId, senderName, msg.text);
-        if (isMissingRemoteSessionReply(msg.text)) {
-          showToast(msgText("sessionExpiredUseTheResetButtonIn"));
-        }
-        break;
-      }
-      case "file": {
-        const att = p.attachment as AttachmentMeta | undefined;
-        if (att) {
-          att.botId = botId;
-        }
-        const msg: ChatMessage = {
-          id: String(p.message_id || `${botId}_file_${ev.seq_id}`),
-          chatId,
-          botId,
-          seqId: ev.seq_id,
-          senderType: "bot",
-          senderName,
-          senderAvatar: bot?.avatar || "🤖",
-          senderColor: bot?.color || "#4f8cff",
-          text: String(p.caption || ""),
-          attachments: att ? [att] : undefined,
-          createdAt: ev.created_at || new Date().toISOString(),
-        };
-        await appendAndPersistMessage(msg);
-        notifyIfInactive(chatId, senderName, att ? msgText("file", att.name) : msgText("sentAFile"));
-        break;
-      }
-      case "reaction": {
-        const targetMsgId = String(p.message_id || "");
-        const emoji = String(p.emoji || "");
-        const list = messagesByChat[chatId] || [];
-        const found = list.find((m) => m.id === targetMsgId);
-        if (found && emoji) {
-          if (!found.reactions) found.reactions = [];
-          if (!found.reactions.some((r) => r.botId === botId && r.emoji === emoji)) {
-            found.reactions.push({ emoji, botId });
-            await persistMessage(found);
-          }
-        }
-        break;
-      }
-      default:
-        break;
-    }
+    await insertContextDivider(target.chatId);
   }
 
   function notifyIfInactive(chatId: string, senderName: string, body: string): void {
@@ -2775,7 +2346,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
   }
 
-  function abortChatExecution(chatId: string, groupIdForCancel?: string): void {
+  function abortChatExecution(chatId: string, _groupIdForCancel?: string): void {
     if (!chatId) return;
     const queue = sequentialQueues.get(chatId);
     if (queue) {
@@ -2800,22 +2371,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     for (const key of Array.from(pendingLocalTriggerIds.keys())) {
       if (key.endsWith(suffix)) {
         pendingLocalTriggerIds.delete(key);
-      }
-    }
-    const isPrivateScope = groupIdForCancel
-      ? groupIdForCancel.startsWith("dm:")
-      : (chatId.startsWith("dm:") && !chatId.startsWith("grp:"));
-    const scopeGroupId = groupIdForCancel ?? resolveGroupIdForChat(chatId);
-    const cancelTargets = isPrivateScope
-      ? bots.value.filter((b) => !b.api && chatId.startsWith(dmChatId(b.id)))
-      : bots.value.filter((b) => {
-          if (b.api) return false;
-          const grp = groups.value.find((g) => g.id === scopeGroupId);
-          return grp ? grp.botIds.includes(b.id) : false;
-        });
-    for (const b of cancelTargets) {
-      if (ensureRuntime(b.id).status === "online") {
-        void connections.get(b.id)?.cancelChat(chatId, !isPrivateScope).catch(() => {});
       }
     }
   }
@@ -2895,7 +2450,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     const enabledSkills = skills.value.filter((s) => s.enabled);
     const skillSystemSection = buildSkillSystemSection({
-      autoIndexSkills: extensionsConfig.value.autoInjectSkillIndex ? enabledSkills : [],
+      autoIndexSkills:
+        extensionsConfig.value.autoInjectSkillIndex && !isDirect(pickedBot.api.provider)
+          ? enabledSkills
+          : [],
       activeSkills: [],
     });
     const combinedSystemPrompt = [chatPrompt, skillSystemSection].filter(Boolean).join("\n\n");
@@ -2942,7 +2500,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       isChatProjectBackgroundEnabled(cid) && proj?.background?.trim() ? proj.background.trim() : "";
     const enabledSkills = skills.value.filter((s) => s.enabled);
     const skillSystemSection = buildSkillSystemSection({
-      autoIndexSkills: extensionsConfig.value.autoInjectSkillIndex ? enabledSkills : [],
+      autoIndexSkills:
+        extensionsConfig.value.autoInjectSkillIndex && !isDirect(pickedBot.api.provider)
+          ? enabledSkills
+          : [],
       activeSkills: [],
     });
     const combinedSystemPrompt = [chatPrompt, skillSystemSection].filter(Boolean).join("\n\n");
@@ -3587,8 +3148,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const projectBackground =
       isChatProjectBackgroundEnabled(chatId) && proj?.background?.trim() ? proj.background.trim() : "";
 
-    const enabledSkills = extensionsConfig.value.autoInjectSkillIndex
-      ? skills.value.filter((s) => s.enabled).map((item) => ({ ...item })) : [];
+    const enabledSkills =
+      extensionsConfig.value.autoInjectSkillIndex && !isDirect(bot.api.provider)
+        ? skills.value.filter((s) => s.enabled).map((item) => ({ ...item }))
+        : [];
     const shareGroupContext = isGroupContextShared(chatId);
     const peerPolicy = opts?.overridePeerPolicy ?? getEffectivePeerReplyPolicy(chatId);
     const budgetPreset = contextBudgetPreset.value;
@@ -4102,12 +3665,28 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       notifyIfInactive(chatId, bot.name, result.content);
     } catch (err) {
       if (apiPending.get(key) === requestId) {
-        const detail =
+        let detail =
           typeof err === "string" && err.trim()
             ? err.trim()
             : err instanceof Error && err.message.trim()
               ? err.message.trim()
               : msgText("modelRequestFailed");
+        const lowerErr = detail.toLowerCase();
+        if (
+          lowerErr.includes("model_not_found") ||
+          lowerErr.includes("model not found") ||
+          (lowerErr.includes("model") &&
+            (lowerErr.includes("does not exist") ||
+              lowerErr.includes("invalid model") ||
+              lowerErr.includes("404")))
+        ) {
+          const bIdx = bots.value.findIndex((b) => b.id === bot.id);
+          if (bIdx >= 0 && !bots.value[bIdx].remoteMissing) {
+            bots.value[bIdx] = { ...bots.value[bIdx], remoteMissing: true };
+            void saveState();
+          }
+          detail = `${detail} (${t("engines.errModelDeprecatedHint")})`;
+        }
         if (opts?.onFailure) {
           opts.onFailure(detail);
         } else {
@@ -4218,7 +3797,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         : undefined;
     const explicitSet = explicitOrderIds ? new Set(explicitOrderIds) : null;
 
-    const mentions = extractMentions(text);
     const apiBots = explicitOrderIds
       ? resolveOrderedTargetBots(
           targetBots.filter((b): b is BotConfig & { api: ApiProfile } => Boolean(b.api)),
@@ -4227,20 +3805,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       : targetBots.filter(
           (b) => b.api && (privateChat || mentionsApi(text, b.api.handle)),
         );
-    const localBots = explicitOrderIds
-      ? resolveOrderedTargetBots(
-          targetBots.filter((b) => !b.api && ensureRuntime(b.id).status === "online"),
-          explicitOrderIds,
-        )
-      : targetBots.filter(
-          (b) =>
-            !b.api &&
-            ensureRuntime(b.id).status === "online" &&
-            (!apiBots.length || mentions.includes((ensureRuntime(b.id).botHandle || b.name).toLowerCase())),
-        );
+    const localBots: BotConfig[] = [];
     const onlineBots = explicitOrderIds
-      ? resolveOrderedTargetBots([...localBots, ...apiBots], explicitOrderIds)
-      : [...localBots, ...apiBots];
+      ? resolveOrderedTargetBots([...apiBots], explicitOrderIds)
+      : [...apiBots];
 
     if (explicitOrderIds?.some((id) => !onlineBots.some((bot) => bot.id === id))) {
       const missing = targetBots.filter((bot) => explicitSet?.has(bot.id) && !onlineBots.includes(bot));
@@ -4668,7 +4236,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
       // Project-level write lock check for concurrent requirements in the same project
       let sendLockGuard: { release: () => Promise<void> } | null = null;
-      let localNeedsLock = false;
       if (target.kind === "requirement") {
         const proj = activeProject.value;
         const req = activeRequirement.value;
@@ -4685,31 +4252,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           showToast(msgText("topicAndProjectDoNotMatchSelect"));
           return false;
         }
-        if (localBots.length) {
-          const busyBot = localBots.find((bot) =>
-            writeLockCoordinator.hasRunningLocalTask(target.chatId, bot.id),
-          );
-          if (proj.writeDirs.length && busyBot) {
-            showToast(msgText("waitForToFinishBeforeSending", busyBot.name));
-            return false;
-          }
-          const syncRes = await syncRequirementContextDetailed(
-            target.requirementId,
-            localBots.map((b) => b.id),
-          );
-          if (!syncRes.ok) {
-            const failedHint =
-              syncRes.failedBotNames.length > 0 ? ` (${syncRes.failedBotNames.join(", ")})` : "";
-            showToast(
-              msgText("projectContextSyncFailedCheckTheBot", failedHint),
-              4500,
-            );
-            return false;
-          }
-        }
-        localNeedsLock = localBots.length > 0 && proj.writeDirs.length > 0;
         const openCodeNeedsLock = openCodeBuildBots.length > 0;
-        if (localNeedsLock || openCodeNeedsLock) {
+        if (openCodeNeedsLock) {
           const acquiredGuard = await acquireManagedWriteLock(proj, req, forceLockOverride, true);
           if (!acquiredGuard.ok) {
             return false;
@@ -4736,44 +4280,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         replyDraft.value = null;
       }
 
-      // Upload staged files per local agent-bot & persist user message; roll back acquired write lock on failure
-      const attachmentsByBot = new Map<string, string[]>();
-      let displayAttachments: AttachmentMeta[] | undefined =
+      const displayAttachments: AttachmentMeta[] | undefined =
         apiImageCards.length > 0 ? [...apiImageCards] : undefined;
-      const effectiveMentions = explicitSet
-        ? Array.from(
-            new Set([
-              ...mentions,
-              ...localBots.map((b) => (ensureRuntime(b.id).botHandle || b.name).toLowerCase()),
-            ]),
-          )
-        : mentions;
       let localMsg: ChatMessage;
 
       try {
-        if (stagedFiles.length > 0 && localBots.length > 0) {
-          for (const bot of localBots) {
-            const conn = connections.get(bot.id);
-            if (!conn) continue;
-            const botExclAtts = new Set(
-              activeDispatchBundle?.byBotId[bot.id]?.exclusions.excludedAttachmentIds ?? [],
-            );
-            const ids: string[] = [];
-            const metas: AttachmentMeta[] = [];
-            for (let fIdx = 0; fIdx < stagedFiles.length; fIdx += 1) {
-              const f = stagedFiles[fIdx];
-              if (botExclAtts.has(`staged:${fIdx}:${f.name}`)) continue;
-              const meta = await conn.uploadAttachment(f);
-              ids.push(meta.attachment_id);
-              metas.push(meta);
-            }
-            attachmentsByBot.set(bot.id, ids);
-            if (!displayAttachments && metas.length > 0) {
-              displayAttachments = metas;
-            }
-          }
-        }
-
         const combinedText = [text, ...apiTextBlocks].filter(Boolean).join("\n\n");
         localMsg = {
           id: messageId,
@@ -4876,66 +4387,24 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         }
 
         const dispatchBot = async (bot: BotConfig) => {
-          if (bot.api) {
-            const prepared = snapshots.get(bot.id);
-            if (!prepared) throw new Error(msgText("targetTypeChanged"));
-            const queuedBot = queuedBots.get(bot.id);
-            if (!queuedBot?.api || queuedBot.api.provider !== bot.api.provider ||
-                queuedBot.api.directMode !== bot.api.directMode || queuedBot.api.baseUrl !== bot.api.baseUrl) {
-              throw new Error(msgText("modelConnectionOrWriteModeChangedSend"));
-            }
-            await runApiTurn(queuedBot, target.chatId, {
-              ...turnOptions,
-              frozenSnapshot: activeDispatchBundle?.byBotId[bot.id],
-              prepared,
-              queue: queueState,
-              onFailure: (reason) => {
-                failures.set(bot.id, reason);
-                reportFailures();
-              },
-            });
-            return;
+          if (!bot.api) throw new Error(msgText("targetTypeChanged"));
+          const prepared = snapshots.get(bot.id);
+          if (!prepared) throw new Error(msgText("targetTypeChanged"));
+          const queuedBot = queuedBots.get(bot.id);
+          if (!queuedBot?.api || queuedBot.api.provider !== bot.api.provider ||
+              queuedBot.api.directMode !== bot.api.directMode || queuedBot.api.baseUrl !== bot.api.baseUrl) {
+            throw new Error(msgText("modelConnectionOrWriteModeChangedSend"));
           }
-          const conn = connections.get(bot.id);
-          if (!conn) throw new Error(msgText("botDisconnected"));
-          const rollback = localNeedsLock
-            ? writeLockCoordinator.markLocalBotPending(target.chatId, bot.id)
-            : undefined;
-          if (rollback === null) throw new Error(msgText("botIsBusyTryAgainLater"));
-          const done = waitForLocalTurn(queueState, bot.id, messageId);
-          enqueueLocalTriggerId(bot.id, target.chatId, messageId);
-          try {
-            const localExcludeQuote = Boolean(
-              activeDispatchBundle?.byBotId[bot.id]?.exclusions.excludeReplyQuote,
-            );
-            const receipt = await conn.sendMessage({
-              chat_id: target.chatId,
-              message_id: messageId,
-              idempotency_key: `send:${target.chatId}:${messageId}:${bot.id}`,
-              sender_name: msgText("you"),
-              is_group: !privateChat,
-              text,
-              reply_to_text: localExcludeQuote ? undefined : replyQuote?.excerpt,
-              mentions: effectiveMentions,
-              attachment_ids: attachmentsByBot.get(bot.id),
-            });
-            if (!receipt.accepted && !receipt.duplicate) throw new Error(msgText("botDidNotAcceptTheMessage"));
-          } catch (err) {
-            removeQueuedLocalTriggerId(bot.id, target.chatId, messageId);
-            rollback?.();
-            queueState.localTurn?.finish();
-            throw err;
-          }
-          const timer = window.setTimeout(() => {
-            queueState.cancelled = true;
-            queueState.localTurn?.finish();
-            showToast(msgText("queueStoppedDidNotSignalCompletionCheck", bot.name), 6000);
-          }, 10 * 60_000);
-          try {
-            await done;
-          } finally {
-            window.clearTimeout(timer);
-          }
+          await runApiTurn(queuedBot, target.chatId, {
+            ...turnOptions,
+            frozenSnapshot: activeDispatchBundle?.byBotId[bot.id],
+            prepared,
+            queue: queueState,
+            onFailure: (reason) => {
+              failures.set(bot.id, reason);
+              reportFailures();
+            },
+          });
         };
 
         const fixedTargetGroupId = privateChat
@@ -5018,47 +4487,17 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const trackedApiPromises: Array<Promise<void>> = [];
       const results = await Promise.allSettled(
         onlineBots.map(async (bot) => {
-          if (bot.api) {
-            const botFrozenSnap = activeDispatchBundle?.byBotId[bot.id];
-            const runPromise = runApiTurn(bot, target.chatId, {
-              latestImages: apiImages.length > 0 ? apiImages : undefined,
-              activeSkillNames: opts?.activeSkillNames,
-              overridePeerPolicy: opts?.overridePeerPolicy,
-              cutoffMessageId: localMsg.id,
-              frozenSnapshot: botFrozenSnap,
-              onFailure: (reason) => failures.set(bot.id, reason),
-            }).catch(() => { failures.set(bot.id, msgText("requestError")); });
-            trackedApiPromises.push(runPromise);
-            return;
-          }
-          const conn = connections.get(bot.id);
-          if (!conn) throw new Error(msgText("botDisconnected"));
-          const rollback = localNeedsLock
-            ? writeLockCoordinator.markLocalBotPending(target.chatId, bot.id)
-            : undefined;
-          if (rollback === null) throw new Error(msgText("botIsBusyTryAgainLater"));
-          enqueueLocalTriggerId(bot.id, target.chatId, messageId);
-          try {
-            const localExcludeQuote = Boolean(
-              activeDispatchBundle?.byBotId[bot.id]?.exclusions.excludeReplyQuote,
-            );
-            const receipt = await conn.sendMessage({
-              chat_id: target.chatId,
-              message_id: messageId,
-              idempotency_key: `send:${target.chatId}:${messageId}:${bot.id}`,
-              sender_name: msgText("you"),
-              is_group: !privateChat,
-              text,
-              reply_to_text: localExcludeQuote ? undefined : replyQuote?.excerpt,
-              mentions: effectiveMentions,
-              attachment_ids: attachmentsByBot.get(bot.id),
-            });
-            if (!receipt.accepted && !receipt.duplicate) throw new Error(msgText("botDidNotAcceptTheMessage"));
-          } catch (err) {
-            removeQueuedLocalTriggerId(bot.id, target.chatId, messageId);
-            rollback?.();
-            throw err;
-          }
+          if (!bot.api) throw new Error(msgText("botDisconnected"));
+          const botFrozenSnap = activeDispatchBundle?.byBotId[bot.id];
+          const runPromise = runApiTurn(bot, target.chatId, {
+            latestImages: apiImages.length > 0 ? apiImages : undefined,
+            activeSkillNames: opts?.activeSkillNames,
+            overridePeerPolicy: opts?.overridePeerPolicy,
+            cutoffMessageId: localMsg.id,
+            frozenSnapshot: botFrozenSnap,
+            onFailure: (reason) => failures.set(bot.id, reason),
+          }).catch(() => { failures.set(bot.id, msgText("requestError")); });
+          trackedApiPromises.push(runPromise);
         }),
       );
 
@@ -5076,7 +4515,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       results.forEach((result, index) => {
         if (result.status === "rejected") {
           const bot = onlineBots[index];
-          failures.set(bot.id, connections.has(bot.id) ? msgText("localSendFailedOrBotBusy") : msgText("disconnected"));
+          failures.set(bot.id, msgText("disconnected"));
         }
       });
       reportFailures();
@@ -5103,111 +4542,23 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   async function clickInlineButton(msg: ChatMessage, btn: InlineButton): Promise<void> {
     if (!msg.botId) return;
+    if (btn.command.trim() === "/new") {
+      await insertContextDivider(msg.chatId);
+      return;
+    }
     const guardKey = `${msg.id}:${btn.command}`;
     if (pendingButtonKeys[guardKey]) return;
-
-    const dispatchCheck = validateChatDispatchTarget({
+    validateChatDispatchTarget({
       botId: msg.botId,
       chatId: msg.chatId,
       bots: bots.value,
       groups: groups.value,
       requirements: requirements.value,
       projects: projects.value,
-      isOnline: (id) => Boolean(connections.get(id)) && ensureRuntime(id).status === "online",
+      isOnline: () => false,
       requireLocalBot: true,
     });
-    if (!dispatchCheck.ok) {
-      if (dispatchCheck.reason === "not_member") {
-        showToast(msgText("thisButtonIsUnavailableBecauseTheBot"));
-      } else if (
-        dispatchCheck.reason === "chat_dead" ||
-        dispatchCheck.reason === "invalid_topic_context"
-      ) {
-        showToast(msgText("thisButtonIsUnavailableBecauseTheProject"));
-      } else if (dispatchCheck.reason === "offline") {
-        showToast(msgText("theBotForThisButtonIsOffline"));
-      } else {
-        showToast(msgText("theBotForThisButtonIsUnavailable"));
-      }
-      return;
-    }
-
-    const conn = connections.get(msg.botId);
-    if (!conn) {
-      showToast(msgText("theBotForThisButtonIsOffline"));
-      return;
-    }
-
-    const queue = sequentialQueues.get(msg.chatId);
-    if (queue?.localTurn?.botId === msg.botId || queue?.botIds.has(msg.botId)) {
-      showToast(msgText("botIsRunningASequenceTryAgain"));
-      return;
-    }
-    pendingButtonKeys[guardKey] = true;
-    let buttonLockRelease: (() => Promise<void>) | null = null;
-    try {
-      let needsWriteLock = false;
-      if (dispatchCheck.requirement && dispatchCheck.project) {
-        const proj = dispatchCheck.project;
-        const req = dispatchCheck.requirement;
-        needsWriteLock = proj.writeDirs.length > 0;
-        if (needsWriteLock) {
-          if (writeLockCoordinator.hasRunningLocalTask(msg.chatId, msg.botId)) {
-            showToast(msgText("botIsBusyTryAgainLater"));
-            return;
-          }
-          const acquiredGuard = await acquireManagedWriteLock(proj, req, false, false);
-          if (!acquiredGuard.ok) {
-            return;
-          }
-          buttonLockRelease = acquiredGuard.release;
-        }
-        const syncRes = await syncRequirementContextDetailed(req.id, [msg.botId]);
-        if (!syncRes.ok) {
-          const failedHint =
-            syncRes.failedBotNames.length > 0 ? ` (${syncRes.failedBotNames.join(", ")})` : "";
-          showToast(
-            msgText("projectContextSyncFailedCheckTheConnection", failedHint),
-            4500,
-          );
-          return;
-        }
-      }
-
-      const idemKey = createIdempotencyKey("btn");
-      const isGroup = !dispatchCheck.isPrivate;
-      const rollback = needsWriteLock
-        ? writeLockCoordinator.markLocalBotPending(msg.chatId, msg.botId)
-        : undefined;
-      if (rollback === null) {
-        showToast(msgText("botIsBusyTryAgainLater"));
-        return;
-      }
-      try {
-        const receipt = await conn.sendMessage({
-          chat_id: msg.chatId,
-          message_id: createId("cb"),
-          idempotency_key: idemKey,
-          sender_name: msgText("you"),
-          is_group: isGroup,
-          text: btn.command,
-          direct_bot_callback: true,
-        });
-        if (!receipt.accepted && !receipt.duplicate) throw new Error(msgText("botDidNotAcceptTheAction"));
-      } catch (err) {
-        rollback?.();
-        throw err;
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : msgText("buttonActionFailed"));
-    } finally {
-      if (buttonLockRelease) {
-        await buttonLockRelease();
-      }
-      window.setTimeout(() => {
-        delete pendingButtonKeys[guardKey];
-      }, 650);
-    }
+    showToast(msgText("theBotForThisButtonIsUnavailable"));
   }
 
   async function cancelActiveExecution(): Promise<void> {
@@ -5232,7 +4583,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         prog.cancelPhase = "cancelling";
       }
     }
-    const privateChat = isPrivate.value;
     const targetBots = chatBots.value;
 
     if (typeof stopMeetingReport === "function") {
@@ -5241,351 +4591,232 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     for (const b of targetBots) {
       if (b.api) stopApiTurn(b.id, target.chatId);
     }
-    let forceClearedOfflineLocal = false;
-    for (const b of targetBots) {
-      if (b.api || ensureRuntime(b.id).status === "online") continue;
-      const hadPendingLock = writeLockCoordinator.hasRunningLocalTask(target.chatId, b.id);
-      let hadLocalProgress = false;
-      for (const [pKey, prog] of Object.entries(progressByKey)) {
-        if (prog.chatId === target.chatId && prog.botId === b.id && prog.source === "local") {
-          delete progressByKey[pKey];
-          hadLocalProgress = true;
-        }
-      }
-      pendingLocalTriggerIds.delete(`${b.id}:${target.chatId}`);
-      if (hadPendingLock || hadLocalProgress) {
-        writeLockCoordinator.clearLocalBotPending(target.chatId, b.id);
-        forceClearedOfflineLocal = true;
-      }
-    }
-    await Promise.allSettled(
-      targetBots
-        .filter((b) => !b.api && ensureRuntime(b.id).status === "online")
-        .map((b) => connections.get(b.id)?.cancelChat(target.chatId, !privateChat)),
-    );
-    if (forceClearedOfflineLocal) {
-      await maybeReleaseProjectLock(target.chatId);
-      showToast(msgText("releasedTheOfflineBotSLocalLock"), 5500);
-    }
   }
 
-  async function syncRequirementContextDetailed(
-    requirementId: string,
-    onlyBotIds?: string[],
-  ): Promise<{ ok: boolean; failedBotNames: string[] }> {
-    const req = requirements.value.find((r) => r.id === requirementId);
-    if (!req) return { ok: false, failedBotNames: [] };
-    const proj = projects.value.find((p) => p.id === req.projectId);
-    if (!proj || proj.groupId !== req.groupId) return { ok: false, failedBotNames: [] };
+  async function syncRequirementContext(_requirementId: string, _onlyBotIds?: string[]): Promise<boolean> {
+    return true;
+  }
 
-    const privateChat = proj.groupId.startsWith("dm:");
-    const { targetGroup, eligibleBots } = selectContextSyncBots({
-      bots: bots.value,
-      groups: groups.value,
-      projectGroupId: proj.groupId,
-      onlyBotIds,
-    });
-    if (!privateChat && !targetGroup) {
-      return { ok: false, failedBotNames: [] };
+  function requestOpenSettings(tab: EngineTabCategory | string = "models"): void {
+    settingsOpenRequest.value = { tab, seq: (settingsOpenRequest.value?.seq ?? 0) + 1 };
+  }
+
+  async function saveEngineProvider(updated: EngineProviderConfig): Promise<EngineProviderConfig> {
+    const idx = engineProviders.value.findIndex((e) => e.id === updated.id);
+    const clean: EngineProviderConfig = {
+      ...updated,
+      name: updated.name.trim() || updated.id,
+      baseUrl: updated.baseUrl?.trim() ?? "",
+      keyEnv: updated.keyEnv?.trim() ?? "",
+      cachedModels: Array.isArray(updated.cachedModels) ? [...updated.cachedModels] : [],
+      customModels: Array.isArray(updated.customModels) ? [...updated.customModels] : [],
+      remoteMissingModels: Array.isArray(updated.remoteMissingModels)
+        ? [...updated.remoteMissingModels]
+        : [],
+    };
+    if (idx >= 0) {
+      engineProviders.value[idx] = clean;
+    } else {
+      engineProviders.value.push(clean);
     }
-
-    const onlineBots = eligibleBots.filter((b) => ensureRuntime(b.id).status === "online");
-    const results = await Promise.allSettled(
-      onlineBots.map((b) => {
-        const conn = connections.get(b.id);
-        if (!conn) return Promise.reject(new Error(msgText("botDisconnected")));
-        return conn.syncContext(req.chatId, {
-          project_id: proj.id,
-          project_name: proj.name,
-          work_dir: proj.workDir,
-          background: proj.background,
-          write_dirs: proj.writeDirs,
-          is_group: !privateChat,
-          group_member: privateChat ? undefined : true,
-          group_enabled: privateChat ? undefined : true,
-          group_mode: privateChat ? undefined : (targetGroup?.mode ?? "mention"),
-        });
-      }),
-    );
-
-    const failedIds: string[] = [];
-    results.forEach((res, idx) => {
-      if (res.status === "rejected") {
-        failedIds.push(onlineBots[idx].id);
+    bots.value = syncBotsWithEngine(clean, bots.value);
+    for (const bot of bots.value) {
+      if (bot.providerId === clean.id) {
+        if (!bot.enabled) {
+          evictBotFromSequentialQueues(bot.id);
+          for (const [pKey, p] of Object.entries(progressByKey)) {
+            if (p.botId === bot.id) {
+              stopApiTurn(bot.id, p.chatId, true);
+              delete progressByKey[pKey];
+            }
+          }
+          for (const cid of writeLockCoordinator.clearBotAcrossAllChats(bot.id)) {
+            void maybeReleaseProjectLock(cid);
+          }
+        }
+        ensureBotConnection(bot);
       }
-    });
-
-    if (onlyBotIds && onlyBotIds.length > 0) {
-      return evaluateTargetContextSync({
-        requiredBotIds: onlyBotIds,
-        syncedOnlineBotIds: onlineBots.map((b) => b.id),
-        failedBotIds: failedIds,
-        bots: bots.value,
-      });
     }
+    await saveState();
+    return clean;
+  }
 
-    const failedNames = failedIds.map((id) => bots.value.find((b) => b.id === id)?.name || id);
-    if (privateChat) {
+  async function addCustomCompatibleEngine(input?: {
+    name?: string;
+    avatar?: string;
+    color?: string;
+    baseUrl?: string;
+    authMode?: "stored" | "env";
+    secretId?: string;
+    keyEnv?: string;
+  }): Promise<EngineProviderConfig> {
+    const created = createCustomCompatibleEngine(input);
+    engineProviders.value.push(created);
+    await saveState();
+    return created;
+  }
+
+  async function deleteCustomCompatibleEngine(
+    engineId: string,
+  ): Promise<{ ok: true } | { ok: false; reason: "builtin" | "has_private_projects"; projectCount?: number }> {
+    const target = engineProviders.value.find((e) => e.id === engineId);
+    if (!target || target.builtin) {
+      return { ok: false, reason: "builtin" };
+    }
+    const childBots = bots.value.filter((b) => b.providerId === engineId);
+    const ownedProjects = childBots.flatMap((b) => listOwnedPrivateProjects(b.id, projects.value));
+    if (ownedProjects.length > 0) {
       return {
-        ok: onlineBots.length === 1 && failedIds.length === 0,
-        failedBotNames: failedNames,
+        ok: false,
+        reason: "has_private_projects",
+        projectCount: ownedProjects.length,
       };
     }
+    for (const b of childBots) {
+      await deleteBot(b.id);
+    }
+    engineProviders.value = engineProviders.value.filter((e) => e.id !== engineId);
+    if (
+      target.secretId &&
+      !isSharedSecretReferenced(target.secretId, engineProviders.value, bots.value)
+    ) {
+      void deleteApiSecret(target.secretId).catch(() => {});
+    }
+    await saveState();
+    return { ok: true };
+  }
+
+  async function toggleEngineModelEnabled(
+    engineId: string,
+    modelKey: string,
+    enable: boolean,
+    options?: {
+      inSidebar?: boolean;
+      customName?: string;
+      reasoningEffort?: ReasoningEffort;
+      addToDefaultGroup?: boolean;
+    },
+  ): Promise<
+    | { ok: true; entry?: BotConfig }
+    | { ok: false; reason: "engine_not_found" | "has_private_projects"; botId?: string; projectCount?: number }
+  > {
+    const eIdx = engineProviders.value.findIndex((e) => e.id === engineId);
+    if (eIdx < 0) {
+      return { ok: false, reason: "engine_not_found" };
+    }
+    const engine = engineProviders.value[eIdx];
+    if (enable) {
+      const res = enableEngineSubModel(engine, modelKey, bots.value, options);
+      engineProviders.value[eIdx] = res.engine;
+      bots.value = res.bots;
+      if (options?.addToDefaultGroup) {
+        const defaultGrp = groups.value[0];
+        if (defaultGrp && !defaultGrp.botIds.includes(res.entry.id)) {
+          defaultGrp.botIds.push(res.entry.id);
+        }
+      }
+      ensureBotConnection(res.entry);
+      await saveState();
+      return { ok: true, entry: res.entry };
+    }
+
+    const existing = findBotForEngineModel(engine.id, engine.provider, modelKey, bots.value);
+    if (!existing) {
+      return { ok: true };
+    }
+    const ownedProjects = listOwnedPrivateProjects(existing.id, projects.value);
+    if (ownedProjects.length > 0) {
+      return {
+        ok: false,
+        reason: "has_private_projects",
+        botId: existing.id,
+        projectCount: ownedProjects.length,
+      };
+    }
+    await deleteBot(existing.id);
+    return { ok: true };
+  }
+
+  async function softDisableModelEntry(botId: string): Promise<void> {
+    const idx = bots.value.findIndex((b) => b.id === botId);
+    if (idx < 0) return;
+    bots.value[idx] = {
+      ...bots.value[idx],
+      enabled: false,
+      inSidebar: false,
+    };
+    evictBotFromSequentialQueues(botId);
+    for (const [pKey, p] of Object.entries(progressByKey)) {
+      if (p.botId === botId) {
+        stopApiTurn(botId, p.chatId, true);
+        delete progressByKey[pKey];
+      }
+    }
+    for (const cid of writeLockCoordinator.clearBotAcrossAllChats(botId)) {
+      void maybeReleaseProjectLock(cid);
+    }
+    ensureBotConnection(bots.value[idx]);
+    if (projectScope.value === dmChatId(botId)) {
+      activeTarget.value = null;
+    }
+    await saveState();
+  }
+
+  async function setModelSidebarVisible(botId: string, visible: boolean): Promise<void> {
+    const idx = bots.value.findIndex((b) => b.id === botId);
+    if (idx < 0) return;
+    bots.value[idx] = {
+      ...bots.value[idx],
+      inSidebar: visible,
+    };
+    if (!visible && activeTarget.value?.kind === "dm" && activeTarget.value.botId === botId) {
+      activeTarget.value = null;
+    }
+    await saveState();
+  }
+
+  async function refreshEngineModels(
+    engineId: string,
+  ): Promise<{ models: string[]; missingModelIds: string[] }> {
+    const idx = engineProviders.value.findIndex((e) => e.id === engineId);
+    if (idx < 0) throw new Error("Engine not found");
+    const engine = engineProviders.value[idx];
+    const probeProfile = buildApiProfileForEngineModel(
+      engine,
+      isDirect(engine.provider) ? CLI_DEFAULT_MODEL_KEY : "__fetch_models__",
+    );
+    const models = await listApiModels(probeProfile);
+    const refreshed = applyRemoteModelsRefresh(engine, models, bots.value);
+    engineProviders.value[idx] = refreshed.engine;
+    bots.value = refreshed.bots;
+    await saveState();
     return {
-      ok: failedIds.length === 0,
-      failedBotNames: failedNames,
+      models: refreshed.engine.cachedModels ?? [],
+      missingModelIds: refreshed.missingModelIds,
     };
   }
 
-  async function syncRequirementContext(requirementId: string, onlyBotIds?: string[]): Promise<boolean> {
-    const res = await syncRequirementContextDetailed(requirementId, onlyBotIds);
-    return res.ok;
-  }
-
-  // --- Bot CRUD & Local Auto-Discovery / Lifecycle Management ---
-  async function syncDiscoveredLocalBots(options?: {
-    silent?: boolean;
-    isInitialBoot?: boolean;
-    deferConnect?: boolean;
-  }): Promise<{ added: number; updated: number; total: number }> {
-    const silent = options?.silent ?? false;
-    let discovered: DiscoveredLocalBot[] = [];
-    try {
-      discovered = await discoverLocalBots();
-    } catch (err) {
-      if (!silent) {
-        showToast(msgText("localScanFailed", err instanceof Error ? err.message : msgText("couldNotReadTheManifest")));
-      }
-      return { added: 0, updated: 0, total: 0 };
+  async function replaceDeprecatedModel(
+    engineId: string,
+    targetBotId: string,
+    newModelKey: string,
+    customDisplayName?: string,
+  ): Promise<BotConfig | null> {
+    const engine = engineProviders.value.find((e) => e.id === engineId);
+    if (!engine) return null;
+    bots.value = replaceEngineSubModel(
+      engine,
+      targetBotId,
+      newModelKey,
+      bots.value,
+      customDisplayName,
+    );
+    const updated = bots.value.find((b) => b.id === targetBotId) || null;
+    if (updated) {
+      ensureBotConnection(updated);
     }
-
-    if (discovered.length === 0) {
-      if (!silent) {
-        showToast(
-          isTauriRuntime()
-            ? msgText("noLocalAgentBotInstancesFoundInstances")
-            : msgText("useTheDesktopAppToReadLocal"),
-        );
-      }
-      return { added: 0, updated: 0, total: 0 };
-    }
-
-    let added = 0;
-    let updated = 0;
-
-    for (const item of discovered) {
-      const existing =
-        bots.value.find((b) => b.managedId && b.managedId === item.id) ||
-        bots.value.find((b) => (b.host || "127.0.0.1") === item.host && b.port === item.port) ||
-        bots.value.find(
-          (b) =>
-            isPlaceholderToken(b.token) &&
-            ((item.engine === "codex" && b.id === "bot_codex") ||
-              ((item.engine === "antigravity" || item.engine === "agy") &&
-                b.id === "bot_antigravity")),
-        );
-
-      if (existing) {
-        const wasPlaceholder = isPlaceholderToken(existing.token);
-        const changed =
-          wasPlaceholder ||
-          existing.host !== "127.0.0.1" ||
-          existing.port !== item.port ||
-          existing.token !== item.token ||
-          existing.managedId !== item.id ||
-          existing.engine !== item.engine ||
-          existing.dir !== item.dir ||
-          existing.exePath !== item.exe_path ||
-          existing.logPath !== item.log_path ||
-          existing.autoStart !== item.auto_start;
-
-        if (changed) {
-          existing.host = "127.0.0.1";
-          existing.port = item.port;
-          existing.token = item.token;
-          existing.managedId = item.id;
-          existing.engine = item.engine;
-          existing.dir = item.dir;
-          existing.exePath = item.exe_path;
-          existing.logPath = item.log_path;
-          existing.autoStart = item.auto_start;
-          if (wasPlaceholder) {
-            existing.enabled = true;
-            if (item.display_name) {
-              existing.name = item.display_name;
-            }
-          }
-          updated += 1;
-          if (!options?.deferConnect) {
-            ensureBotConnection(existing);
-          }
-        }
-      } else {
-        const appearance = defaultAppearanceForEngine(item.engine, bots.value.length);
-        const candidateId = `bot_${item.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
-        const id = bots.value.some((b) => b.id === candidateId) ? createId("bot") : candidateId;
-        const created: BotConfig = {
-          id,
-          name: item.display_name || item.id,
-          avatar: appearance.avatar,
-          color: appearance.color,
-          host: "127.0.0.1",
-          port: item.port,
-          token: item.token,
-          enabled: true,
-          managedId: item.id,
-          engine: item.engine,
-          dir: item.dir,
-          exePath: item.exe_path,
-          logPath: item.log_path,
-          autoStart: item.auto_start,
-        };
-        bots.value.push(created);
-        added += 1;
-        const rt = ensureRuntime(created.id);
-        rt.lastSeqId = await getBotCursor(created.id);
-        if (!options?.deferConnect) {
-          ensureBotConnection(created);
-        }
-      }
-    }
-
-    if (added > 0 || updated > 0) {
-      await saveState();
-    }
-
-    if (!silent) {
-      if (added > 0 || updated > 0) {
-        showToast(
-          msgText("localBotsAddedUpdatedInstancesFound", added, updated, discovered.length),
-          3800,
-        );
-      } else {
-        showToast(msgText("allManagedLocalInstancesAreUpTo", discovered.length));
-      }
-    } else if (added > 0) {
-      showToast(msgText("connectedToNewlyDiscoveredLocalAgentBot", added), 3600);
-    }
-
-    return { added, updated, total: discovered.length };
-  }
-
-  function scheduleReconnectProbes(botId: string, delaysMs: number[]): void {
-    for (const delay of delaysMs) {
-      window.setTimeout(() => {
-        const target = bots.value.find((b) => b.id === botId);
-        if (!target || !target.enabled) return;
-        const rt = ensureRuntime(botId);
-        if (rt.status !== "online") {
-          ensureBotConnection(target)?.connect();
-        }
-      }, delay);
-    }
-  }
-
-  async function startManagedBot(botId: string): Promise<boolean> {
-    const bot = bots.value.find((b) => b.id === botId);
-    if (!bot) return false;
-    if (!bot.exePath || !bot.dir) {
-      showToast(msgText("executablePathMissingScanLocalInstancesFirst"));
-      return false;
-    }
-    try {
-      await startLocalBot(bot.exePath, bot.dir);
-      if (!bot.enabled) {
-        bot.enabled = true;
-        await saveState();
-      }
-      const rt = ensureRuntime(bot.id);
-      rt.status = "connecting";
-      rt.lastError = undefined;
-      scheduleReconnectProbes(bot.id, [450, 1200, 2400, 4200]);
-      showToast(msgText("startedInTheBackgroundConnecting", bot.name));
-      return true;
-    } catch (err) {
-      showToast(msgText("startFailed", err instanceof Error ? err.message : msgText("couldNotStartProcess")), 4200);
-      return false;
-    }
-  }
-
-  async function stopManagedBot(botId: string): Promise<boolean> {
-    const bot = bots.value.find((b) => b.id === botId);
-    if (!bot) return false;
-    try {
-      await shutdownBot(bot);
-      connections.get(bot.id)?.disconnect(true);
-      showToast(msgText("askedToSaveAndStop", bot.name));
-      return true;
-    } catch (err) {
-      showToast(msgText("stopFailed", err instanceof Error ? err.message : msgText("requestError")), 4200);
-      return false;
-    }
-  }
-
-  async function restartManagedBot(botId: string): Promise<boolean> {
-    const bot = bots.value.find((b) => b.id === botId);
-    if (!bot) return false;
-    try {
-      await restartBot(bot);
-      connections.get(bot.id)?.disconnect(false);
-      const rt = ensureRuntime(bot.id);
-      rt.status = "connecting";
-      scheduleReconnectProbes(bot.id, [650, 1600, 3200]);
-      showToast(msgText("restarting", bot.name));
-      return true;
-    } catch (err) {
-      showToast(msgText("restartFailed", err instanceof Error ? err.message : msgText("requestError")), 4200);
-      return false;
-    }
-  }
-
-  async function setManagedBotAutostart(botId: string, enable: boolean): Promise<boolean> {
-    const bot = bots.value.find((b) => b.id === botId);
-    if (!bot || !bot.exePath || !bot.dir) {
-      showToast(msgText("cannotEnableStartupWithoutALocalExecutable"));
-      return false;
-    }
-    try {
-      const actual = await setLocalBotAutostart(bot.exePath, bot.dir, enable);
-      bot.autoStart = actual;
-      await saveState();
-      showToast(actual ? msgText("willStartInTheBackgroundAtLogin", bot.name) : msgText("disabledStartupFor", bot.name));
-      return true;
-    } catch (err) {
-      showToast(msgText("couldNotChangeStartupSettings", err instanceof Error ? err.message : msgText("operationFailed")), 4500);
-      return false;
-    }
-  }
-
-  async function checkManagedBotUpgrade(botId: string): Promise<BotUpgradeCheckInfo> {
-    const bot = bots.value.find((b) => b.id === botId);
-    if (!bot) throw new Error(msgText("botInstanceNotFound"));
-    return checkBotUpgrade(bot);
-  }
-
-  async function triggerManagedBotUpgrade(
-    botId: string,
-    target: BotUpgradeTarget = "all",
-    expectedTag = "",
-  ): Promise<BotUpgradeRunInfo> {
-    const bot = bots.value.find((b) => b.id === botId);
-    if (!bot) throw new Error(msgText("botInstanceNotFound"));
-    const res = await runBotUpgrade(bot, target, expectedTag);
-    if (res.restarting) {
-      showToast(msgText("botRestartingVerifyTheVersionAfterReconnecting"), 4500);
-      connections.get(bot.id)?.disconnect(false);
-      ensureRuntime(bot.id).status = "connecting";
-      scheduleReconnectProbes(bot.id, [900, 2200, 4200, 6500]);
-    }
-    return res;
-  }
-
-  async function fetchManagedBotLog(botId: string, tailBytes = 32768): Promise<string> {
-    const bot = bots.value.find((b) => b.id === botId);
-    if (!bot || !bot.logPath) {
-      throw new Error(msgText("noLocalLogPathRegisteredForThis"));
-    }
-    return readLocalBotLog(bot.logPath, tailBytes);
+    await saveState();
+    return updated;
   }
 
   function openOnboardingWizard(): void {
@@ -5598,48 +4829,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       onboardingCompleted.value = true;
       await saveState();
     }
-  }
-
-  async function importSelectedLocalBots(
-    items: DiscoveredLocalBot[],
-    addToDefaultGroup = false,
-  ): Promise<BotConfig[]> {
-    const createdBots: BotConfig[] = [];
-    const defaultGrp = groups.value[0];
-    for (const item of items) {
-      if (isLocalInstanceAlreadyAdded(item, bots.value)) continue;
-      const appearance = defaultAppearanceForEngine(item.engine, bots.value.length);
-      const candidateId = `bot_${item.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
-      const id = bots.value.some((b) => b.id === candidateId) ? createId("bot") : candidateId;
-      const created: BotConfig = {
-        id,
-        name: item.display_name || item.id,
-        avatar: appearance.avatar,
-        color: appearance.color,
-        host: "127.0.0.1",
-        port: item.port,
-        token: item.token,
-        enabled: true,
-        managedId: item.id,
-        engine: item.engine,
-        dir: item.dir,
-        exePath: item.exe_path,
-        logPath: item.log_path,
-        autoStart: item.auto_start,
-      };
-      bots.value.push(created);
-      if (addToDefaultGroup && defaultGrp && !defaultGrp.botIds.includes(created.id)) {
-        defaultGrp.botIds.push(created.id);
-      }
-      const rt = ensureRuntime(created.id);
-      rt.lastSeqId = await getBotCursor(created.id);
-      ensureBotConnection(created);
-      createdBots.push(created);
-    }
-    if (createdBots.length > 0) {
-      await saveState();
-    }
-    return createdBots;
   }
 
   async function saveBot(
@@ -7436,11 +6625,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     for (const cid of writeLockCoordinator.clearBotAcrossAllChats(botId)) {
       void maybeReleaseProjectLock(cid);
     }
-    if (targetBot?.api?.secretId) {
+    if (
+      targetBot?.api?.secretId &&
+      !isSharedSecretReferenced(targetBot.api.secretId, engineProviders.value, bots.value, { botId })
+    ) {
       void deleteApiSecret(targetBot.api.secretId).catch(() => {});
     }
     if (targetBot?.tokenSecretId) {
-      syncedLocalTokenMap.delete(targetBot.tokenSecretId);
       void deleteApiSecret(targetBot.tokenSecretId).catch(() => {});
     }
     externalSendAckBotIds.value = externalSendAckBotIds.value.filter((id) => id !== botId);
@@ -7452,11 +6643,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     for (const map of Object.values(topicReasoningOverrides)) {
       delete map[botId];
-    }
-    const conn = connections.get(botId);
-    if (conn) {
-      conn.disconnect(true);
-      connections.delete(botId);
     }
     delete botRuntime[botId];
     bots.value = bots.value.filter((b) => b.id !== botId);
@@ -7487,41 +6673,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     return newGrp;
   }
 
-  async function revokeRemovedLocalBotsFromRequirements(
-    removedBotIds: ReadonlyArray<string>,
-    targetReqs: ReadonlyArray<Pick<RequirementItem, "chatId">>,
-    groupMode: DefaultGroupConfig["mode"],
-  ): Promise<void> {
-    if (removedBotIds.length === 0 || targetReqs.length === 0) return;
-    const revokeTasks: Array<Promise<unknown>> = [];
-    for (const removedId of removedBotIds) {
-      const removedBot = bots.value.find((b) => b.id === removedId);
-      if (!removedBot || removedBot.api || ensureRuntime(removedId).status !== "online") {
-        continue;
-      }
-      const conn = connections.get(removedId);
-      if (!conn) continue;
-      for (const r of targetReqs) {
-        revokeTasks.push(
-          conn.syncContext(r.chatId, {
-            project_id: "",
-            project_name: "",
-            work_dir: "",
-            background: "",
-            write_dirs: [],
-            is_group: true,
-            group_member: false,
-            group_enabled: true,
-            group_mode: groupMode,
-          }),
-        );
-      }
-    }
-    if (revokeTasks.length > 0) {
-      await Promise.allSettled(revokeTasks);
-    }
-  }
-
   async function updateGroupSettings(
     patch: { name?: string; botIds: string[] },
     groupId?: string,
@@ -7543,16 +6694,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       evictBotFromSequentialQueues(removedId, gid);
     }
     await saveState();
-
-    // Notify removed online local agent-bots with a minimal sanitized revocation payload (no project data)
-    if (removedBotIds.length > 0) {
-      const groupReqs = requirements.value.filter((r) => r.groupId === gid);
-      await revokeRemovedLocalBotsFromRequirements(removedBotIds, groupReqs, current.mode);
-    }
-
-    if (activeRequirement.value && activeRequirement.value.groupId === gid) {
-      await syncRequirementContext(activeRequirement.value.id);
-    }
   }
 
   async function deleteGroup(groupId: string): Promise<boolean> {
@@ -7597,14 +6738,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       activeGroupScope.value = fallbackGroupId;
     }
     await saveState();
-
-    await revokeRemovedLocalBotsFromRequirements(removedBotIds, migratedReqsBefore, target.mode);
-    const migratedReqIdSet = new Set(migratedReqsBefore.map((r) => r.id));
-    for (const r of requirements.value) {
-      if (migratedReqIdSet.has(r.id)) {
-        void syncRequirementContext(r.id);
-      }
-    }
 
     showToast(msgText("deletedProjectsMovedTo", target.name, fallbackGroupName));
     return true;
@@ -9256,9 +8389,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (att.url && att.url.startsWith("data:image/")) {
       return att.url;
     }
-    if (!att.botId) return "";
-    const conn = connections.get(att.botId);
-    return conn ? conn.attachmentPreviewUrl(att.attachment_id) : "";
+    return "";
   }
 
   async function openAttachmentOrProjectFile(att: AttachmentMeta): Promise<void> {
@@ -9267,14 +8398,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         const proj = projects.value.find((p) => p.id === att.project_ref?.project_id);
         if (proj?.workDir) {
           await openProjectFileNative(proj.workDir, att.project_ref.rel_path);
-          return;
-        }
-      }
-      if (att.botId) {
-        const conn = connections.get(att.botId);
-        if (conn) {
-          const blob = await conn.fetchAttachmentBlob(att.attachment_id);
-          await openAttachmentNative(att.attachment_id, att.name, blob);
           return;
         }
       }
@@ -9944,6 +9067,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     regenerateBotMessage,
     clickInlineButton,
     cancelActiveExecution,
+    engineProviders,
+    sidebarBots,
+    enabledModels,
+    settingsOpenRequest,
+    requestOpenSettings,
+    saveEngineProvider,
+    addCustomCompatibleEngine,
+    deleteCustomCompatibleEngine,
+    toggleEngineModelEnabled,
+    softDisableModelEntry,
+    setModelSidebarVisible,
+    refreshEngineModels,
+    replaceDeprecatedModel,
     syncRequirementContext,
     saveBot,
     resolveBotModelForChat,
@@ -9958,14 +9094,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     requestOpenTopicModelPicker,
     updateBotModel,
     deleteBot,
-    syncDiscoveredLocalBots,
-    startManagedBot,
-    stopManagedBot,
-    restartManagedBot,
-    setManagedBotAutostart,
-    checkManagedBotUpgrade,
-    triggerManagedBotUpgrade,
-    fetchManagedBotLog,
     updateGroupSettings,
     createGroup,
     deleteGroup,
@@ -9983,7 +9111,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     onboardingModalOpen,
     openOnboardingWizard,
     dismissOnboardingWizard,
-    importSelectedLocalBots,
     saveProject,
     updateProjectIcon,
     toggleProjectArchive,

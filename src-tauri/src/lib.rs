@@ -32,7 +32,7 @@ mod updater;
 mod usage_ledger;
 
 use chrono::Utc;
-use discovery::{DiscoveredAiProject, DiscoveredLocalBot};
+use discovery::DiscoveredAiProject;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -940,34 +940,6 @@ fn export_markdown_file(file_path: String, markdown_content: String) -> Result<S
 }
 
 #[tauri::command]
-fn discover_local_bots() -> Result<Vec<DiscoveredLocalBot>, String> {
-    let manifest_path = discovery::default_manifest_path();
-    discovery::discover_bots_from_manifest(&manifest_path)
-}
-
-#[tauri::command]
-fn start_local_bot(exe_path: String, work_dir: String) -> Result<(), String> {
-    let manifest_path = discovery::default_manifest_path();
-    discovery::start_bot_with_manifest(&manifest_path, &exe_path, &work_dir)
-}
-
-#[tauri::command]
-fn set_local_bot_autostart(
-    exe_path: String,
-    work_dir: String,
-    enable: bool,
-) -> Result<bool, String> {
-    let manifest_path = discovery::default_manifest_path();
-    discovery::set_bot_autostart_with_manifest(&manifest_path, &exe_path, &work_dir, enable)
-}
-
-#[tauri::command]
-fn read_local_bot_log(log_path: String, tail_bytes: Option<usize>) -> Result<String, String> {
-    let manifest_path = discovery::default_manifest_path();
-    discovery::read_bot_log_with_manifest(&manifest_path, &log_path, tail_bytes)
-}
-
-#[tauri::command]
 fn delete_chat_messages(state: State<AppState>, chat_id: String) -> Result<usize, String> {
     state.store.delete_messages_by_chat(&chat_id)
 }
@@ -1011,11 +983,6 @@ fn has_api_secret(state: State<AppState>, secret_id: String) -> Result<bool, Str
 #[tauri::command]
 fn delete_api_secret(state: State<AppState>, secret_id: String) -> Result<(), String> {
     secrets::delete_secret(&state.data_dir, &secret_id)
-}
-
-#[tauri::command]
-fn load_local_bot_token(state: State<AppState>, secret_id: String) -> Result<String, String> {
-    secrets::load_local_bot_token(&state.data_dir, &secret_id)
 }
 
 #[tauri::command]
@@ -1189,7 +1156,6 @@ pub fn run() {
             save_api_secret,
             has_api_secret,
             delete_api_secret,
-            load_local_bot_token,
             load_workbench_state,
             save_workbench_state,
             pending_sync_ops,
@@ -1214,10 +1180,6 @@ pub fn run() {
             export_json_file,
             export_markdown_file,
             read_json_file,
-            discover_local_bots,
-            start_local_bot,
-            set_local_bot_autostart,
-            read_local_bot_log,
             delete_chat_messages,
             delete_messages_by_ids,
             discover_local_ai_projects,

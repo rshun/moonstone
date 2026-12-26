@@ -2,12 +2,11 @@ import type { ApiProfile, BotConfig, ProjectItem } from "../types/workbench.ts";
 
 export type HostPlatform = "windows" | "macos" | "linux";
 
-export type ChannelKind = "http_api" | "direct_cli" | "agent_bot" | "unknown";
+export type ChannelKind = "http_api" | "direct_cli" | "unknown";
 
 export type ChannelWriteGranularity =
   | "none"
   | "project_root"
-  | "explicit_write_dirs"
   | "unknown";
 
 export type ChannelEnforcementKind =
@@ -16,7 +15,6 @@ export type ChannelEnforcementKind =
   | "cli_sandbox"
   | "cli_permission_mode"
   | "cli_agent_mode"
-  | "agent_bot_write_dirs"
   | "unknown";
 
 export interface ChannelPermissionDescriptor {
@@ -311,15 +309,15 @@ export function describeChannelPermission(
     return {
       botId: bot.id,
       botName: bot.name,
-      channelKind: "agent_bot",
-      provider: "agent-bot",
+      channelKind: "unknown",
+      provider: "unknown",
       platform,
       requestedMode: writable ? "writable" : "read_only",
-      granularity: writable ? "explicit_write_dirs" : "none",
-      enforcement: "agent_bot_write_dirs",
-      executionFlags: writable ? ["write_dirs"] : ["write_dirs=[]"],
+      granularity: "unknown",
+      enforcement: "unknown",
+      executionFlags: [],
       mcpExternalBoundaryNote: false,
-      writablePaths: writable ? [...writeDirs] : [],
+      writablePaths: [],
       ignoredOutsideWriteDirs: [],
     };
   }
@@ -456,7 +454,7 @@ export function evaluateChannelWriteScope(params: {
     };
   }
 
-  // 2. Read-only requests (`HTTP API`, Direct CLI `plan`, or `agent-bot` with `writeDirs = []`)
+  // 2. Read-only requests (`HTTP API` or Direct CLI `plan`)
   if (descriptor.requestedMode === "read_only") {
     return {
       ok: true,
@@ -467,42 +465,7 @@ export function evaluateChannelWriteScope(params: {
     };
   }
 
-  // 3. Local `agent-bot` with non-empty `writeDirs`
-  if (descriptor.channelKind === "agent_bot") {
-    if (!params.isTopicChat || !params.project) {
-      return {
-        ok: true,
-        needsWriteLock: false,
-        descriptor,
-        effectiveWritePaths: [],
-        ignoredOutsideWriteDirs: [],
-      };
-    }
-    const hasInvalidPath = approvedWriteDirs.some(
-      (p) => !normalizePathSegments(p, platform, params.aliasMap),
-    );
-    if (hasInvalidPath) {
-      return {
-        ok: false,
-        reason: "capability_unknown",
-        botId: params.bot.id,
-        botName: params.bot.name,
-        descriptor,
-        approvedWriteDirs,
-        actualChannelWriteDirs: [],
-        reauthorizableWriteDirs: null,
-      };
-    }
-    return {
-      ok: true,
-      needsWriteLock: approvedWriteDirs.length > 0,
-      descriptor,
-      effectiveWritePaths: [...approvedWriteDirs],
-      ignoredOutsideWriteDirs: [],
-    };
-  }
-
-  // 4. Direct CLI in `build` (writable) mode
+  // 3. Direct CLI in `build` (writable) mode
   if (!params.isTopicChat || !params.project || !workDir) {
     return {
       ok: false,

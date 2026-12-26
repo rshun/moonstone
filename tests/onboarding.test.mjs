@@ -7,7 +7,6 @@ import {
   ONBOARDING_CLOUD_PRESETS,
   dedupeBotHandle,
   findCompatibleVendorPresetByUrl,
-  isLocalInstanceAlreadyAdded,
   isProviderAlreadyAdded,
   shouldAutoOpenOnboarding,
 } from "../src/services/onboarding.ts";
@@ -47,7 +46,7 @@ test("cloud presets include Kimi, Google, Qwen, GLM, MiniMax with HTTPS endpoint
   );
 });
 
-test("isProviderAlreadyAdded and isLocalInstanceAlreadyAdded prevent duplicate imports", () => {
+test("isProviderAlreadyAdded prevents duplicate imports across CLI and compatible vendor endpoints", () => {
   const bots = [
     {
       id: "b1",
@@ -79,17 +78,6 @@ test("isProviderAlreadyAdded and isLocalInstanceAlreadyAdded prevent duplicate i
         handle: "minimax",
       },
     },
-    {
-      id: "b3",
-      name: "Local Agent",
-      avatar: "🤖",
-      color: "#4f8cff",
-      host: "127.0.0.1",
-      port: 18801,
-      token: "tok",
-      enabled: true,
-      managedId: "agent_1",
-    },
   ];
 
   assert.equal(isProviderAlreadyAdded("codex", bots), true);
@@ -102,39 +90,6 @@ test("isProviderAlreadyAdded and isLocalInstanceAlreadyAdded prevent duplicate i
   );
   assert.equal(isProviderAlreadyAdded("compatible", bots, "https://api.moonshot.cn/v1"), false);
 
-  assert.equal(
-    isLocalInstanceAlreadyAdded(
-      {
-        id: "agent_1",
-        host: "127.0.0.1",
-        port: 19999,
-        token: "",
-        dir: "",
-        exe_path: "",
-        log_path: "",
-        auto_start: false,
-      },
-      bots,
-    ),
-    true,
-  );
-  assert.equal(
-    isLocalInstanceAlreadyAdded(
-      {
-        id: "agent_new",
-        host: "127.0.0.1",
-        port: 18809,
-        token: "",
-        dir: "",
-        exe_path: "",
-        log_path: "",
-        auto_start: false,
-      },
-      bots,
-    ),
-    false,
-  );
-
   assert.equal(ONBOARDING_CLI_PRESETS.length, 4);
   assert.equal(ONBOARDING_CLOUD_PRESETS.length, 8);
 });
@@ -143,10 +98,6 @@ test("group context sharing and join-default-group both default to off/unchecked
   const storeSrc = fs.readFileSync(new URL("../src/stores/workbench.ts", import.meta.url), "utf8");
   const onboardSrc = fs.readFileSync(
     new URL("../src/components/AiOnboardingModal.vue", import.meta.url),
-    "utf8",
-  );
-  const botModalSrc = fs.readFileSync(
-    new URL("../src/components/BotModal.vue", import.meta.url),
     "utf8",
   );
   assert.ok(
@@ -158,9 +109,5 @@ test("group context sharing and join-default-group both default to off/unchecked
     onboardSrc.includes("const addToDefaultGroup = ref(false);") &&
       !onboardSrc.includes("addToDefaultGroup.value = true"),
     "AiOnboardingModal must default addToDefaultGroup to false",
-  );
-  assert.ok(
-    botModalSrc.includes("const joinDefaultGroup = ref(false);"),
-    "BotModal must default joinDefaultGroup to false",
   );
 });

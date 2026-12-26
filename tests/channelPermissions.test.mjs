@@ -116,26 +116,25 @@ test("R-32 BASE-03: platform × channel × mode permission matrix enforces read-
       assert.ok(!desc.executionFlags.includes(extraDir), "outside folder must never be passed to CLI flags");
     }
 
-    // 3. Local `agent-bot` supports subdirectory-only writeDirs (`explicit_write_dirs`), but rejects relative/unverifiable paths
-    const localSubOk = evaluateChannelWriteScope({
-      bot: { id: "local_1", name: "LocalAgent" },
+    // 3. Retired local `agent-bot` (bots without `api`) has unknown write capability and is blocked whenever writable dirs are requested
+    const localSubBlocked = evaluateChannelWriteScope({
+      bot: { id: "local_1", name: "LegacyLocalAgent" },
       project: { workDir: root, writeDirs: [subDocs] },
       isTopicChat: true,
       platform,
     });
-    assert.equal(localSubOk.ok, true);
-    assert.equal(localSubOk.needsWriteLock, true);
-    assert.deepEqual(localSubOk.effectiveWritePaths, [subDocs]);
+    assert.equal(localSubBlocked.ok, false);
+    assert.equal(localSubBlocked.reason, "capability_unknown");
+    assert.equal(localSubBlocked.reauthorizableWriteDirs, null);
 
-    const localBadPath = evaluateChannelWriteScope({
-      bot: { id: "local_1", name: "LocalAgent" },
-      project: { workDir: root, writeDirs: ["relative/not-verifiable"] },
+    const localReadOnlyOk = evaluateChannelWriteScope({
+      bot: { id: "local_1", name: "LegacyLocalAgent" },
+      project: { workDir: root, writeDirs: [] },
       isTopicChat: true,
       platform,
     });
-    assert.equal(localBadPath.ok, false);
-    assert.equal(localBadPath.reason, "capability_unknown");
-    assert.equal(localBadPath.reauthorizableWriteDirs, null);
+    assert.equal(localReadOnlyOk.ok, true);
+    assert.equal(localReadOnlyOk.needsWriteLock, false);
 
     // 4. Unknown provider in build mode -> capability_unknown, reauthorizableWriteDirs = null
     const unknownEval = evaluateChannelWriteScope({

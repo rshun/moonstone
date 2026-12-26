@@ -284,9 +284,36 @@ export interface ApiProfile {
   reasoningEffort?: ReasoningEffort;
 }
 
+export type EngineTabCategory = "models" | "api";
+
+export interface EngineProviderConfig {
+  id: string;
+  tab: EngineTabCategory;
+  builtin: boolean;
+  provider: ApiProfile["provider"];
+  name: string;
+  avatar: string;
+  color: string;
+  enabled: boolean;
+  authMode?: "stored" | "env" | "none";
+  secretId?: string;
+  keyEnv?: string;
+  baseUrl?: string;
+  directMode?: "plan" | "build";
+  systemPrompt?: string;
+  thinkingBudget?: number;
+  reasoningEffort?: ReasoningEffort;
+  cachedModels?: string[];
+  customModels?: string[];
+  remoteMissingModels?: string[];
+}
+
 export interface BotConfig {
   api?: ApiProfile;
   id: string;
+  providerId?: string;
+  inSidebar?: boolean;
+  remoteMissing?: boolean;
   name: string;
   avatar: string;
   color: string;
@@ -843,6 +870,7 @@ export interface PersistedWorkbenchState {
   deletedRequirementTombstones?: Record<string, string>;
   deletedMessageTombstones?: Record<string, string>;
   turnAdoptionsByChat?: Record<string, Record<string, TurnAdoptionRecord>>;
+  engineProviders?: EngineProviderConfig[];
   bots: BotConfig[];
   group: DefaultGroupConfig;
   groups?: DefaultGroupConfig[];
