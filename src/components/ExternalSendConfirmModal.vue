@@ -124,6 +124,29 @@ async function handleConfirm(): Promise<void> {
                     tokens: pending.snapshotBundle.byBotId[bot.id].byteMetrics.estimatedTokens,
                   })
                 }}
+                <template
+                  v-if="(pending.snapshotBundle.byBotId[bot.id].breakdown.projectMemoryTokens ?? 0) > 0"
+                >
+                  ·
+                  {{
+                    t("sendPreview.memoryTokensPill", {
+                      tokens: pending.snapshotBundle.byBotId[bot.id].breakdown.projectMemoryTokens,
+                    })
+                  }}
+                </template>
+              </div>
+              <div
+                v-for="conf in pending.snapshotBundle?.byBotId[bot.id]?.supersededReportConflicts ?? []"
+                :key="`ext_sup_${bot.id}_${conf.superseded.id}`"
+                class="mf-muted"
+                style="font-size: 11px; margin-top: 2px; color: var(--warning-text)"
+              >
+                {{
+                  t("sendPreview.supersededReportWarn", {
+                    oldTitle: conf.superseded.title,
+                    newTitle: conf.replacement?.title || t("sendPreview.supersededReportNoReplacement"),
+                  })
+                }}
               </div>
               <div
                 v-if="pending.snapshotBundle?.byBotId[bot.id]?.unknownItems.length"

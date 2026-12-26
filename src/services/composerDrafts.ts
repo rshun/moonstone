@@ -20,6 +20,7 @@ export function isDraftMeaningful(draft: Partial<PersistedChatDraft> | null | un
   if ((draft.text || "").length > 0) return true;
   if ((draft.projectFiles?.length || 0) > 0) return true;
   if ((draft.skillNames?.length || 0) > 0) return true;
+  if ((draft.selectedMemoryIds?.length || 0) > 0) return true;
   if ((draft.transientLocalFileNames?.length || 0) > 0) return true;
   if (draft.replyTo && draft.replyTo.messageId) return true;
   return false;
@@ -49,6 +50,13 @@ export function sanitizePersistedChatDraft(
     : [];
   const skillNames = Array.isArray(raw.skillNames)
     ? Array.from(new Set(raw.skillNames.filter((s): s is string => typeof s === "string" && Boolean(s.trim()))))
+    : [];
+  const selectedMemoryIds = Array.isArray(raw.selectedMemoryIds)
+    ? Array.from(
+        new Set(
+          raw.selectedMemoryIds.filter((s): s is string => typeof s === "string" && Boolean(s.trim())),
+        ),
+      )
     : [];
   const transientLocalFileNames = Array.isArray(raw.transientLocalFileNames)
     ? Array.from(
@@ -93,6 +101,7 @@ export function sanitizePersistedChatDraft(
     text,
     projectFiles,
     skillNames,
+    ...(selectedMemoryIds.length > 0 ? { selectedMemoryIds } : {}),
     transientLocalFileNames,
     replyTo,
     overridePeerPolicy,
@@ -172,6 +181,7 @@ export interface ValidatedRestoredDraft {
   text: string;
   validProjectFiles: ProjectFileEntry[];
   skillNames: string[];
+  selectedMemoryIds: string[];
   replyTo: ReplyQuote | null;
   overridePeerPolicy: PeerReplyContextPolicy | null;
   selectedGroupBotIds: string[];
@@ -198,6 +208,7 @@ export async function validateRestoredChatDraft(params: {
       text: "",
       validProjectFiles: [],
       skillNames: [],
+      selectedMemoryIds: [],
       replyTo: null,
       overridePeerPolicy: null,
       selectedGroupBotIds: [],
@@ -237,6 +248,7 @@ export async function validateRestoredChatDraft(params: {
     text: norm.text,
     validProjectFiles,
     skillNames: validSkills,
+    selectedMemoryIds: norm.selectedMemoryIds ? [...norm.selectedMemoryIds] : [],
     replyTo: norm.replyTo ? { ...norm.replyTo } : null,
     overridePeerPolicy: norm.overridePeerPolicy ?? null,
     selectedGroupBotIds: norm.selectedGroupBotIds ? [...norm.selectedGroupBotIds] : [],

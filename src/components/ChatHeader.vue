@@ -133,6 +133,13 @@ const meetingReportCount = computed(
   () => store.activeMessages.filter((m) => isMeetingReportMessage(m)).length,
 );
 
+const activeProjectMemoryCount = computed(() => {
+  if (!isTopicView.value || !store.activeProject) return 0;
+  return store
+    .getMemoriesForProject(store.activeProject.id)
+    .filter((m) => m.status === "active" && !m.supersededById).length;
+});
+
 const showAiFilter = computed(
   () =>
     Boolean(store.activeTarget) &&
@@ -452,6 +459,20 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="mf-header-right">
+      <button
+        v-if="isTopicView && store.activeProject"
+        type="button"
+        class="mf-header-btn"
+        :class="{ active: store.projectMemoryModalProjectId === store.activeProject.id }"
+        :title="t('header.memoryBtnTitle')"
+        @click="store.openProjectMemoryModal(store.activeProject.id)"
+      >
+        {{
+          activeProjectMemoryCount > 0
+            ? t("header.memoryBtnCount", { count: activeProjectMemoryCount })
+            : t("header.memoryBtn")
+        }}
+      </button>
       <button
         v-if="!store.isPrivate && store.activeChatId && groupApiBots.length >= 2"
         type="button"

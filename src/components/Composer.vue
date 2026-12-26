@@ -24,6 +24,7 @@ import type {
   GitContextSnapshot,
   PeerReplyContextPolicy,
   ProjectFileEntry,
+  ProjectMemoryItem,
 } from "@/types/workbench";
 import { formatBytes } from "@/utils/id";
 import { getGitBranchNative, getGitContextNative, listProjectFilesNative } from "@/utils/nativeBridge";
@@ -72,6 +73,7 @@ let fileSearchSeq = 0;
 const plusMenuOpen = ref(false);
 const manualCmdMenuOpen = ref(false);
 const skillMenuOpen = ref(false);
+const memoryMenuOpen = ref(false);
 const snippetsMenuOpen = ref(false);
 const newSnippetTitle = ref("");
 const newSnippetContent = ref("");
@@ -80,6 +82,7 @@ const snippetVarOverrides = reactive<Record<string, string>>({});
 const capturedSelectionForSnippet = ref("");
 const snippetCandidateFiles = ref<ProjectFileEntry[]>([]);
 const skillSearchQuery = ref("");
+const memorySearchQuery = ref("");
 const slashDismissed = ref(false);
 const selectedCmdIndex = ref(0);
 const selectedMentionIndex = ref(0);
@@ -124,16 +127,61 @@ async function refreshActiveGitBranch(): Promise<void> {
 const isComposing = ref(false);
 let lastCompositionEndAt = 0;
 
+const isTopicChat = computed(
+  () => store.activeTarget?.kind === "requirement" && Boolean(store.activeProject),
+);
 const isGroupChat = computed(() => store.activeTarget?.kind === "requirement" && !store.isPrivate);
 const activeWorkDir = computed(() =>
   store.activeTarget?.kind === "requirement" ? store.activeProject?.workDir?.trim() || "" : "",
 );
 const drafts = new Map<
   string,
-  { text: string; files: File[]; projectFiles: ProjectFileEntry[]; skillNames: string[] }
+  {
+    text: string;
+    files: File[];
+    projectFiles: ProjectFileEntry[];
+    skillNames: string[];
+    memoryIds: string[];
+  }
 >();
 const selectedGroupBotIds = ref<string[]>([]);
 const selectedSkillNames = ref<string[]>([]);
+const selectedMemoryIds = ref<string[]>([]);
+
+const memoryTargetBotIds = computed<string[] | undefined>(() =>
+  isGroupChat.value && selectedGroupBotIds.value.length > 0
+    ? [...selectedGroupBotIds.value]
+    : undefined,
+);
+
+const availableProjectMemories = computed<ProjectMemoryItem[]>(() => {
+  if (!isTopicChat.value) return [];
+  return store.searchActiveProjectMemories({
+    query: memorySearchQuery.value,
+    targetBotIds: memoryTargetBotIds.value,
+    limit: 50,
+  });
+});
+
+const stagedProjectMemories = computed<ProjectMemoryItem[]>(() => {
+  if (!isTopicChat.value || !store.activeProject || selectedMemoryIds.value.length === 0) {
+    return [];
+  }
+  const byId = new Map(
+    store.getMemoriesForProject(store.activeProject.id).map((m) => [m.id, m]),
+  );
+  return selectedMemoryIds.value
+    .map((id) => byId.get(id))
+    .filter((m): m is ProjectMemoryItem => Boolean(m && m.status === "active"));
+});
+
+const projectMemoriesSignature = computed(() => {
+  if (!isTopicChat.value || !store.activeProject) return "";
+  return store
+    .getMemoriesForProject(store.activeProject.id)
+    .map((m) => `${m.id}:${m.status}:${m.injectionMode}:${m.updatedAt}`)
+    .join("|");
+});
 
 const enabledSkills = computed(() => store.skills.filter((s) => s.enabled));
 const filteredSkills = computed(() => {
@@ -159,12 +207,13 @@ const allQuickSnippets = computed(() => [
   })),
 ]);
 
-type ComposerPopoverKind = "plus" | "slash" | "skill" | "snippets" | "context" | "git";
+type ComposerPopoverKind = "plus" | "slash" | "skill" | "memory" | "snippets" | "context" | "git";
 
 function closeAllComposerPopovers(except?: ComposerPopoverKind): void {
   if (except !== "plus") plusMenuOpen.value = false;
   if (except !== "slash") manualCmdMenuOpen.value = false;
   if (except !== "skill") skillMenuOpen.value = false;
+  if (except !== "memory") memoryMenuOpen.value = false;
   if (except !== "snippets") snippetsMenuOpen.value = false;
   if (except !== "context") contextPopoverOpen.value = false;
   if (except !== "git") gitPopoverOpen.value = false;
@@ -314,6 +363,10 @@ async function refreshImmutableSendPreview(fromDrift: boolean): Promise<void> {
       stagedProjectFiles: [...stagedProjectFiles.value],
       activeSkillNames:
         selectedSkillNames.value.length > 0 ? [...selectedSkillNames.value] : undefined,
+      selectedMemoryIds:
+        isTopicChat.value && selectedMemoryIds.value.length > 0
+          ? [...selectedMemoryIds.value]
+          : undefined,
       explicitTargetBotIds:
         isGroupChat.value && selectedGroupBotIds.value.length > 0
           ? [...selectedGroupBotIds.value]
@@ -370,6 +423,14 @@ function previewStatusLabel(item: PreviewSourceItem): string {
       return t("sendPreview.statusTrimmedBytes");
     case "trimmed_quote_only":
       return t("sendPreview.statusTrimmedQuoteOnly");
+    case "included_explicit":
+      return t("sendPreview.statusMemoryExplicit");
+    case "included_always":
+      return t("sendPreview.statusMemoryAlways");
+    case "deduped_with_project_bg":
+      return t("sendPreview.statusMemoryDedupedBg");
+    case "blocked_superseded_conflict":
+      return t("sendPreview.statusBlockedSuperseded");
     case "blocked_unverified_report":
     case "excluded_tainted_source":
       return t("sendPreview.statusBlockedReport");
@@ -434,6 +495,31 @@ function removeSelectedSkill(index: number): void {
   selectedSkillNames.value.splice(index, 1);
 }
 
+function toggleMemoryMenu(): void {
+  const next = !memoryMenuOpen.value;
+  closeAllComposerPopovers(next ? "memory" : undefined);
+  memoryMenuOpen.value = next;
+  if (memoryMenuOpen.value) {
+    memorySearchQuery.value = "";
+  }
+}
+
+function toggleMemorySelection(memoryId: string): void {
+  const idx = selectedMemoryIds.value.indexOf(memoryId);
+  if (idx >= 0) {
+    selectedMemoryIds.value.splice(idx, 1);
+  } else {
+    selectedMemoryIds.value.push(memoryId);
+  }
+}
+
+function removeSelectedMemory(memoryId: string): void {
+  const idx = selectedMemoryIds.value.indexOf(memoryId);
+  if (idx >= 0) {
+    selectedMemoryIds.value.splice(idx, 1);
+  }
+}
+
 function toggleGroupTargetBot(botId: string): void {
   const idx = selectedGroupBotIds.value.indexOf(botId);
   if (idx >= 0) {
@@ -493,6 +579,7 @@ function syncCurrentDraftToStore(chatId: string, immediateFlush = false): void {
       text: inputText.value,
       projectFiles: stagedProjectFiles.value.map((pf) => ({ ...pf })),
       skillNames: [...selectedSkillNames.value],
+      selectedMemoryIds: isTopicChat.value ? [...selectedMemoryIds.value] : undefined,
       transientLocalFileNames: stagedFiles.value.map((f) => f.name),
       replyTo: store.replyDraft ? { ...store.replyDraft } : null,
       overridePeerPolicy: overridePeerPolicy.value,
@@ -511,6 +598,7 @@ async function restoreDraftForChat(chatId: string): Promise<void> {
     stagedFiles.value = [];
     stagedProjectFiles.value = [];
     selectedSkillNames.value = [];
+    selectedMemoryIds.value = [];
     overridePeerPolicy.value = null;
     restoringChatDraft = false;
     return;
@@ -526,6 +614,7 @@ async function restoreDraftForChat(chatId: string): Promise<void> {
     stagedFiles.value = memDraft.files;
     stagedProjectFiles.value = memDraft.projectFiles;
     selectedSkillNames.value = memDraft.skillNames;
+    selectedMemoryIds.value = memDraft.memoryIds;
     restoringChatDraft = false;
     return;
   }
@@ -538,6 +627,7 @@ async function restoreDraftForChat(chatId: string): Promise<void> {
   stagedFiles.value = [];
   stagedProjectFiles.value = restored.validProjectFiles;
   selectedSkillNames.value = restored.skillNames;
+  selectedMemoryIds.value = isTopicChat.value ? [...(restored.selectedMemoryIds || [])] : [];
   overridePeerPolicy.value = restored.overridePeerPolicy;
   if (restored.replyTo) {
     store.replyDraft = restored.replyTo;
@@ -555,6 +645,7 @@ watch(
     () => stagedFiles.value.map((f) => f.name).join("|"),
     () => stagedProjectFiles.value.map((pf) => pf.relPath).join("|"),
     () => selectedSkillNames.value.join("|"),
+    () => selectedMemoryIds.value.join("|"),
     () => store.replyDraft?.messageId ?? "",
     () => Boolean(store.replyDraft?.quoteOnly),
     overridePeerPolicy,
@@ -577,13 +668,15 @@ watch(() => store.activeChatId, (id, previous) => {
     (inputText.value ||
       stagedFiles.value.length ||
       stagedProjectFiles.value.length ||
-      selectedSkillNames.value.length)
+      selectedSkillNames.value.length ||
+      selectedMemoryIds.value.length)
   ) {
     drafts.set(previous, {
       text: inputText.value,
       files: stagedFiles.value,
       projectFiles: stagedProjectFiles.value,
       skillNames: selectedSkillNames.value,
+      memoryIds: selectedMemoryIds.value,
     });
     syncCurrentDraftToStore(previous, true);
   } else if (previous) {
@@ -594,6 +687,7 @@ watch(() => store.activeChatId, (id, previous) => {
   manualCmdMenuOpen.value = false;
   plusMenuOpen.value = false;
   skillMenuOpen.value = false;
+  memoryMenuOpen.value = false;
   snippetsMenuOpen.value = false;
   contextPopoverOpen.value = false;
   gitPopoverOpen.value = false;
@@ -674,6 +768,10 @@ function refreshContextMeterNow(): void {
 
   contextPlanPreview.value = store.getContextPlanPreview({
     targetBotIds: isGroupChat.value ? selectedGroupBotIds.value : undefined,
+    selectedMemoryIds:
+      isTopicChat.value && selectedMemoryIds.value.length > 0
+        ? [...selectedMemoryIds.value]
+        : undefined,
     overridePeerPolicy: overridePeerPolicy.value ?? undefined,
     draftMessage: {
       text: combinedDraftText,
@@ -687,9 +785,11 @@ watch(
     () => store.activeChatId,
     hasApiOrDirectBot,
     activeMsgSignature,
+    projectMemoriesSignature,
     inputText,
     () => stagedFiles.value.length,
     () => stagedProjectFiles.value.length,
+    () => selectedMemoryIds.value.join(","),
     () => store.replyDraft?.messageId,
     () => store.replyDraft?.quoteOnly,
     () => store.contextBudgetPreset,
@@ -900,6 +1000,7 @@ const showCommandPalette = computed(() => {
 
 type MentionItem =
   | { kind: "bot"; key: string; bot: BotConfig }
+  | { kind: "memory"; key: string; memory: ProjectMemoryItem }
   | { kind: "file"; key: string; file: ProjectFileEntry };
 
 function syncCursor(): void {
@@ -915,7 +1016,7 @@ const mentionMatch = computed(() => {
 
 const showMentionMenu = computed(() => {
   if (showCommandPalette.value) return false;
-  if (!isGroupChat.value && !activeWorkDir.value) return false;
+  if (!isGroupChat.value && !activeWorkDir.value && !isTopicChat.value) return false;
   return Boolean(mentionMatch.value);
 });
 
@@ -930,11 +1031,23 @@ const mentionBotCandidates = computed(() => {
   });
 });
 
+const mentionMemoryCandidates = computed<ProjectMemoryItem[]>(() => {
+  if (!showMentionMenu.value || !isTopicChat.value) return [];
+  return store.searchActiveProjectMemories({
+    query: mentionQuery.value,
+    targetBotIds: memoryTargetBotIds.value,
+    limit: 8,
+  });
+});
+
 const mentionItems = computed<MentionItem[]>(() => {
   if (!showMentionMenu.value) return [];
   const items: MentionItem[] = [];
   for (const bot of mentionBotCandidates.value) {
     items.push({ kind: "bot", key: `bot:${bot.id}`, bot });
+  }
+  for (const mem of mentionMemoryCandidates.value) {
+    items.push({ kind: "memory", key: `mem:${mem.id}`, memory: mem });
   }
   if (activeWorkDir.value) {
     for (const file of projectFileResults.value) {
@@ -1075,12 +1188,14 @@ function startAtMentionFromMenu(): void {
 function clearDraft(): void {
   plusMenuOpen.value = false;
   skillMenuOpen.value = false;
+  memoryMenuOpen.value = false;
   restoringChatDraft = true;
   inputText.value = "";
   cursorPos.value = 0;
   stagedFiles.value = [];
   stagedProjectFiles.value = [];
   selectedSkillNames.value = [];
+  selectedMemoryIds.value = [];
   store.replyDraft = null;
   restoringChatDraft = false;
   if (store.activeChatId) {
@@ -1134,9 +1249,18 @@ function insertProjectFileMention(file: ProjectFileEntry): void {
   stagedProjectFiles.value.push(file);
 }
 
+function insertMemoryMention(mem: ProjectMemoryItem): void {
+  replaceMentionAtCursor("");
+  if (!selectedMemoryIds.value.includes(mem.id)) {
+    selectedMemoryIds.value.push(mem.id);
+  }
+}
+
 function selectMentionItem(item: MentionItem): void {
   if (item.kind === "bot") {
     insertMention(item.bot.id);
+  } else if (item.kind === "memory") {
+    insertMemoryMention(item.memory);
   } else {
     insertProjectFileMention(item.file);
   }
@@ -1167,6 +1291,7 @@ function handleKeydown(ev: KeyboardEvent): void {
       showCommandPalette.value ||
       plusMenuOpen.value ||
       skillMenuOpen.value ||
+      memoryMenuOpen.value ||
       snippetsMenuOpen.value ||
       contextPopoverOpen.value ||
       gitPopoverOpen.value ||
@@ -1176,6 +1301,7 @@ function handleKeydown(ev: KeyboardEvent): void {
       manualCmdMenuOpen.value = false;
       plusMenuOpen.value = false;
       skillMenuOpen.value = false;
+      memoryMenuOpen.value = false;
       snippetsMenuOpen.value = false;
       contextPopoverOpen.value = false;
       gitPopoverOpen.value = false;
@@ -1339,6 +1465,7 @@ async function submit(forceLockOverride = false): Promise<void> {
   manualCmdMenuOpen.value = false;
   plusMenuOpen.value = false;
   skillMenuOpen.value = false;
+  memoryMenuOpen.value = false;
   snippetsMenuOpen.value = false;
   contextPopoverOpen.value = false;
   gitPopoverOpen.value = false;
@@ -1353,6 +1480,7 @@ async function submit(forceLockOverride = false): Promise<void> {
         stagedFiles.value = [];
         stagedProjectFiles.value = [];
         selectedSkillNames.value = [];
+        selectedMemoryIds.value = [];
         overridePeerPolicy.value = null;
         restoringChatDraft = false;
         textareaRef.value?.focus();
@@ -1364,6 +1492,10 @@ async function submit(forceLockOverride = false): Promise<void> {
       stagedProjectFiles: [...stagedProjectFiles.value],
       activeSkillNames:
         selectedSkillNames.value.length > 0 ? [...selectedSkillNames.value] : undefined,
+      selectedMemoryIds:
+        isTopicChat.value && selectedMemoryIds.value.length > 0
+          ? [...selectedMemoryIds.value]
+          : undefined,
       explicitTargetBotIds:
         isGroupChat.value && selectedGroupBotIds.value.length > 0
           ? [...selectedGroupBotIds.value]
@@ -1408,6 +1540,9 @@ function handleOutsideMouseDown(ev: MouseEvent): void {
   }
   if (skillMenuOpen.value && !isInsidePopoverOrTrigger(ev.target, "skill")) {
     skillMenuOpen.value = false;
+  }
+  if (memoryMenuOpen.value && !isInsidePopoverOrTrigger(ev.target, "memory")) {
+    memoryMenuOpen.value = false;
   }
   if (snippetsMenuOpen.value && !isInsidePopoverOrTrigger(ev.target, "snippets")) {
     snippetsMenuOpen.value = false;
@@ -1725,6 +1860,16 @@ onBeforeUnmount(() => {
                 })
               }}
             </code>
+            <span
+              v-if="(activeBotSnapshot.breakdown.projectMemoryTokens ?? 0) > 0"
+              class="mf-pill-subtle"
+            >
+              {{
+                t("sendPreview.memoryTokensPill", {
+                  tokens: formatTokenCount(activeBotSnapshot.breakdown.projectMemoryTokens),
+                })
+              }}
+            </span>
           </div>
           <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px">
             <button
@@ -1763,6 +1908,72 @@ onBeforeUnmount(() => {
               })
             }}
           </div>
+        </div>
+
+        <!-- MEM-03 / R-03 / R-12 Memory Budget, Dual-Source & Superseded Report Disclosures -->
+        <div
+          v-if="activeBotSnapshot.memorySelection?.requiredConstraintOverflow"
+          class="mf-danger-confirm-box"
+          style="margin: 6px 10px 0; font-size: 11.5px"
+        >
+          {{ t("sendPreview.requiredOverflowWarn") }}
+        </div>
+        <div
+          v-if="(activeBotSnapshot.memorySelection?.omittedAlwaysEntries.length ?? 0) > 0"
+          class="mf-ops-hint-box"
+          style="margin: 6px 10px 0; font-size: 11.5px"
+        >
+          {{
+            t("sendPreview.omittedAlwaysWarn", {
+              count: activeBotSnapshot.memorySelection!.omittedAlwaysEntries.length,
+              titles: activeBotSnapshot
+                .memorySelection!.omittedAlwaysEntries.map((e) => e.item.title)
+                .join(", "),
+            })
+          }}
+        </div>
+        <div
+          v-for="dualWarn in activeBotSnapshot.memorySelection?.dualSourceRemainingWarnings ?? []"
+          :key="`dual_${dualWarn.memoryId}_${dualWarn.remainingActiveSource}`"
+          class="mf-ops-hint-box"
+          style="margin: 6px 10px 0; font-size: 11.5px; display: flex; flex-direction: column; gap: 4px"
+        >
+          <span>
+            {{
+              dualWarn.remainingActiveSource === "project_bg"
+                ? t("sendPreview.dualSourceBgRemains", { title: dualWarn.memoryTitle })
+                : t("sendPreview.dualSourceMemRemains", { title: dualWarn.memoryTitle })
+            }}
+          </span>
+          <div>
+            <button
+              type="button"
+              class="mf-mini-btn"
+              @click="
+                store.excludeBothBgAndMemoryForBot(
+                  store.activeChatId,
+                  activeBotSnapshot.botId,
+                  dualWarn.memoryId,
+                )
+              "
+            >
+              {{ t("sendPreview.excludeBothSourcesBtn") }}
+            </button>
+          </div>
+        </div>
+        <div
+          v-for="supConf in activeBotSnapshot.supersededReportConflicts ?? []"
+          :key="`sup_${supConf.superseded.id}`"
+          class="mf-danger-confirm-box"
+          style="margin: 6px 10px 0; font-size: 11.5px"
+        >
+          {{
+            t("sendPreview.supersededReportWarn", {
+              oldTitle: supConf.superseded.title,
+              newTitle:
+                supConf.replacement?.title || t("sendPreview.supersededReportNoReplacement"),
+            })
+          }}
         </div>
 
         <!-- P-03 / R-16 Tainted or Unverified Legacy/Edited Report Disclosure -->
@@ -1993,11 +2204,25 @@ onBeforeUnmount(() => {
       </template>
     </div>
 
-    <!-- Staged Files / Images / Project Files / Active Skills -->
+    <!-- Staged Files / Images / Project Files / Active Skills / Explicit Project Memories -->
     <div
-      v-if="stagedFiles.length > 0 || stagedProjectFiles.length > 0 || selectedSkillNames.length > 0"
+      v-if="
+        stagedFiles.length > 0 ||
+        stagedProjectFiles.length > 0 ||
+        selectedSkillNames.length > 0 ||
+        stagedProjectMemories.length > 0
+      "
       class="mf-staged-strip"
     >
+      <div
+        v-for="mem in stagedProjectMemories"
+        :key="`mem_${mem.id}`"
+        class="mf-staged-chip memory-chip"
+        :title="t('composer.stagedMemoryTitle')"
+      >
+        <span>🧠 {{ mem.title }}</span>
+        <button type="button" class="mf-staged-del" @click="removeSelectedMemory(mem.id)">✕</button>
+      </div>
       <div
         v-for="(skillName, idx) in selectedSkillNames"
         :key="`skill_${skillName}`"
@@ -2135,6 +2360,10 @@ onBeforeUnmount(() => {
               @{{ store.botRuntime[item.bot.id]?.botHandle || item.bot.name.toLowerCase() }}
             </span>
           </template>
+          <template v-else-if="item.kind === 'memory'">
+            <span class="mf-mention-file-path">🧠 {{ item.memory.title }}</span>
+            <span class="mf-mention-handle">{{ t("composer.mentionMemoryTag") }}</span>
+          </template>
           <template v-else>
             <span class="mf-mention-file-path">
               {{ item.file.isImage ? "🖼" : "📄" }} {{ item.file.relPath }}
@@ -2187,6 +2416,69 @@ onBeforeUnmount(() => {
         </button>
         <div v-if="filteredSkills.length === 0" class="mf-mention-empty">
           {{ t("composer.skillEmpty") }}
+        </div>
+      </div>
+    </div>
+
+    <!-- Project Memory (@Memory) Picker Popover (MEM-03) -->
+    <div
+      v-if="memoryMenuOpen && isTopicChat"
+      data-composer-popover="memory"
+      class="mf-floating-menu mf-skill-picker-menu"
+    >
+      <div class="mf-cmd-palette-header">
+        <span>{{ t("composer.memoryHeader", { count: availableProjectMemories.length }) }}</span>
+        <button
+          v-if="store.activeProject"
+          type="button"
+          class="mf-link-btn"
+          @click="
+            memoryMenuOpen = false;
+            store.openProjectMemoryModal(store.activeProject.id);
+          "
+        >
+          {{ t("composer.memoryManageLink") }}
+        </button>
+      </div>
+      <div class="mf-skill-picker-search">
+        <input
+          v-model="memorySearchQuery"
+          type="text"
+          class="mf-input"
+          :placeholder="t('composer.memorySearchPlaceholder')"
+          autofocus
+        />
+      </div>
+      <div class="mf-skill-picker-list">
+        <button
+          v-for="mem in availableProjectMemories"
+          :key="mem.id"
+          type="button"
+          class="mf-skill-picker-item"
+          :class="{ active: selectedMemoryIds.includes(mem.id) }"
+          @click="toggleMemorySelection(mem.id)"
+        >
+          <span class="mf-ai-filter-check">
+            {{ selectedMemoryIds.includes(mem.id) ? "✓" : "" }}
+          </span>
+          <div class="mf-skill-picker-info">
+            <div class="mf-skill-picker-name">
+              <span>{{ mem.title }}</span>
+              <span class="mf-ext-scope-badge">
+                {{
+                  mem.category === "convention"
+                    ? t("memory.catConvention")
+                    : mem.category === "pitfall"
+                      ? t("memory.catPitfall")
+                      : t("memory.catDecision")
+                }}
+              </span>
+            </div>
+            <div class="mf-skill-picker-desc">{{ mem.content }}</div>
+          </div>
+        </button>
+        <div v-if="availableProjectMemories.length === 0" class="mf-mention-empty">
+          {{ t("composer.memoryEmpty") }}
         </div>
       </div>
     </div>
@@ -2422,6 +2714,25 @@ onBeforeUnmount(() => {
           >
             <span>🧩</span>
             <span>{{ selectedSkillNames.length > 0 ? `Skill (${selectedSkillNames.length})` : "Skill" }}</span>
+          </button>
+
+          <button
+            v-if="isTopicChat"
+            type="button"
+            data-composer-trigger="memory"
+            class="mf-ghost-tool-btn"
+            :class="{ active: memoryMenuOpen || stagedProjectMemories.length > 0 }"
+            :title="t('composer.memoryBtnTitle')"
+            @click="toggleMemoryMenu"
+          >
+            <span>🧠</span>
+            <span>
+              {{
+                stagedProjectMemories.length > 0
+                  ? t("composer.memoryBtnCount", { count: stagedProjectMemories.length })
+                  : t("composer.memoryBtn")
+              }}
+            </span>
           </button>
 
           <button

@@ -40,8 +40,49 @@ test("workbench components render in both languages with the same store", async 
       },
       onConfirm: async () => null,
     };
+    store.projects.push({
+      id: "proj_demo",
+      groupId: "default",
+      name: "Demo Workspace",
+      icon: "📁",
+      workDir: "",
+      background: "Core rules",
+      writeDirs: [],
+      archived: false,
+      createdAt: "2026-12-26T00:00:00Z",
+      updatedAt: "2026-12-26T00:00:00Z",
+    });
+    store.projectMemories.push(
+      {
+        id: "mem_demo_old",
+        projectId: "proj_demo",
+        category: "decision",
+        title: "Legacy SQLite Dump",
+        content: "Use raw file copy",
+        status: "superseded",
+        injectionMode: "on_demand",
+        supersededById: "mem_demo_new",
+        source: { chatId: "missing_topic_id", messageId: "m_gone", sourceKind: "meeting_report" },
+        createdAt: "2026-12-20T00:00:00Z",
+        updatedAt: "2026-12-25T00:00:00Z",
+      },
+      {
+        id: "mem_demo_new",
+        projectId: "proj_demo",
+        category: "decision",
+        title: "Allowlisted Portable Archive",
+        content: "Project explicit allowlisted fields into backup SQLite",
+        status: "active",
+        injectionMode: "always",
+        supersedesId: "mem_demo_old",
+        createdAt: "2026-12-26T00:00:00Z",
+        updatedAt: "2026-12-26T00:00:00Z",
+      },
+    );
+    store.projectMemoryModalProjectId = "proj_demo";
     const renderCases = [
       { name: "PromptPresetModal", props: { open: true, target: { scope: "topic", chatId: "test", title: "Demo" } } },
+      { name: "ProjectMemoryModal", props: {} },
       { name: "AppUpdateModal", props: {} },
       { name: "SafetyGateModal", props: {} },
       { name: "TopicOutlinePopover", props: { open: true } },

@@ -211,6 +211,7 @@ struct WorkspaceEntitySummary {
 fn build_scope_manifest(include_usage_ledger: bool) -> BackupScopeManifest {
     let mut included = vec![
         "projects_and_topics".to_string(),
+        "project_memory".to_string(),
         "groups_and_portable_models".to_string(),
         "messages_reports_and_pins".to_string(),
         "reply_versions_and_turn_adoptions".to_string(),
@@ -221,7 +222,6 @@ fn build_scope_manifest(include_usage_ledger: bool) -> BackupScopeManifest {
         included.push("usage_ledger".to_string());
     }
     let not_applicable = vec![
-        "project_memory_v1_3".to_string(),
         "workflows_v1_4".to_string(),
     ];
     let mut excluded = vec![
@@ -804,6 +804,57 @@ fn project_portable_workbench_state(raw_json: Option<&str>) -> Result<ProjectedW
     }
     let topic_count = clean_requirements.len();
     dst.insert("requirements".into(), Value::Array(clean_requirements));
+
+    // 9. Structured Project Memories (`MEM-01..03`, portable & scoped to valid non-deleted projects)
+    if let Some(memories) = src.get("projectMemories").and_then(Value::as_array) {
+        let mut clean_memories = Vec::new();
+        for mem in memories {
+            if let Some(obj) = mem.as_object() {
+                if obj.get("deletedAt").is_some_and(|v| !v.is_null()) {
+                    continue;
+                }
+                let Some(pid) = obj.get("projectId").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !project_ids.contains(pid) {
+                    continue;
+                }
+                let mut clean = Map::new();
+                for k in [
+                    "id",
+                    "projectId",
+                    "category",
+                    "title",
+                    "content",
+                    "status",
+                    "injectionMode",
+                    "allowedBotIds",
+                    "supersedesId",
+                    "supersededById",
+                    "createdAt",
+                    "updatedAt",
+                ] {
+                    copy_allowed_scalar_or_value(obj, &mut clean, k);
+                }
+                if let Some(src_obj) = obj.get("source").and_then(Value::as_object) {
+                    let mut clean_src = Map::new();
+                    for sk in [
+                        "chatId",
+                        "topicTitle",
+                        "messageId",
+                        "versionId",
+                        "sourceKind",
+                        "originBotIds",
+                    ] {
+                        copy_allowed_scalar_or_value(src_obj, &mut clean_src, sk);
+                    }
+                    clean.insert("source".into(), Value::Object(clean_src));
+                }
+                clean_memories.push(Value::Object(clean));
+            }
+        }
+        dst.insert("projectMemories".into(), Value::Array(clean_memories));
+    }
 
     Ok(ProjectedWorkbench {
         json_value: Value::Object(dst),
@@ -2457,6 +2508,18 @@ pub fn inspect_workbench_backup_for_store(
         }
     } else {
         broken_links.push("workbench_v1 missing requirements array".into());
+    }
+
+    if let Some(memories) = wb_val.get("projectMemories").and_then(Value::as_array) {
+        for mem in memories {
+            let mid = mem.get("id").and_then(Value::as_str).unwrap_or("");
+            let pid = mem.get("projectId").and_then(Value::as_str).unwrap_or("");
+            if mid.is_empty() || !backup_project_ids.contains(pid) {
+                broken_links.push(format!(
+                    "projectMemory '{mid}' references missing projectId '{pid}'"
+                ));
+            }
+        }
     }
 
     let backup_model_count = wb_val

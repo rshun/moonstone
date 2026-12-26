@@ -321,6 +321,20 @@ async function handleSave(): Promise<void> {
 
       <div class="mf-modal-footer">
         <template v-if="editingProject">
+          <button
+            type="button"
+            class="mf-btn"
+            @click="
+              store.openProjectMemoryModal(editingProject.id);
+              emit('close');
+            "
+          >
+            {{
+              t("projectModal.openMemoryBtn", {
+                count: store.getMemoriesForProject(editingProject.id).filter((m) => m.status === "active").length,
+              })
+            }}
+          </button>
           <button type="button" class="mf-btn" @click="handleExport">{{ t("projectModal.exportJson") }}</button>
           <button type="button" class="mf-btn" @click="handleQuickArchiveToggle">
             {{ editingProject.archived ? `↩ ${t("sidebar.projActionUnarchive")}` : `📦 ${t("sidebar.projActionArchive")}` }}

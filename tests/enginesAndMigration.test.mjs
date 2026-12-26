@@ -323,7 +323,7 @@ test("v1.2.4 Direct CLI headless MCP bug fix: excludes autoIndexSkills (e.g. rag
   assert.equal(dsSystem.includes("AUTO_INDEX_SKILL_ONLY_MARKER_99"), true);
   assert.equal(dsSystem.includes("EXPLICIT_ACTIVE_SKILL_CONTENT_MARKER"), true);
 
-  // 3. Direct CLI read-only Plan host guard parity between TS preview and Rust `direct.rs`
+  // 3. Direct CLI read-only Plan & accept-edits Build host guard parity between TS preview and Rust `direct.rs`
   const planPreview = buildDirectHostPromptPreview({
     provider: "codex",
     directMode: "plan",
@@ -332,6 +332,18 @@ test("v1.2.4 Direct CLI headless MCP bug fix: excludes autoIndexSkills (e.g. rag
   });
   assert.ok(planPreview.stdinPayload.includes("rag-mcp__*"));
   assert.ok(planPreview.stdinPayload.includes("SKILL.md"));
+  assert.ok(planPreview.stdinPayload.includes("Bash"));
+
+  const agyBuildPreview = buildDirectHostPromptPreview({
+    provider: "antigravity",
+    directMode: "build",
+    turns: [{ role: "user", content: "Apply minimal fix" }],
+    boundWorkDir: "C:\\Dev\\mayflower",
+    readonlyGitHeadSummary: "[Host Git Summary: branch = dev/v1.3.0]\n",
+  });
+  assert.ok(agyBuildPreview.stdinPayload.includes("Bash"));
+  assert.ok(agyBuildPreview.stdinPayload.includes("accept-edits"));
+  assert.ok(agyBuildPreview.stdinPayload.includes("dev/v1.3.0"));
 
   const directRustSrc = fs.readFileSync(
     path.join(__dirname, "../src-tauri/src/direct.rs"),
@@ -339,6 +351,8 @@ test("v1.2.4 Direct CLI headless MCP bug fix: excludes autoIndexSkills (e.g. rag
   );
   assert.ok(directRustSrc.includes("rag-mcp__*"));
   assert.ok(directRustSrc.includes("SKILL.md"));
+  assert.ok(directRustSrc.includes("Bash"));
+  assert.ok(directRustSrc.includes("accept-edits"));
 });
 
 test("v1.2.5 UI cleanup guards: API Base URL two-column grid, welcome card removes Add Bot, and Composer slash palette keeps only local workbench commands", () => {

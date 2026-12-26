@@ -12,6 +12,7 @@ import type {
   ProjectExportTopicEntry,
   ProjectExportTopicSettings,
   ProjectItem,
+  ProjectMemoryItem,
   RequirementItem,
   TopicExportBundle,
 } from "@/types/workbench";
@@ -39,6 +40,7 @@ export interface ParsedProjectImport {
     | "mayflower.project_export.v2";
   exportedAt: string;
   project: ProjectItem;
+  projectMemories?: ProjectMemoryItem[];
   settings: ProjectExportSettings;
   topics: ProjectExportTopicEntry[];
 }
@@ -180,6 +182,7 @@ export function buildTopicExportV1(params: {
 
 export function buildProjectExportV2(params: {
   project: ProjectItem;
+  projectMemories?: ProjectMemoryItem[];
   topics: RequirementItem[];
   messagesByChat: Record<string, ChatMessage[]>;
   handleByBotId: Record<string, string>;
@@ -277,6 +280,12 @@ export function buildProjectExportV2(params: {
   });
 
   const remappedProjectModels = remapOverridesForExport(projectModelOverrides, handleByBotId);
+  const sanitizedMemories = (params.projectMemories ?? [])
+    .filter((m) => m.projectId === project.id && !m.deletedAt)
+    .map((m) => ({
+      ...m,
+      allowedBotIds: undefined,
+    }));
 
   return {
     schema: "moonstone.project_export.v2",
@@ -285,6 +294,7 @@ export function buildProjectExportV2(params: {
       ? { exportStatus: "partial" as const, exportIntegrity: integrity }
       : {}),
     project: sanitizedProject,
+    ...(sanitizedMemories.length > 0 ? { projectMemories: sanitizedMemories } : {}),
     settings: {
       ...(remappedProjectModels ? { projectModelOverrides: remappedProjectModels } : {}),
     },
@@ -397,6 +407,49 @@ export function parseTransferBundle(rawJson: string): ParsedTransferImport {
       });
     }
 
+    const importedMemories: ProjectMemoryItem[] = Array.isArray(obj.projectMemories)
+      ? (obj.projectMemories as Array<Partial<ProjectMemoryItem>>)
+          .filter((m) => Boolean(m && typeof m === "object" && typeof m.title === "string" && typeof m.content === "string" && !m.deletedAt))
+          .map((m, idx) => ({
+            id: typeof m.id === "string" && m.id ? m.id : `mem_imp_${idx}`,
+            projectId: typeof projRaw.id === "string" ? projRaw.id : "",
+            category:
+              m.category === "convention" || m.category === "pitfall" ? m.category : "decision",
+            title: (m.title || "").trim(),
+            content: (m.content || "").trim(),
+            status:
+              m.status === "superseded" || m.status === "archived" ? m.status : "active",
+            injectionMode:
+              m.injectionMode === "always" || m.injectionMode === "archive_only"
+                ? m.injectionMode
+                : "on_demand",
+            supersedesId: typeof m.supersedesId === "string" ? m.supersedesId : null,
+            supersededById: typeof m.supersededById === "string" ? m.supersededById : null,
+            source:
+              m.source && typeof m.source === "object"
+                ? {
+                    ...(typeof m.source.chatId === "string" ? { chatId: m.source.chatId } : {}),
+                    ...(typeof m.source.topicTitle === "string"
+                      ? { topicTitle: m.source.topicTitle }
+                      : {}),
+                    ...(typeof m.source.messageId === "string"
+                      ? { messageId: m.source.messageId }
+                      : {}),
+                    ...(typeof m.source.versionId === "string"
+                      ? { versionId: m.source.versionId }
+                      : {}),
+                    ...(m.source.sourceKind === "meeting_report" ||
+                    m.source.sourceKind === "pinned_message" ||
+                    m.source.sourceKind === "manual"
+                      ? { sourceKind: m.source.sourceKind }
+                      : {}),
+                  }
+                : null,
+            createdAt: typeof m.createdAt === "string" ? m.createdAt : now,
+            updatedAt: typeof m.updatedAt === "string" ? m.updatedAt : now,
+          }))
+      : [];
+
     return {
       kind: "project",
       schema,
@@ -416,6 +469,7 @@ export function parseTransferBundle(rawJson: string): ParsedTransferImport {
         updatedAt: typeof projRaw.updatedAt === "string" ? projRaw.updatedAt : now,
         ...(projRaw.deletedAt !== undefined ? { deletedAt: projRaw.deletedAt } : {}),
       },
+      ...(importedMemories.length > 0 ? { projectMemories: importedMemories } : {}),
       settings: {
         ...(settingsRaw.projectModelOverrides
           ? { projectModelOverrides: settingsRaw.projectModelOverrides }

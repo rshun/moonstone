@@ -165,6 +165,19 @@ test("SAFE-01 end-to-end store & UI flow: R-35 sanitization, P-08 footprint, R-3
           updatedAt: "2026-12-26T00:00:00Z",
         },
       ],
+      projectMemories: [
+        {
+          id: "mem_allowlist_rule",
+          projectId: "proj_alpha",
+          category: "decision",
+          title: "Explicit backup allowlist",
+          content: "Never export raw secretId or local workDir into .mbkp archives.",
+          status: "active",
+          injectionMode: "on_demand",
+          createdAt: "2026-12-25T00:00:00Z",
+          updatedAt: "2026-12-26T00:00:00Z",
+        },
+      ],
       turnAdoptionsByChat: {
         [chatId]: {
           m_u1: {
@@ -316,7 +329,8 @@ test("SAFE-01 end-to-end store & UI flow: R-35 sanitization, P-08 footprint, R-3
     assert.equal(created.manifest.backupStatus, "complete");
     assert.equal(created.manifest.includesUsageLedger, false);
     assert.equal(created.manifest.usageLedgerRecordCount, 0);
-    assert.ok(created.manifest.scope.notApplicable.includes("project_memory_v1_3"));
+    assert.ok(created.manifest.scope.included.includes("project_memory"));
+    assert.ok(created.manifest.scope.notApplicable.includes("workflows_v1_4"));
 
     const rawBackupStr = bridge.getRawMemoryBackupArchiveForTests("clean_v125.mbkp");
     assert.ok(rawBackupStr);
@@ -414,6 +428,8 @@ test("SAFE-01 end-to-end store & UI flow: R-35 sanitization, P-08 footprint, R-3
     assert.equal(store.activeProgressList.length, 0);
     assert.equal(Object.keys(store.chatDraftsByChat).length, 0);
     assert.equal(store.turnAdoptionsByChat[chatId].m_u1.adoptedVersionId, "v_final");
+    assert.equal(store.projectMemories.length, 1);
+    assert.equal(store.projectMemories[0].id, "mem_allowlist_rule");
 
     // P-08 inside isolated copy: totalPhysicalBytes does NOT double-count restoredCopiesBytes
     const fpInCopy = await store.refreshStorageFootprint();

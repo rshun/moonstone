@@ -338,54 +338,66 @@ fn build_direct_prompt(
         .collect::<Vec<_>>());
     let is_writable_build =
         supported(provider) && direct_mode == "build" && bound_work_dir.is_some();
+    let is_accept_edits_only = matches!(provider, "antigravity" | "grok");
     let provider_label = direct_provider_label(provider);
     let read_blocked = is_file_read_tool_blocked(blocked_retry_tools);
     let dir_notice = if read_blocked {
         String::new()
     } else if let Some(dir) = bound_work_dir {
+        let git_summary = match pinned_git_summary {
+            Some(pinned) => pinned.to_owned(),
+            None => crate::project_files::summarize_readonly_git_head(dir).unwrap_or_default(),
+        };
         if is_writable_build {
             native_format!(
-                "Writable project folder: {}. In {} build mode, you may read, create and modify workspace files inside this folder only. Never modify outside paths or run destructive system commands.\n", "当前已绑定项目可写工作目录：{}。你处于 {} build（可写）模式，可以直接读取、创建和修改该目录内的工作区文件，但仍禁止修改工作区外路径或执行破坏性系统命令。\n",
+                "Writable project folder: {}. In {} build mode, you may read, create and modify workspace files inside this folder only. Never modify outside paths or run destructive system commands.\n{}", "当前已绑定项目可写工作目录：{}。你处于 {} build（可写）模式，可以直接读取、创建和修改该目录内的工作区文件，但仍禁止修改工作区外路径或执行破坏性系统命令。\n{}",
                 dir.to_string_lossy(),
-                provider_label
+                provider_label,
+                git_summary
             )
         } else {
-            let git_summary = match pinned_git_summary {
-                Some(pinned) => pinned.to_owned(),
-                None => crate::project_files::summarize_readonly_git_head(dir).unwrap_or_default(),
-            };
             native_format!(
-                "Read-only project folder: {}. In Plan mode use only built-in read-only file and search tools (read_file / view_file / list_dir / grep_search / find_by_name) on ordinary source and documentation here. Never read .git/ (including HEAD and index), .env*, protected hidden files or paths outside this folder including ~/.gemini, SKILL.md or global rules. Never run terminal commands (such as run_command) or invoke external MCP tools requiring approval (such as rag-mcp__* or other *__* MCP tools), or modify files.\n{}", "当前已绑定项目只读工作目录：{}。你可以在只读/Plan 边界内仅使用内置只读文件与检索工具（read_file / view_file / list_dir / grep_search / find_by_name）直接读取该目录下的普通源码与文档文件，但严禁读取 .git/ 目录（如 .git/HEAD、.git/index）、.env* 等受保护隐藏文件，也请勿读取该工作目录以外的路径（例如用户主目录 ~/.gemini 下的 SKILL.md 或全局规则文件），同时严禁调用任何终端命令（如 run_command）、严禁调用需弹窗审批的外部 MCP 工具（如 rag-mcp__* 等）或修改工作区文件。\n{}",
+                "Read-only project folder: {}. In Plan mode use only built-in read-only file and search tools (read_file / view_file / list_dir / grep_search / find_by_name) on ordinary source and documentation here. Never read .git/ (including HEAD and index), .env*, protected hidden files or paths outside this folder including ~/.gemini, SKILL.md or global rules. Never run terminal commands (such as Bash or run_command) or invoke external MCP tools requiring approval (such as rag-mcp__* or other *__* MCP tools), or modify files.\n{}", "当前已绑定项目只读工作目录：{}。你可以在只读/Plan 边界内仅使用内置只读文件与检索工具（read_file / view_file / list_dir / grep_search / find_by_name）直接读取该目录下的普通源码与文档文件，但严禁读取 .git/ 目录（如 .git/HEAD、.git/index）、.env* 等受保护隐藏文件，也请勿读取该工作目录以外的路径（例如用户主目录 ~/.gemini 下的 SKILL.md 或全局规则文件），同时严禁调用任何终端命令（如 Bash、run_command）、严禁调用需弹窗审批的外部 MCP 工具（如 rag-mcp__* 等）或修改工作区文件。\n{}",
                 dir.to_string_lossy(),
                 git_summary
             )
         }
     } else {
-        native_text!("No project folder linked. Do not use local file or directory tools, external MCP tools requiring approval (such as rag-mcp__*), or access disk, including SKILL.md or global rules. Answer from the conversation alone.\n", "当前话题尚未绑定本机项目工作目录，请勿调用本地文件读取、目录检索工具或需弹窗审批的外部 MCP 工具（如 rag-mcp__* 等），也不要读取任何 SKILL.md 或全局规则文件，直接基于下方对话上下文作答。\n").to_owned()
+        native_text!("No project folder linked. Do not use local file or directory tools, terminal commands (such as Bash or run_command), external MCP tools requiring approval (such as rag-mcp__*), or access disk, including SKILL.md or global rules. Answer from the conversation alone.\n", "当前话题尚未绑定本机项目工作目录，请勿调用本地文件读取、目录检索工具、终端命令（如 Bash、run_command）或需弹窗审批的外部 MCP 工具（如 rag-mcp__* 等），也不要读取任何 SKILL.md 或全局规则文件，直接基于下方对话上下文作答。\n").to_owned()
     };
     let retry_notice = blocked_retry_tools
         .filter(|tools| !tools.is_empty())
         .map(|tools| {
             if read_blocked {
                 native_format!(
-                    "Noninteractive mode blocked tools requiring approval ({}). Do not retry any local file reads, directory searches, terminal commands, external skills or MCP tools, including .git/*, SKILL.md or global rules. Answer solely from the supplied conversation.\n", "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。本轮重试严禁调用任何本地文件读取、目录检索、终端命令或外部技能/MCP 工具（包括不要读取任何 .git/*、SKILL.md 或全局规则文件），请仅依据下方已提供的对话记录直接完成分析并给出最终结论。\n",
+                    "Noninteractive mode blocked tools requiring approval ({}). Do not retry any local file reads, directory searches, terminal commands (including Bash and run_command), external skills or MCP tools, including .git/*, SKILL.md or global rules. Answer solely from the supplied conversation.\n", "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。本轮重试严禁调用任何本地文件读取、目录检索、终端命令（含 Bash、run_command）或外部技能/MCP 工具（包括不要读取任何 .git/*、SKILL.md 或全局规则文件），请仅依据下方已提供的对话记录直接完成分析并给出最终结论。\n",
+                    tools.join("、")
+                )
+            } else if is_writable_build {
+                native_format!(
+                    "Noninteractive mode blocked tools requiring approval ({}). Never retry these tools, run terminal commands (including Bash and run_command), or call external MCP tools requiring approval. Use only workspace file read, search and edit tools inside the working folder to complete the requested edits and give a final result.\n", "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。请勿再次调用这些工具，严禁调用任何终端命令（如 Bash、run_command）或外部审批型 MCP 工具；请仅使用工作区文件读写与检索工具直接完成修改并给出最终结论。\n",
                     tools.join("、")
                 )
             } else {
                 native_format!(
-                    "Noninteractive mode blocked tools requiring approval ({}). Never retry these tools, run terminal commands including run_command, or read .git/, .env*, external SKILL.md or global rules. Use only read-only search tools on ordinary source inside the working folder and give a complete analysis.\n", "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。请勿再次调用这些工具，严禁调用任何终端命令（如 run_command），也严禁读取 .git/ 目录（如 .git/HEAD）、.env* 或工作区外的 SKILL.md / 全局规则文件；请仅使用只读文件检索工具读取工作目录内的普通源码文件，直接完成分析并给出独立结论。\n",
+                    "Noninteractive mode blocked tools requiring approval ({}). Never retry these tools, run terminal commands (including Bash and run_command), or read .git/, .env*, external SKILL.md or global rules. Use only read-only search tools on ordinary source inside the working folder and give a complete analysis.\n", "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。请勿再次调用这些工具，严禁调用任何终端命令（如 Bash、run_command），也严禁读取 .git/ 目录（如 .git/HEAD）、.env* 或工作区外的 SKILL.md / 全局规则文件；请仅使用只读文件检索工具读取工作目录内的普通源码文件，直接完成分析并给出独立结论。\n",
                     tools.join("、")
                 )
             }
         })
         .unwrap_or_default();
-    let base_guard = if is_writable_build {
+    let base_guard = if is_writable_build && is_accept_edits_only {
+        native_format!(
+            "Noninteractive {} build (accept-edits) mode. File read, create and edit tools inside the workspace are pre-approved, whereas terminal commands (Bash, bash, run_command, shell, powershell, cmd, git) and external MCP tools requiring approval (such as rag-mcp__*) cannot prompt for approval and will abort the turn. Rely on the host-supplied Git branch summary instead of running git commands, complete workspace file edits directly with file tools, and provide the final result in one turn without progress-only replies.\n", "当前处于无交互 {} build（accept-edits 可写）模式（工作区文件读取、新建与编辑工具已获授权，但后台无法弹窗审批 Bash / bash / run_command / shell / powershell / cmd / git 等任何终端命令及 rag-mcp__* 等需审批外部 MCP 工具——调用它们会立即中断本轮修改；请直接使用宿主已预采集的 Git 分支摘要代替终端 Git 检查，仅通过文件读写工具直接完成代码修改并在单轮内给出最终结论，不要停留在过渡句）。\n",
+            provider_label
+        )
+    } else if is_writable_build {
         native_format!(
             "Noninteractive {} build mode. No approval dialogs available. Complete edits and verification and provide the final result in one turn without progress-only replies.\n", "当前处于无交互 {} build（可写）模式（后台无法弹窗审批交互式确认，请直接完成文件修改与验证并在单轮内一次性给出完整结果与最终结论，不要停留在“我先去核对/修改……”之类的过渡句）。\n",
             provider_label
         )
     } else {
-        native_text!("Noninteractive read-only Plan mode. These sandbox restrictions take precedence over terminal checks in global AGENTS.md and any mandatory external MCP rules in global SKILL.md files (such as rag-check-first). No approvals for commands or external MCP tools are possible. Never invoke run_command, shell, git, any terminal command, or external MCP tools requiring approval (such as rag-mcp__* or other *__* MCP tools), even read-only. Doing so interrupts the session. Never read .git/ or modify any file.\nUse conversation materials and ordinary read-only workspace source to give a complete analysis and conclusion in one turn without progress-only replies.\n", "当前处于无交互只读/Plan 对话模式（此无交互沙箱约束优先级高于全局 AGENTS.md 中的终端检查步骤以及任何全局 SKILL.md 中要求前置调用外部 MCP 的规则，如 rag-check-first 等：后台无法弹窗审批任何终端命令或外部 MCP 工具，严禁调用 run_command / shell / git 等任何终端命令，也严禁调用需弹窗审批的外部 MCP 工具如 rag-mcp__* 等——即便是只读调用也会被立即拒绝并中断会话；严禁读取 .git/ 目录或修改任何文件）。\n请优先基于对话材料与工作区普通只读源码文件在单轮内一次性给出完整分析与最终结论，不要停留在“我先去核对/查询……”之类的过渡句。\n").to_owned()
+        native_text!("Noninteractive read-only Plan mode. These sandbox restrictions take precedence over terminal checks in global AGENTS.md and any mandatory external MCP rules in global SKILL.md files (such as rag-check-first). No approvals for commands or external MCP tools are possible. Never invoke Bash, bash, run_command, shell, powershell, cmd, git, any terminal command, or external MCP tools requiring approval (such as rag-mcp__* or other *__* MCP tools), even read-only. Doing so interrupts the session. Never read .git/ or modify any file.\nUse conversation materials and ordinary read-only workspace source to give a complete analysis and conclusion in one turn without progress-only replies.\n", "当前处于无交互只读/Plan 对话模式（此无交互沙箱约束优先级高于全局 AGENTS.md 中的终端检查步骤以及任何全局 SKILL.md 中要求前置调用外部 MCP 的规则，如 rag-check-first 等：后台无法弹窗审批任何终端命令或外部 MCP 工具，严禁调用 Bash / bash / run_command / shell / powershell / cmd / git 等任何终端命令，也严禁调用需弹窗审批的外部 MCP 工具如 rag-mcp__* 等——即便是只读调用也会被立即拒绝并中断会话；严禁读取 .git/ 目录或修改任何文件）。\n请优先基于对话材料与工作区普通只读源码文件在单轮内一次性给出完整分析与最终结论，不要停留在“我先去核对/查询……”之类的过渡句。\n").to_owned()
     };
     match system_prompt.filter(|s| !s.is_empty()) {
         Some(sys) => native_format!(
@@ -663,7 +675,7 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
             ]);
             #[cfg(not(windows))]
             cmd.args(["--sandbox", "enabled"]);
-            if opts.strict_readonly_fallback {
+            if perm_mode == "plan" {
                 cmd.args(["--tools", "read_file,list_dir,grep"]);
             }
             if let Some(eff) = opts.reasoning_effort.filter(|&e| e != "none") {
@@ -1643,17 +1655,28 @@ pub(super) fn run(
             // retry once while KEEPING `--add-dir` read access so the CLI can still read source files.
             if !is_file_read_tool_blocked(Some(&blocked_tools)) && bound_work_dir.is_some() {
                 let first_label = blocked_tools.join("、");
+                let keep_build = direct_mode == "build";
                 emit_status_reset(
                     app,
                     &id,
-                    &native_format!("Blocked {first_label}. Retrying with read-only source access…", "无交互模式拦截了 {first_label}，正在保留源码只读权限重新生成…"),
+                    &if keep_build {
+                        native_format!(
+                            "Blocked {first_label}. Retrying with workspace file tools only…",
+                            "无交互模式拦截了 {first_label}，正在保留工作区文件编辑权限重新生成…"
+                        )
+                    } else {
+                        native_format!(
+                            "Blocked {first_label}. Retrying with read-only source access…",
+                            "无交互模式拦截了 {first_label}，正在保留源码只读权限重新生成…"
+                        )
+                    },
                 );
                 let keep_dir_retry_opts = DirectRunOptions {
                     v2,
                     model: model.as_deref(),
                     images: &temp_images.0,
                     strict_readonly_fallback: false,
-                    direct_mode: "plan",
+                    direct_mode: if keep_build { "build" } else { "plan" },
                     reasoning_effort: effective_effort,
                     bound_work_dir: bound_work_dir.as_deref(),
                 };
@@ -1673,9 +1696,17 @@ pub(super) fn run(
                 )? {
                     DirectParseOutcome::Completed(mut completion) => {
                         completion.result.duration_ms = started.elapsed().as_millis() as u64;
-                        completion.result.content.push_str(&native_format!(
-                            "\n\n> ℹ️ The CLI cannot request interactive approval for {first_label}. Analysis used read-only source access without terminal commands.", "\n\n> ℹ️ 无交互只读模式说明：本机 CLI 无法在后台弹窗审批工具（{first_label}），已自动切换无终端只读源码分析模式完成结论。"
-                        ));
+                        if keep_build {
+                            completion.result.content.push_str(&native_format!(
+                                "\n\n> ℹ️ The CLI cannot request interactive approval for {first_label}. Completed using workspace file tools without terminal commands.",
+                                "\n\n> ℹ️ 无交互可写模式说明：本机 CLI 无法在后台弹窗审批终端工具（{first_label}），已跳过终端命令并通过工作区文件工具完成操作。"
+                            ));
+                        } else {
+                            completion.result.content.push_str(&native_format!(
+                                "\n\n> ℹ️ The CLI cannot request interactive approval for {first_label}. Analysis used read-only source access without terminal commands.",
+                                "\n\n> ℹ️ 无交互只读模式说明：本机 CLI 无法在后台弹窗审批工具（{first_label}），已自动切换无终端只读源码分析模式完成结论。"
+                            ));
+                        }
                         record_direct_completion(
                             data_dir,
                             provider,
@@ -1801,7 +1832,7 @@ mod tests {
                 if name == "grok" {
                     assert!(args.contains(&"streaming-json"));
                     assert!(args.contains(&"--no-subagents"));
-                    assert_eq!(args.contains(&"--tools"), fallback);
+                    assert!(args.windows(2).any(|w| w == ["--tools", "read_file,list_dir,grep"]));
                 }
             }
         }
@@ -1938,6 +1969,12 @@ mod tests {
                 build_args.windows(2).any(|w| w == expected_pair),
                 "expected {expected_pair:?} for {p}, got {build_args:?}"
             );
+            if p == "grok" {
+                assert!(
+                    !build_args.contains(&"--tools"),
+                    "grok build mode must preserve file write/edit tools"
+                );
+            }
         }
 
         // Verify reasoning_effort mapping across direct CLIs
@@ -2141,7 +2178,8 @@ mod tests {
         assert!(prompt_with_dir.contains("demo"));
         assert!(prompt_with_dir.contains("rag-mcp__search_knowledge"));
         assert!(prompt_with_dir.contains("严禁读取 .git/ 目录"));
-        assert!(prompt_with_dir.contains("严禁调用 run_command"));
+        assert!(prompt_with_dir.contains("Bash"));
+        assert!(prompt_with_dir.contains("run_command"));
 
         // Pinned snapshot Git summary is preserved verbatim without re-reading disk
         let pinned_prompt = build_direct_prompt(
@@ -2154,13 +2192,18 @@ mod tests {
         );
         assert!(pinned_prompt.contains("PINNED_GIT_SUMMARY_MARKER"));
 
-        // When bound_work_dir is an actual Git repository, read-only prompt pre-injects branch summary
+        // When bound_work_dir is an actual Git repository, both Plan and Build prompts pre-inject branch summary
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
         let agy_repo_prompt =
             build_direct_prompt(&turns, Some(&repo_root), None, "antigravity", "plan", None);
+        let agy_build_prompt =
+            build_direct_prompt(&turns, Some(&repo_root), None, "antigravity", "build", None);
+        assert!(agy_build_prompt.contains("accept-edits 可写"));
+        assert!(agy_build_prompt.contains("Bash"));
         if repo_root.join(".git").exists() {
             assert!(agy_repo_prompt.contains("宿主已预采集只读 Git 摘要"));
             assert!(agy_repo_prompt.contains("当前分支 ="));
+            assert!(agy_build_prompt.contains("宿主已预采集只读 Git 摘要"));
         }
 
         // When ReadFile is blocked on retry, dir_notice is suppressed to avoid contradictory instructions
