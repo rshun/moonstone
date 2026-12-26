@@ -523,6 +523,7 @@ fn project_portable_workbench_state(raw_json: Option<&str>) -> Result<ProjectedW
         "groupFolded",
         "groupFoldedById",
         "messageFontSize",
+        "messageFontFamily",
         "closeToTray",
         "globalShortcut",
         "customShortcuts",

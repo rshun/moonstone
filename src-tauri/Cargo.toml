@@ -1,6 +1,6 @@
 [package]
 name = "moonstone"
-version = "1.3.0"
+version = "1.3.1"
 description = "Cross-platform multi-AI desktop workbench"
 authors = ["moonstone"]
 edition = "2021"

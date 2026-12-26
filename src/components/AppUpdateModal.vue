@@ -54,7 +54,10 @@ function handleBackdropClick(): void {
 <template>
   <div
     v-if="store.appUpdateModalOpen && info"
-    class="mf-modal-backdrop"
+    class="mf-modal-backdrop mf-modal-backdrop-confirm"
+    role="dialog"
+    aria-modal="true"
+    data-testid="app-update-modal"
     @click.self="handleBackdropClick"
   >
     <div class="mf-modal mf-modal-wide">
@@ -83,6 +86,9 @@ function handleBackdropClick(): void {
       </div>
 
       <div class="mf-modal-body">
+        <div class="mf-ops-hint-box" style="font-weight: 600; margin-bottom: 10px">
+          {{ t("appUpdate.promptLead", { ver: info.latest_version }) }}
+        </div>
         <div class="mf-update-summary-card">
           <div class="mf-update-ver-flow">
             <span class="mf-ver-badge">v{{ info.current_version }}</span>

@@ -873,6 +873,11 @@ export interface PersistedChatDraft {
   updatedAt: string;
 }
 
+export interface SystemFontInfo {
+  family: string;
+  localizedName?: string;
+}
+
 export interface PersistedWorkbenchState {
   locale?: UiLocale;
   themeMode?: ThemeMode;
@@ -891,6 +896,7 @@ export interface PersistedWorkbenchState {
   groupFolded?: boolean;
   groupFoldedById?: Record<string, boolean>;
   messageFontSize?: number;
+  messageFontFamily?: string;
   closeToTray?: boolean;
   globalShortcut?: string;
   customShortcuts?: Record<string, string>;

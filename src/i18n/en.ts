@@ -1526,4 +1526,23 @@ export const en: Record<keyof typeof zhCN, string> = {
   "memory.toastExtracted": "✨ Extracted {count} candidate draft(s) for review",
   "memory.toastExtractEmpty": "No structured memory candidates found in selected materials",
   "memory.errRequired": "Please enter a memory title and content",
+
+  // v1.3.1 Immediate Update Prompt & Chat Dialog Font Selector
+  "appUpdate.promptLead": "New version Moonstone v{ver} is ready. Would you like to update now?",
+  "settings.fontFamily": "Chat Font",
+  "settings.fontFamilyDesc": "Applies only to chat prose, reports, and the input box; Markdown inline code and code blocks always remain fixed monospace.",
+  "settings.fontPresetGroup": "Curated Presets",
+  "settings.fontSystemGroup": "Installed System Fonts ({count})",
+  "settings.fontPresetDefault": "System Default Sans (Recommended)",
+  "settings.fontPresetModernSans": "Modern Clean Sans (HarmonyOS / MiSans / Source Han Sans)",
+  "settings.fontPresetSerif": "Editorial Serif (Georgia / Source Han Serif / Songti)",
+  "settings.fontPresetWenkai": "Calligraphic Kaiti (LXGW WenKai / Kaiti)",
+  "settings.fontPresetMono": "Developer Monospace Prose (JetBrains Mono / Sarasa)",
+  "settings.fontSearchPlaceholder": "Filter installed system fonts (e.g. Segoe / Georgia / Inter)…",
+  "settings.fontRescanTitle": "Rescan installed system fonts",
+  "settings.fontResetDefault": "Default",
+  "settings.fontLoadingHint": "Loading system fonts…",
+  "settings.fontNoSystemMatch": "No matching installed system fonts",
+  "settings.fontPreviewProse": "Moonstone multi-AI preview: clean bilingual typography while inline ",
+  "settings.fontPreviewProseTail": " and code blocks below stay fixed monospace.",
 };

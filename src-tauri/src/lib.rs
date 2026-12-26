@@ -21,6 +21,7 @@ mod api_chat;
 mod backup;
 mod discovery;
 mod extensions;
+mod fonts;
 mod mcp_client;
 mod mcp_toml;
 mod migration;
@@ -1252,6 +1253,7 @@ pub fn run() {
             backup::get_active_workspace_copy,
             backup::switch_active_workspace_copy,
             api_chat::probe_local_model_services,
+            fonts::list_system_fonts,
             sync::detect_cloud_sync_dirs,
             sync::get_local_device_info,
             sync::sync_write_device_state,

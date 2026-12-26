@@ -1524,4 +1524,23 @@ export const zhCN = {
   "memory.toastExtracted": "✨ 已提取 {count} 条候选记忆草稿，请核对确认",
   "memory.toastExtractEmpty": "未从所选材料中提炼出新的结构化记忆条目",
   "memory.errRequired": "请填写记忆标题与正文内容",
+
+  // v1.3.1 Immediate Update Prompt & Chat Dialog Font Selector
+  "appUpdate.promptLead": "检测到新版本 Moonstone v{ver}，是否立即下载并更新？",
+  "settings.fontFamily": "对话字体",
+  "settings.fontFamilyDesc": "仅作用于对话消息正文、报告与输入框；Markdown 行内代码与代码块固定保持等宽代码字体。",
+  "settings.fontPresetGroup": "精选跨平台预设",
+  "settings.fontSystemGroup": "本机已安装字体 ({count})",
+  "settings.fontPresetDefault": "系统默认无衬线（推荐）",
+  "settings.fontPresetModernSans": "现代清晰黑体（鸿蒙黑体 / MiSans / 思源黑体）",
+  "settings.fontPresetSerif": "人文衬线 / 长文宋体（思源宋体 / Songti / Georgia）",
+  "settings.fontPresetWenkai": "书卷楷体（霞鹜文楷 / 楷体）",
+  "settings.fontPresetMono": "开发者等宽对话（JetBrains Mono / 更纱黑体）",
+  "settings.fontSearchPlaceholder": "筛选本机已安装字体（如 雅黑 / 楷体 / Inter）…",
+  "settings.fontRescanTitle": "重新读取本机已安装字体",
+  "settings.fontResetDefault": "默认",
+  "settings.fontLoadingHint": "正在读取本机字体…",
+  "settings.fontNoSystemMatch": "未找到匹配的本机字体",
+  "settings.fontPreviewProse": "Moonstone 多模型协同预览：中英文排版清晰自然，行内代码 ",
+  "settings.fontPreviewProseTail": " 与下方代码块固定保持等宽字体。",
 } as const;
