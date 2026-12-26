@@ -17,7 +17,6 @@ import type {
   CloudSyncCandidate,
   DetectedExtensionPaths,
   DiscoveredAiProject,
-  DiscoveredLocalBot,
   ExtensionsConfig,
   GitContextSnapshot,
   GitExecutionSnapshot,
@@ -100,11 +99,6 @@ export async function hasApiSecret(secretId: string): Promise<boolean> {
 export async function deleteApiSecret(secretId: string): Promise<void> {
   if (!isTauriRuntime() || !secretId) return;
   return tauriInvoke("delete_api_secret", { secretId });
-}
-
-export async function loadLocalBotToken(secretId: string): Promise<string> {
-  if (!isTauriRuntime() || !secretId) return "";
-  return tauriInvoke<string>("load_local_bot_token", { secretId });
 }
 
 export async function requestApiChat(
@@ -1313,38 +1307,6 @@ export async function openAttachmentNative(
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
-export async function discoverLocalBots(): Promise<DiscoveredLocalBot[]> {
-  if (!isTauriRuntime()) {
-    return [];
-  }
-  return tauriInvoke<DiscoveredLocalBot[]>("discover_local_bots");
-}
-
-export async function startLocalBot(exePath: string, workDir: string): Promise<void> {
-  if (!isTauriRuntime()) {
-    throw new Error(msgText("useTheDesktopAppToStartLocal"));
-  }
-  await tauriInvoke<void>("start_local_bot", { exePath, workDir });
-}
-
-export async function setLocalBotAutostart(
-  exePath: string,
-  workDir: string,
-  enable: boolean,
-): Promise<boolean> {
-  if (!isTauriRuntime()) {
-    throw new Error(msgText("useTheDesktopAppToConfigureStartup"));
-  }
-  return tauriInvoke<boolean>("set_local_bot_autostart", { exePath, workDir, enable });
-}
-
-export async function readLocalBotLog(logPath: string, tailBytes = 32768): Promise<string> {
-  if (!isTauriRuntime()) {
-    return msgText("logsDesktopRequired");
-  }
-  return tauriInvoke<string>("read_local_bot_log", { logPath, tailBytes });
-}
-
 export async function recordBotUsageNative(input: BotUsageRecordInput): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   return tauriInvoke<boolean>("record_bot_usage", { input });
@@ -1416,7 +1378,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "1.2.3"): Promise<string> {
+export async function getAppVersionNative(fallback = "1.2.4"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -1428,7 +1390,7 @@ export async function getAppVersionNative(fallback = "1.2.3"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "1.2.3"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "1.2.4"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }

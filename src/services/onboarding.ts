@@ -2,7 +2,6 @@ import { msgText } from "../i18n/messages.ts";
 import type {
   ApiProfile,
   BotConfig,
-  DiscoveredLocalBot,
 } from "../types/workbench.ts";
 
 export interface OnboardingCliPreset {
@@ -231,16 +230,4 @@ export function isProviderAlreadyAdded(
     }
     return true;
   });
-}
-
-export function isLocalInstanceAlreadyAdded(
-  inst: DiscoveredLocalBot,
-  existingBots: BotConfig[],
-): boolean {
-  return existingBots.some(
-    (b) =>
-      !b.api &&
-      ((b.managedId && b.managedId === inst.id) ||
-        ((b.host || "127.0.0.1") === (inst.host || "127.0.0.1") && b.port === inst.port)),
-  );
 }

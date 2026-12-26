@@ -5,26 +5,47 @@ import { useI18n, type I18nKey } from "@/i18n";
 import { BUILT_IN_QUICK_SNIPPETS } from "@/services/workspace";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type {
+  BotConfig,
   CloudSyncCandidate,
   ColorPalette,
   DetectedExtensionPathItem,
+  EngineProviderConfig,
   McpServerSummary,
   McpSourceEntry,
   QuickSnippet,
+  ReasoningEffort,
   ThemeMode,
   UsageLedgerSummary,
   UsageTotals,
 } from "@/types/workbench";
 import { THEME_PALETTES } from "@/utils/icons";
 import {
+  isDirect,
+  isLocalModelProvider,
+  isValidReasoningEffort,
+} from "@/services/apiChat";
+import {
+  buildApiProfileForEngineModel,
+  CLI_DEFAULT_MODEL_KEY,
+  findBotForEngineModel,
+  findBuiltinEnginePreset,
+  listCandidateModelKeysForEngine,
+  rawModelFromKey,
+} from "@/services/engines";
+import {
+  checkApiProfile,
+  deleteApiSecret,
   detectCloudSyncDirsNative,
   getUsageLedgerSummaryNative,
+  hasApiSecret,
   pickAgentsMdFileNative,
   pickLocalDirectory,
   pickMcpConfigFileNative,
+  probeLocalModelServicesNative,
+  saveApiSecret,
 } from "@/utils/nativeBridge";
 
-const props = defineProps<{ open: boolean }>();
+const props = defineProps<{ open: boolean; initialTab?: string | null }>();
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const store = useWorkbenchStore();
@@ -42,6 +63,8 @@ type SettingsTab =
   | "general"
   | "appearance"
   | "shortcuts"
+  | "models"
+  | "api"
   | "skills"
   | "mcp"
   | "snippets"
@@ -51,6 +74,356 @@ type SettingsTab =
   | "about";
 
 const activeTab = ref<SettingsTab>("general");
+
+// --- Engines (Models & API) Tab State ---
+const selectedModelEngineId = ref<string>("antigravity");
+const selectedApiEngineId = ref<string>("deepseek");
+const engineSecretDraft = ref<string>("");
+const engineHasSavedSecret = reactive<Record<string, boolean>>({});
+const engineStatusMsg = reactive<Record<string, string>>({});
+const engineBusy = reactive<Record<string, boolean>>({});
+const engineFetchingModels = reactive<Record<string, boolean>>({});
+const engineNewModelInput = reactive<Record<string, string>>({});
+const engineBaseUrlConfirm = reactive<Record<string, boolean>>({});
+const engineInitialBaseUrl = reactive<Record<string, string>>({});
+const engineBuildConfirm = reactive<Record<string, boolean>>({});
+const scanningLocalEnvironment = ref<boolean>(false);
+const localEnvReadyMap = reactive<Record<string, boolean>>({});
+const replacingBotId = ref<string | null>(null);
+const replacementModelDraft = ref<string>("");
+const blockedRemovalNotice = ref<{
+  engineId: string;
+  botId: string;
+  botName: string;
+  projectCount: number;
+} | null>(null);
+
+const modelTabEngines = computed<EngineProviderConfig[]>(() =>
+  store.engineProviders.filter((e) => e.tab === "models"),
+);
+const apiTabEngines = computed<EngineProviderConfig[]>(() =>
+  store.engineProviders.filter((e) => e.tab === "api"),
+);
+
+const enabledLocalModelsCount = computed<number>(() =>
+  store.enabledModels.filter(
+    (b) => b.api && (isDirect(b.api.provider) || isLocalModelProvider(b.api.provider)),
+  ).length,
+);
+const enabledApiModelsCount = computed<number>(() =>
+  store.enabledModels.filter(
+    (b) => b.api && !isDirect(b.api.provider) && !isLocalModelProvider(b.api.provider),
+  ).length,
+);
+
+const activeModelEngine = computed<EngineProviderConfig | null>(() => {
+  const list = modelTabEngines.value;
+  return list.find((e) => e.id === selectedModelEngineId.value) ?? list[0] ?? null;
+});
+const activeApiEngine = computed<EngineProviderConfig | null>(() => {
+  const list = apiTabEngines.value;
+  return list.find((e) => e.id === selectedApiEngineId.value) ?? list[0] ?? null;
+});
+
+function countEnabledModelsForEngine(engineId: string): number {
+  return store.bots.filter((b) => b.providerId === engineId && b.enabled).length;
+}
+
+async function refreshEngineSecretPresence(eng: EngineProviderConfig | null): Promise<void> {
+  if (!eng || isDirect(eng.provider) || isLocalModelProvider(eng.provider) || !eng.secretId) {
+    return;
+  }
+  engineInitialBaseUrl[eng.id] = (eng.baseUrl || "").trim();
+  try {
+    engineHasSavedSecret[eng.id] = await hasApiSecret(eng.secretId);
+  } catch {
+    engineHasSavedSecret[eng.id] = false;
+  }
+}
+
+watch(activeApiEngine, (eng) => {
+  engineSecretDraft.value = "";
+  replacingBotId.value = null;
+  blockedRemovalNotice.value = null;
+  void refreshEngineSecretPresence(eng);
+});
+
+watch(activeModelEngine, () => {
+  replacingBotId.value = null;
+  blockedRemovalNotice.value = null;
+});
+
+watch(
+  () => props.initialTab,
+  (tab) => {
+    if (tab && ["general", "appearance", "shortcuts", "models", "api", "skills", "mcp", "snippets", "agentsMd", "sync", "usage", "about"].includes(tab)) {
+      activeTab.value = tab as SettingsTab;
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  () => store.settingsOpenRequest?.seq,
+  () => {
+    const reqTab = store.settingsOpenRequest?.tab;
+    if (reqTab && ["models", "api", "general", "appearance", "shortcuts", "skills", "mcp", "snippets", "agentsMd", "sync", "usage", "about"].includes(reqTab)) {
+      activeTab.value = reqTab as SettingsTab;
+    }
+  },
+);
+
+async function scanAllLocalEngines(): Promise<void> {
+  if (scanningLocalEnvironment.value) return;
+  scanningLocalEnvironment.value = true;
+  try {
+    const cliEngines = modelTabEngines.value.filter((e) => isDirect(e.provider));
+    await Promise.allSettled(
+      cliEngines.map(async (eng) => {
+        try {
+          const probe = buildApiProfileForEngineModel(eng, CLI_DEFAULT_MODEL_KEY);
+          await checkApiProfile(probe);
+          localEnvReadyMap[eng.id] = true;
+        } catch {
+          localEnvReadyMap[eng.id] = false;
+        }
+      }),
+    );
+    try {
+      const localSvcs = await probeLocalModelServicesNative();
+      for (const svc of localSvcs) {
+        localEnvReadyMap[svc.provider] = svc.reachable;
+        if (svc.reachable && svc.models.length > 0) {
+          const eng = modelTabEngines.value.find((e) => e.id === svc.provider);
+          if (eng) {
+            await store.saveEngineProvider({
+              ...eng,
+              baseUrl: eng.baseUrl?.trim() || svc.baseUrl,
+              cachedModels: Array.from(new Set([...(eng.cachedModels || []), ...svc.models])),
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore local service probe error in non-desktop environments
+    }
+  } finally {
+    scanningLocalEnvironment.value = false;
+  }
+}
+
+async function handlePatchEngine(
+  eng: EngineProviderConfig,
+  patch: Partial<EngineProviderConfig>,
+): Promise<void> {
+  if (patch.directMode === "build" && eng.directMode !== "build" && !engineBuildConfirm[eng.id]) {
+    engineStatusMsg[eng.id] = t("bot.msg.buildModeConfirmRequired");
+    return;
+  }
+  const initialUrl = engineInitialBaseUrl[eng.id] ?? (eng.baseUrl || "").trim();
+  const nextUrl = (patch.baseUrl ?? eng.baseUrl ?? "").trim();
+  if (
+    eng.tab === "api" &&
+    eng.authMode === "stored" &&
+    engineHasSavedSecret[eng.id] &&
+    nextUrl !== initialUrl &&
+    !engineBaseUrlConfirm[eng.id]
+  ) {
+    engineStatusMsg[eng.id] = t("bot.msg.baseUrlConfirmSave");
+    return;
+  }
+  await store.saveEngineProvider({ ...eng, ...patch });
+  engineInitialBaseUrl[eng.id] = nextUrl;
+  engineStatusMsg[eng.id] = "";
+}
+
+async function handleSaveEngineSecret(eng: EngineProviderConfig): Promise<void> {
+  const raw = engineSecretDraft.value.trim();
+  if (!raw || !eng.secretId) return;
+  engineBusy[eng.id] = true;
+  engineStatusMsg[eng.id] = "";
+  try {
+    await saveApiSecret(eng.secretId, raw);
+    engineHasSavedSecret[eng.id] = true;
+    engineSecretDraft.value = "";
+    await store.saveEngineProvider({ ...eng, authMode: "stored", enabled: true });
+    engineStatusMsg[eng.id] = t("engines.msgSecretSaved");
+  } catch (err) {
+    engineStatusMsg[eng.id] = err instanceof Error ? err.message : String(err);
+  } finally {
+    engineBusy[eng.id] = false;
+  }
+}
+
+async function handleClearEngineSecret(eng: EngineProviderConfig): Promise<void> {
+  if (!eng.secretId) return;
+  try {
+    await deleteApiSecret(eng.secretId);
+    engineHasSavedSecret[eng.id] = false;
+    engineSecretDraft.value = "";
+    engineStatusMsg[eng.id] = t("bot.msg.secretCleared");
+  } catch (err) {
+    engineStatusMsg[eng.id] = err instanceof Error ? err.message : String(err);
+  }
+}
+
+async function handleTestEngineConnection(eng: EngineProviderConfig): Promise<void> {
+  engineBusy[eng.id] = true;
+  engineStatusMsg[eng.id] = "";
+  try {
+    if (engineSecretDraft.value.trim() && eng.secretId && !isDirect(eng.provider)) {
+      await saveApiSecret(eng.secretId, engineSecretDraft.value.trim());
+      engineHasSavedSecret[eng.id] = true;
+      engineSecretDraft.value = "";
+    }
+    const candidates = listCandidateModelKeysForEngine(eng, store.bots);
+    const sampleModel = isDirect(eng.provider)
+      ? CLI_DEFAULT_MODEL_KEY
+      : (candidates[0] || "test-model");
+    const profile = buildApiProfileForEngineModel(eng, sampleModel);
+    await checkApiProfile(profile);
+    if (isDirect(eng.provider)) {
+      localEnvReadyMap[eng.id] = true;
+      engineStatusMsg[eng.id] = t("bot.msg.directCliFound");
+    } else {
+      engineStatusMsg[eng.id] = t("bot.msg.apiConfigValid");
+    }
+  } catch (err) {
+    engineStatusMsg[eng.id] = err instanceof Error ? err.message : String(err);
+  } finally {
+    engineBusy[eng.id] = false;
+  }
+}
+
+async function handleRefreshEngineModelList(eng: EngineProviderConfig): Promise<void> {
+  engineFetchingModels[eng.id] = true;
+  engineStatusMsg[eng.id] = "";
+  try {
+    if (engineSecretDraft.value.trim() && eng.secretId && !isDirect(eng.provider)) {
+      await saveApiSecret(eng.secretId, engineSecretDraft.value.trim());
+      engineHasSavedSecret[eng.id] = true;
+      engineSecretDraft.value = "";
+    }
+    const { models, missingModelIds } = await store.refreshEngineModels(eng.id);
+    if (models.length === 0) {
+      engineStatusMsg[eng.id] =
+        eng.provider === "codex"
+          ? t("bot.msg.codexCacheMissing")
+          : isDirect(eng.provider)
+            ? t("bot.msg.cliModelsUnsupported")
+            : t("bot.msg.apiModelsEmpty");
+    } else if (missingModelIds.length > 0) {
+      engineStatusMsg[eng.id] = t("engines.msgFetchedWithMissing", {
+        count: models.length,
+        missing: missingModelIds.length,
+      });
+    } else {
+      engineStatusMsg[eng.id] = t("bot.msg.modelsFetched", { count: models.length });
+    }
+  } catch (err) {
+    engineStatusMsg[eng.id] = err instanceof Error ? err.message : String(err);
+  } finally {
+    engineFetchingModels[eng.id] = false;
+  }
+}
+
+function getEnabledEntryForModel(eng: EngineProviderConfig, modelKey: string): BotConfig | undefined {
+  const found = findBotForEngineModel(eng.id, eng.provider, modelKey, store.bots);
+  return found?.enabled ? found : undefined;
+}
+
+async function handleToggleSubModel(
+  eng: EngineProviderConfig,
+  modelKey: string,
+  enable: boolean,
+): Promise<void> {
+  blockedRemovalNotice.value = null;
+  engineStatusMsg[eng.id] = "";
+  if (enable && engineSecretDraft.value.trim() && eng.secretId && !isDirect(eng.provider)) {
+    try {
+      await saveApiSecret(eng.secretId, engineSecretDraft.value.trim());
+      engineHasSavedSecret[eng.id] = true;
+      engineSecretDraft.value = "";
+    } catch (err) {
+      engineStatusMsg[eng.id] = err instanceof Error ? err.message : String(err);
+      return;
+    }
+  }
+  const res = await store.toggleEngineModelEnabled(eng.id, modelKey, enable);
+  if (!res.ok && res.reason === "has_private_projects" && res.botId) {
+    const bot = store.bots.find((b) => b.id === res.botId);
+    blockedRemovalNotice.value = {
+      engineId: eng.id,
+      botId: res.botId,
+      botName: bot?.name || modelKey,
+      projectCount: res.projectCount || 1,
+    };
+    startReplaceFlow(eng, res.botId);
+  }
+}
+
+async function handleAddCustomModelToEngine(eng: EngineProviderConfig): Promise<void> {
+  const raw = (engineNewModelInput[eng.id] || "").trim();
+  if (!raw) return;
+  await handleToggleSubModel(eng, raw, true);
+  engineNewModelInput[eng.id] = "";
+}
+
+function startReplaceFlow(eng: EngineProviderConfig, targetBotId: string): void {
+  replacingBotId.value = targetBotId;
+  const targetBot = store.bots.find((b) => b.id === targetBotId);
+  const candidates = listCandidateModelKeysForEngine(eng, store.bots).filter((k) => {
+    const existing = findBotForEngineModel(eng.id, eng.provider, k, store.bots);
+    return !existing || existing.id === targetBotId;
+  });
+  const currentRaw = targetBot?.api?.model || "";
+  const firstAlt = candidates.find((k) => rawModelFromKey(eng.provider, k) !== currentRaw);
+  replacementModelDraft.value = firstAlt ? rawModelFromKey(eng.provider, firstAlt) : "";
+}
+
+async function confirmReplaceModel(eng: EngineProviderConfig, targetBotId: string): Promise<void> {
+  const nextRaw = replacementModelDraft.value.trim();
+  if (!isDirect(eng.provider) && !nextRaw) {
+    engineStatusMsg[eng.id] = t("engines.msgReplacementRequired");
+    return;
+  }
+  try {
+    await store.replaceDeprecatedModel(
+      eng.id,
+      targetBotId,
+      nextRaw || CLI_DEFAULT_MODEL_KEY,
+    );
+    replacingBotId.value = null;
+    replacementModelDraft.value = "";
+    blockedRemovalNotice.value = null;
+    store.showToast(t("engines.msgReplacedSuccess"));
+  } catch (err) {
+    engineStatusMsg[eng.id] = err instanceof Error ? err.message : String(err);
+  }
+}
+
+async function handleCreateCustomApi(): Promise<void> {
+  const created = await store.addCustomCompatibleEngine();
+  selectedApiEngineId.value = created.id;
+}
+
+async function handleDeleteCustomApi(eng: EngineProviderConfig): Promise<void> {
+  const res = await store.deleteCustomCompatibleEngine(eng.id);
+  if (!res.ok && res.reason === "has_private_projects") {
+    engineStatusMsg[eng.id] = t("engines.msgCannotDeleteProviderWithProjects", {
+      count: res.projectCount || 1,
+    });
+    return;
+  }
+  if (res.ok) {
+    selectedApiEngineId.value = apiTabEngines.value[0]?.id || "deepseek";
+  }
+}
+
+async function handleChangeSubModelEffort(bot: BotConfig, rawVal: string): Promise<void> {
+  const nextEff: ReasoningEffort | undefined = isValidReasoningEffort(rawVal) ? rawVal : undefined;
+  await store.updateBotReasoningEffort(bot.id, nextEff);
+}
 const settingsModalRef = ref<HTMLElement | null>(null);
 const SETTINGS_MODAL_SIZE_KEY = "moonstone_settings_modal_size";
 
@@ -422,6 +795,10 @@ watch(
       syncActionNotice.value = "";
     } else if (tab === "usage") {
       void refreshUsageSummary();
+    } else if (tab === "models") {
+      void scanAllLocalEngines();
+    } else if (tab === "api") {
+      void refreshEngineSecretPresence(activeApiEngine.value);
     }
   },
   { immediate: true },
@@ -1010,7 +1387,47 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <!-- Group 2: Features -->
+          <!-- Group 2: Engines (Placed between Settings and Features) -->
+          <div class="mf-settings-nav-group">
+            <div class="mf-settings-nav-group-label">{{ t("settings.groupEngines") }}</div>
+            <button
+              type="button"
+              role="tab"
+              class="mf-settings-nav-item"
+              :class="{ active: activeTab === 'models' }"
+              :aria-selected="activeTab === 'models'"
+              @click="activeTab = 'models'"
+            >
+              <span class="mf-settings-nav-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="4" y="4" width="16" height="16" rx="3" />
+                  <rect x="9" y="9" width="6" height="6" rx="1" />
+                  <path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2" />
+                </svg>
+              </span>
+              <span>{{ t("settings.tabEngineModels") }}</span>
+              <span class="mf-settings-nav-badge">{{ enabledLocalModelsCount }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="mf-settings-nav-item"
+              :class="{ active: activeTab === 'api' }"
+              :aria-selected="activeTab === 'api'"
+              @click="activeTab = 'api'"
+            >
+              <span class="mf-settings-nav-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="8" cy="15" r="4" />
+                  <path d="M10.85 12.15L19 4M18 5l2 2M15 8l2 2" />
+                </svg>
+              </span>
+              <span>{{ t("settings.tabEngineApi") }}</span>
+              <span class="mf-settings-nav-badge">{{ enabledApiModelsCount }}</span>
+            </button>
+          </div>
+
+          <!-- Group 3: Features -->
           <div class="mf-settings-nav-group">
             <div class="mf-settings-nav-group-label">{{ t("settings.groupFeatures") }}</div>
             <button
@@ -2493,6 +2910,710 @@ onBeforeUnmount(() => {
                 {{ t("settings.usageEmpty") }}
               </div>
             </section>
+          </template>
+
+          <!-- Engines Tab 1: Models (Direct CLIs & Local Open-Source Models) -->
+          <template v-else-if="activeTab === 'models'">
+            <div class="mf-settings-row">
+              <div>
+                <h4 class="mf-settings-group-heading">{{ t("engines.modelsHeading") }}</h4>
+                <div class="mf-muted" style="font-size: 12px; margin-top: 2px">
+                  {{ t("engines.modelsSubtitle") }}
+                </div>
+              </div>
+              <button
+                type="button"
+                class="mf-mini-btn"
+                :disabled="scanningLocalEnvironment"
+                @click="scanAllLocalEngines"
+              >
+                {{ scanningLocalEnvironment ? t("sidebar.scanning") : `🔍 ${t("engines.scanLocalEnvBtn")}` }}
+              </button>
+            </div>
+
+            <div class="mf-engine-master-detail">
+              <div class="mf-engine-provider-list">
+                <button
+                  v-for="eng in modelTabEngines"
+                  :key="eng.id"
+                  type="button"
+                  class="mf-engine-provider-item"
+                  :class="{ active: activeModelEngine?.id === eng.id }"
+                  @click="selectedModelEngineId = eng.id"
+                >
+                  <span class="mf-engine-provider-avatar">{{ eng.avatar }}</span>
+                  <div class="mf-engine-provider-meta">
+                    <div class="mf-engine-provider-name">{{ eng.name }}</div>
+                    <div class="mf-muted mf-engine-provider-sub">
+                      {{
+                        countEnabledModelsForEngine(eng.id) > 0
+                          ? t("engines.enabledCountSub", { count: countEnabledModelsForEngine(eng.id) })
+                          : localEnvReadyMap[eng.id]
+                            ? t("onboard.cliReady")
+                            : t("engines.noneEnabledSub")
+                      }}
+                    </div>
+                  </div>
+                  <span
+                    class="mf-engine-dot"
+                    :class="{ on: countEnabledModelsForEngine(eng.id) > 0 }"
+                  />
+                </button>
+              </div>
+
+              <div v-if="activeModelEngine" class="mf-engine-detail-pane">
+                <div class="mf-settings-row" style="padding-bottom: 10px; border-bottom: 1px solid var(--border)">
+                  <div style="display: flex; align-items: center; gap: 10px">
+                    <span class="mf-engine-hero-avatar">{{ activeModelEngine.avatar }}</span>
+                    <div>
+                      <div class="mf-settings-section-title" style="display: flex; align-items: center; gap: 8px">
+                        <span>{{ activeModelEngine.name }}</span>
+                        <span
+                          v-if="localEnvReadyMap[activeModelEngine.id] !== undefined"
+                          class="mf-pill-subtle"
+                        >
+                          {{ localEnvReadyMap[activeModelEngine.id] ? t("onboard.cliReady") : t("onboard.cliMissing") }}
+                        </span>
+                      </div>
+                      <div class="mf-muted" style="font-size: 12px">
+                        {{
+                          isDirect(activeModelEngine.provider)
+                            ? t("engines.directCliDesc")
+                            : activeModelEngine.baseUrl
+                        }}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="mf-mini-btn"
+                    :disabled="engineBusy[activeModelEngine.id]"
+                    @click="handleTestEngineConnection(activeModelEngine)"
+                  >
+                    {{ isDirect(activeModelEngine.provider) ? t("bot.checkEnvBtn") : t("bot.testConnBtn") }}
+                  </button>
+                </div>
+
+                <!-- CLI Default Execution Boundary -->
+                <div v-if="isDirect(activeModelEngine.provider)" class="mf-field">
+                  <label>{{ t("bot.opencodeModeLabel") }}</label>
+                  <div class="mf-segmented-row">
+                    <button
+                      type="button"
+                      class="mf-seg-btn"
+                      :class="{ active: (activeModelEngine.directMode || 'plan') === 'plan' }"
+                      @click="handlePatchEngine(activeModelEngine, { directMode: 'plan' })"
+                    >
+                      {{ t("bot.opencodePlan") }}
+                    </button>
+                    <button
+                      type="button"
+                      class="mf-seg-btn"
+                      :class="{ active: activeModelEngine.directMode === 'build' }"
+                      @click="handlePatchEngine(activeModelEngine, { directMode: 'build' })"
+                    >
+                      {{ t("bot.opencodeBuild") }}
+                    </button>
+                  </div>
+                  <label
+                    v-if="activeModelEngine.directMode !== 'build'"
+                    class="mf-checkbox-line"
+                    style="margin-top: 6px; font-size: 12px"
+                  >
+                    <input v-model="engineBuildConfirm[activeModelEngine.id]" type="checkbox" />
+                    <span>{{ t("bot.opencodeBuildConfirm") }}</span>
+                  </label>
+                </div>
+
+                <!-- Local HTTP Base URL (Ollama / LM Studio) -->
+                <div v-else class="mf-field">
+                  <label>{{ t("bot.baseUrlLabel") }}</label>
+                  <input
+                    :value="activeModelEngine.baseUrl"
+                    type="url"
+                    class="mf-input"
+                    @change="handlePatchEngine(activeModelEngine, { baseUrl: ($event.target as HTMLInputElement).value })"
+                  />
+                  <div class="mf-muted" style="font-size: 11.5px">{{ t("bot.localKeylessHint") }}</div>
+                </div>
+
+                <!-- Sub-Model Checklist -->
+                <div class="mf-field">
+                  <div class="mf-settings-row">
+                    <label style="margin: 0; font-weight: 600">{{ t("engines.modelChecklistTitle") }}</label>
+                    <button
+                      type="button"
+                      class="mf-mini-btn"
+                      :disabled="engineFetchingModels[activeModelEngine.id]"
+                      @click="handleRefreshEngineModelList(activeModelEngine)"
+                    >
+                      {{ engineFetchingModels[activeModelEngine.id] ? t("header.refreshing") : `↻ ${t("bot.fetchModels")}` }}
+                    </button>
+                  </div>
+
+                  <div
+                    v-if="blockedRemovalNotice && blockedRemovalNotice.engineId === activeModelEngine.id"
+                    class="mf-danger-confirm-box"
+                  >
+                    <div style="font-size: 12px; margin-bottom: 6px">
+                      {{
+                        t("engines.privateProjectsGuardMsg", {
+                          name: blockedRemovalNotice.botName,
+                          count: blockedRemovalNotice.projectCount,
+                        })
+                      }}
+                    </div>
+                    <div style="display: flex; gap: 8px; flex-wrap: wrap">
+                      <button
+                        type="button"
+                        class="mf-mini-btn"
+                        @click="
+                          store.softDisableModelEntry(blockedRemovalNotice.botId);
+                          blockedRemovalNotice = null;
+                        "
+                      >
+                        {{ t("engines.softDisableBtn") }}
+                      </button>
+                      <button type="button" class="mf-mini-btn" @click="blockedRemovalNotice = null">
+                        {{ t("common.cancel") }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="mf-engine-model-checklist">
+                    <div
+                      v-for="mKey in listCandidateModelKeysForEngine(activeModelEngine, store.bots)"
+                      :key="mKey"
+                      class="mf-engine-model-row-wrap"
+                    >
+                      <div class="mf-engine-model-row">
+                        <label class="mf-engine-model-check">
+                          <input
+                            type="checkbox"
+                            :checked="Boolean(getEnabledEntryForModel(activeModelEngine, mKey))"
+                            @change="
+                              handleToggleSubModel(
+                                activeModelEngine,
+                                mKey,
+                                ($event.target as HTMLInputElement).checked,
+                              )
+                            "
+                          />
+                          <div class="mf-engine-model-text">
+                            <span class="mf-engine-model-id">
+                              {{ mKey === CLI_DEFAULT_MODEL_KEY ? t("header.cliDefaultModel") : mKey }}
+                            </span>
+                            <span
+                              v-if="getEnabledEntryForModel(activeModelEngine, mKey)?.api?.handle"
+                              class="mf-muted"
+                              style="font-size: 11.5px"
+                            >
+                              · @{{ getEnabledEntryForModel(activeModelEngine, mKey)?.api?.handle }}
+                            </span>
+                            <span
+                              v-if="getEnabledEntryForModel(activeModelEngine, mKey)?.remoteMissing"
+                              class="mf-engine-warn-tag"
+                            >
+                              {{ t("engines.remoteMissingBadge") }}
+                            </span>
+                          </div>
+                        </label>
+
+                        <div
+                          v-if="getEnabledEntryForModel(activeModelEngine, mKey)"
+                          class="mf-engine-model-actions"
+                        >
+                          <select
+                            class="mf-input mf-engine-effort-select"
+                            :title="t('bot.reasoningEffortLabel')"
+                            :value="getEnabledEntryForModel(activeModelEngine, mKey)?.api?.reasoningEffort ?? ''"
+                            @change="
+                              handleChangeSubModelEffort(
+                                getEnabledEntryForModel(activeModelEngine, mKey)!,
+                                ($event.target as HTMLSelectElement).value,
+                              )
+                            "
+                          >
+                            <option value="">{{ t("effort.default") }}</option>
+                            <option value="none">{{ t("effort.none") }}</option>
+                            <option value="low">{{ t("effort.low") }}</option>
+                            <option value="medium">{{ t("effort.medium") }}</option>
+                            <option value="high">{{ t("effort.high") }}</option>
+                            <option value="xhigh">{{ t("effort.xhigh") }}</option>
+                          </select>
+                          <button
+                            type="button"
+                            class="mf-mini-btn"
+                            :class="{ primary: getEnabledEntryForModel(activeModelEngine, mKey)?.inSidebar !== false }"
+                            @click="
+                              store.setModelSidebarVisible(
+                                getEnabledEntryForModel(activeModelEngine, mKey)!.id,
+                                getEnabledEntryForModel(activeModelEngine, mKey)?.inSidebar === false,
+                              )
+                            "
+                          >
+                            {{
+                              getEnabledEntryForModel(activeModelEngine, mKey)?.inSidebar !== false
+                                ? t("engines.inSidebarOn")
+                                : t("engines.inSidebarOff")
+                            }}
+                          </button>
+                          <button
+                            type="button"
+                            class="mf-mini-btn"
+                            :title="t('engines.replaceBtnTitle')"
+                            @click="startReplaceFlow(activeModelEngine, getEnabledEntryForModel(activeModelEngine, mKey)!.id)"
+                          >
+                            🔄 {{ t("engines.replaceBtn") }}
+                          </button>
+                        </div>
+                      </div>
+
+                      <!-- Inline Replace Model Panel -->
+                      <div
+                        v-if="
+                          getEnabledEntryForModel(activeModelEngine, mKey) &&
+                          replacingBotId === getEnabledEntryForModel(activeModelEngine, mKey)?.id
+                        "
+                        class="mf-engine-replace-bar"
+                      >
+                        <span style="font-size: 12px; font-weight: 600">{{ t("engines.replaceWithLabel") }}</span>
+                        <input
+                          v-model="replacementModelDraft"
+                          type="text"
+                          class="mf-input"
+                          style="flex: 1; min-width: 160px"
+                          :placeholder="t('engines.replacePlaceholder')"
+                          @keydown.enter.prevent="
+                            confirmReplaceModel(activeModelEngine, getEnabledEntryForModel(activeModelEngine, mKey)!.id)
+                          "
+                        />
+                        <button
+                          type="button"
+                          class="mf-mini-btn primary"
+                          @click="
+                            confirmReplaceModel(activeModelEngine, getEnabledEntryForModel(activeModelEngine, mKey)!.id)
+                          "
+                        >
+                          {{ t("engines.confirmReplaceBtn") }}
+                        </button>
+                        <button type="button" class="mf-mini-btn" @click="replacingBotId = null">
+                          {{ t("common.cancel") }}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="mf-inline-row" style="margin-top: 8px">
+                    <input
+                      v-model="engineNewModelInput[activeModelEngine.id]"
+                      type="text"
+                      class="mf-input"
+                      :placeholder="t('engines.addCustomModelPlaceholder')"
+                      @keydown.enter.prevent="handleAddCustomModelToEngine(activeModelEngine)"
+                    />
+                    <button
+                      type="button"
+                      class="mf-mini-btn"
+                      @click="handleAddCustomModelToEngine(activeModelEngine)"
+                    >
+                      + {{ t("common.add") }}
+                    </button>
+                  </div>
+                </div>
+
+                <div v-if="engineStatusMsg[activeModelEngine.id]" class="mf-ops-hint-box">
+                  {{ engineStatusMsg[activeModelEngine.id] }}
+                </div>
+              </div>
+            </div>
+          </template>
+
+          <!-- Engines Tab 2: API Providers & Multi-Model Checklist -->
+          <template v-else-if="activeTab === 'api'">
+            <div class="mf-settings-row">
+              <div>
+                <h4 class="mf-settings-group-heading">{{ t("engines.apiHeading") }}</h4>
+                <div class="mf-muted" style="font-size: 12px; margin-top: 2px">
+                  {{ t("engines.apiSubtitle") }}
+                </div>
+              </div>
+              <button type="button" class="mf-mini-btn primary" @click="handleCreateCustomApi">
+                + {{ t("engines.addCustomApiBtn") }}
+              </button>
+            </div>
+
+            <div class="mf-engine-master-detail">
+              <div class="mf-engine-provider-list">
+                <button
+                  v-for="eng in apiTabEngines"
+                  :key="eng.id"
+                  type="button"
+                  class="mf-engine-provider-item"
+                  :class="{ active: activeApiEngine?.id === eng.id }"
+                  @click="selectedApiEngineId = eng.id"
+                >
+                  <span class="mf-engine-provider-avatar">{{ eng.avatar }}</span>
+                  <div class="mf-engine-provider-meta">
+                    <div class="mf-engine-provider-name">{{ eng.name }}</div>
+                    <div class="mf-muted mf-engine-provider-sub">
+                      {{
+                        countEnabledModelsForEngine(eng.id) > 0
+                          ? t("engines.enabledCountSub", { count: countEnabledModelsForEngine(eng.id) })
+                          : engineHasSavedSecret[eng.id]
+                            ? t("engines.keyConfiguredSub")
+                            : t("engines.noneEnabledSub")
+                      }}
+                    </div>
+                  </div>
+                  <span
+                    class="mf-engine-dot"
+                    :class="{ on: countEnabledModelsForEngine(eng.id) > 0 }"
+                  />
+                </button>
+              </div>
+
+              <div v-if="activeApiEngine" class="mf-engine-detail-pane">
+                <div class="mf-settings-row" style="padding-bottom: 10px; border-bottom: 1px solid var(--border)">
+                  <div style="display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0">
+                    <span class="mf-engine-hero-avatar">{{ activeApiEngine.avatar }}</span>
+                    <div style="flex: 1; min-width: 0">
+                      <input
+                        v-if="!activeApiEngine.builtin"
+                        :value="activeApiEngine.name"
+                        type="text"
+                        class="mf-input"
+                        style="font-weight: 600"
+                        @change="handlePatchEngine(activeApiEngine, { name: ($event.target as HTMLInputElement).value })"
+                      />
+                      <div v-else class="mf-settings-section-title">{{ activeApiEngine.name }}</div>
+                      <div class="mf-muted" style="font-size: 12px; overflow: hidden; text-overflow: ellipsis">
+                        {{ activeApiEngine.baseUrl }}
+                      </div>
+                    </div>
+                  </div>
+                  <div style="display: flex; gap: 6px; align-items: center">
+                    <button
+                      type="button"
+                      class="mf-mini-btn"
+                      :disabled="engineBusy[activeApiEngine.id]"
+                      @click="handleTestEngineConnection(activeApiEngine)"
+                    >
+                      {{ t("bot.testConnBtn") }}
+                    </button>
+                    <button
+                      v-if="!activeApiEngine.builtin"
+                      type="button"
+                      class="mf-mini-btn danger"
+                      @click="handleDeleteCustomApi(activeApiEngine)"
+                    >
+                      {{ t("common.delete") }}
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Credentials & Endpoint -->
+                <div class="mf-field-grid">
+                  <div class="mf-field">
+                    <label>{{ t("bot.authMode") }}</label>
+                    <select
+                      :value="activeApiEngine.authMode || 'stored'"
+                      class="mf-input"
+                      @change="
+                        handlePatchEngine(activeApiEngine, {
+                          authMode: ($event.target as HTMLSelectElement).value as 'stored' | 'env',
+                        })
+                      "
+                    >
+                      <option value="stored">{{ t("bot.authStored") }}</option>
+                      <option value="env">{{ t("bot.authEnv") }}</option>
+                    </select>
+                  </div>
+                  <div class="mf-field">
+                    <label>{{ t("bot.baseUrlLabel") }}</label>
+                    <input
+                      :value="activeApiEngine.baseUrl"
+                      type="url"
+                      class="mf-input"
+                      placeholder="https://api.example.com/v1"
+                      @change="handlePatchEngine(activeApiEngine, { baseUrl: ($event.target as HTMLInputElement).value })"
+                    />
+                  </div>
+                </div>
+
+                <div
+                  v-if="findBuiltinEnginePreset(activeApiEngine.id)?.altBaseUrls"
+                  class="mf-quick-url-pills"
+                >
+                  <span class="mf-muted">{{ t("bot.quickEndpointLabel") }}</span>
+                  <button
+                    v-for="alt in findBuiltinEnginePreset(activeApiEngine.id)?.altBaseUrls"
+                    :key="alt.url"
+                    type="button"
+                    class="mf-mini-btn"
+                    :class="{ primary: (activeApiEngine.baseUrl || '').trim() === alt.url }"
+                    @click="handlePatchEngine(activeApiEngine, { baseUrl: alt.url })"
+                  >
+                    {{ alt.label }}
+                  </button>
+                </div>
+
+                <label
+                  v-if="
+                    activeApiEngine.authMode !== 'env' &&
+                    engineHasSavedSecret[activeApiEngine.id] &&
+                    (activeApiEngine.baseUrl || '').trim() !== (engineInitialBaseUrl[activeApiEngine.id] ?? '')
+                  "
+                  class="mf-checkbox-line"
+                  style="font-size: 12px"
+                >
+                  <input v-model="engineBaseUrlConfirm[activeApiEngine.id]" type="checkbox" />
+                  <span>{{ t("bot.baseUrlChanged") }}</span>
+                </label>
+
+                <div v-if="(activeApiEngine.authMode || 'stored') === 'stored'" class="mf-field">
+                  <div class="mf-settings-row">
+                    <label style="margin: 0">
+                      {{ t("bot.apiKeyLabel") }}
+                      <span
+                        v-if="engineHasSavedSecret[activeApiEngine.id]"
+                        style="color: var(--success, #10b981); font-weight: 600; margin-left: 6px"
+                      >
+                        {{ t("bot.secretSaved") }}
+                      </span>
+                    </label>
+                    <button
+                      v-if="engineHasSavedSecret[activeApiEngine.id]"
+                      type="button"
+                      class="mf-mini-btn"
+                      @click="handleClearEngineSecret(activeApiEngine)"
+                    >
+                      {{ t("bot.clearSecret") }}
+                    </button>
+                  </div>
+                  <div class="mf-inline-row">
+                    <input
+                      v-model="engineSecretDraft"
+                      type="password"
+                      autocomplete="off"
+                      class="mf-input"
+                      :placeholder="
+                        engineHasSavedSecret[activeApiEngine.id]
+                          ? t('bot.secretPlaceholderEdit')
+                          : t('bot.secretPlaceholderNew')
+                      "
+                      @keydown.enter.prevent="handleSaveEngineSecret(activeApiEngine)"
+                    />
+                    <button
+                      type="button"
+                      class="mf-mini-btn primary"
+                      :disabled="!engineSecretDraft.trim() || engineBusy[activeApiEngine.id]"
+                      @click="handleSaveEngineSecret(activeApiEngine)"
+                    >
+                      {{ t("common.save") }}
+                    </button>
+                  </div>
+                  <div class="mf-muted" style="font-size: 11.5px">{{ t("bot.apiStorageHint") }}</div>
+                </div>
+
+                <div v-else class="mf-field">
+                  <label>{{ t("bot.keyEnvLabel") }}</label>
+                  <input
+                    :value="activeApiEngine.keyEnv"
+                    type="text"
+                    class="mf-input"
+                    placeholder="OPENAI_API_KEY"
+                    @change="handlePatchEngine(activeApiEngine, { keyEnv: ($event.target as HTMLInputElement).value })"
+                  />
+                </div>
+
+                <!-- API Sub-Model Checklist -->
+                <div class="mf-field">
+                  <div class="mf-settings-row">
+                    <label style="margin: 0; font-weight: 600">{{ t("engines.modelChecklistTitle") }}</label>
+                    <button
+                      type="button"
+                      class="mf-mini-btn"
+                      :disabled="engineFetchingModels[activeApiEngine.id]"
+                      @click="handleRefreshEngineModelList(activeApiEngine)"
+                    >
+                      {{ engineFetchingModels[activeApiEngine.id] ? t("header.refreshing") : `↻ ${t("bot.fetchModels")}` }}
+                    </button>
+                  </div>
+
+                  <div
+                    v-if="blockedRemovalNotice && blockedRemovalNotice.engineId === activeApiEngine.id"
+                    class="mf-danger-confirm-box"
+                  >
+                    <div style="font-size: 12px; margin-bottom: 6px">
+                      {{
+                        t("engines.privateProjectsGuardMsg", {
+                          name: blockedRemovalNotice.botName,
+                          count: blockedRemovalNotice.projectCount,
+                        })
+                      }}
+                    </div>
+                    <div style="display: flex; gap: 8px; flex-wrap: wrap">
+                      <button
+                        type="button"
+                        class="mf-mini-btn"
+                        @click="
+                          store.softDisableModelEntry(blockedRemovalNotice.botId);
+                          blockedRemovalNotice = null;
+                        "
+                      >
+                        {{ t("engines.softDisableBtn") }}
+                      </button>
+                      <button type="button" class="mf-mini-btn" @click="blockedRemovalNotice = null">
+                        {{ t("common.cancel") }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="mf-engine-model-checklist">
+                    <div
+                      v-for="mKey in listCandidateModelKeysForEngine(activeApiEngine, store.bots)"
+                      :key="mKey"
+                      class="mf-engine-model-row-wrap"
+                    >
+                      <div class="mf-engine-model-row">
+                        <label class="mf-engine-model-check">
+                          <input
+                            type="checkbox"
+                            :checked="Boolean(getEnabledEntryForModel(activeApiEngine, mKey))"
+                            @change="
+                              handleToggleSubModel(
+                                activeApiEngine,
+                                mKey,
+                                ($event.target as HTMLInputElement).checked,
+                              )
+                            "
+                          />
+                          <div class="mf-engine-model-text">
+                            <span class="mf-engine-model-id">{{ mKey }}</span>
+                            <span
+                              v-if="getEnabledEntryForModel(activeApiEngine, mKey)?.api?.handle"
+                              class="mf-muted"
+                              style="font-size: 11.5px"
+                            >
+                              · @{{ getEnabledEntryForModel(activeApiEngine, mKey)?.api?.handle }}
+                            </span>
+                            <span
+                              v-if="getEnabledEntryForModel(activeApiEngine, mKey)?.remoteMissing"
+                              class="mf-engine-warn-tag"
+                            >
+                              {{ t("engines.remoteMissingBadge") }}
+                            </span>
+                          </div>
+                        </label>
+
+                        <div
+                          v-if="getEnabledEntryForModel(activeApiEngine, mKey)"
+                          class="mf-engine-model-actions"
+                        >
+                          <select
+                            class="mf-input mf-engine-effort-select"
+                            :title="t('bot.reasoningEffortLabel')"
+                            :value="getEnabledEntryForModel(activeApiEngine, mKey)?.api?.reasoningEffort ?? ''"
+                            @change="
+                              handleChangeSubModelEffort(
+                                getEnabledEntryForModel(activeApiEngine, mKey)!,
+                                ($event.target as HTMLSelectElement).value,
+                              )
+                            "
+                          >
+                            <option value="">{{ t("effort.default") }}</option>
+                            <option value="none">{{ t("effort.none") }}</option>
+                            <option value="low">{{ t("effort.low") }}</option>
+                            <option value="medium">{{ t("effort.medium") }}</option>
+                            <option value="high">{{ t("effort.high") }}</option>
+                            <option value="xhigh">{{ t("effort.xhigh") }}</option>
+                          </select>
+                          <button
+                            type="button"
+                            class="mf-mini-btn"
+                            :class="{ primary: getEnabledEntryForModel(activeApiEngine, mKey)?.inSidebar !== false }"
+                            @click="
+                              store.setModelSidebarVisible(
+                                getEnabledEntryForModel(activeApiEngine, mKey)!.id,
+                                getEnabledEntryForModel(activeApiEngine, mKey)?.inSidebar === false,
+                              )
+                            "
+                          >
+                            {{
+                              getEnabledEntryForModel(activeApiEngine, mKey)?.inSidebar !== false
+                                ? t("engines.inSidebarOn")
+                                : t("engines.inSidebarOff")
+                            }}
+                          </button>
+                          <button
+                            type="button"
+                            class="mf-mini-btn"
+                            :title="t('engines.replaceBtnTitle')"
+                            @click="startReplaceFlow(activeApiEngine, getEnabledEntryForModel(activeApiEngine, mKey)!.id)"
+                          >
+                            🔄 {{ t("engines.replaceBtn") }}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div
+                        v-if="
+                          getEnabledEntryForModel(activeApiEngine, mKey) &&
+                          replacingBotId === getEnabledEntryForModel(activeApiEngine, mKey)?.id
+                        "
+                        class="mf-engine-replace-bar"
+                      >
+                        <span style="font-size: 12px; font-weight: 600">{{ t("engines.replaceWithLabel") }}</span>
+                        <input
+                          v-model="replacementModelDraft"
+                          type="text"
+                          class="mf-input"
+                          style="flex: 1; min-width: 160px"
+                          :placeholder="t('engines.replacePlaceholder')"
+                          @keydown.enter.prevent="
+                            confirmReplaceModel(activeApiEngine, getEnabledEntryForModel(activeApiEngine, mKey)!.id)
+                          "
+                        />
+                        <button
+                          type="button"
+                          class="mf-mini-btn primary"
+                          @click="
+                            confirmReplaceModel(activeApiEngine, getEnabledEntryForModel(activeApiEngine, mKey)!.id)
+                          "
+                        >
+                          {{ t("engines.confirmReplaceBtn") }}
+                        </button>
+                        <button type="button" class="mf-mini-btn" @click="replacingBotId = null">
+                          {{ t("common.cancel") }}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="mf-inline-row" style="margin-top: 8px">
+                    <input
+                      v-model="engineNewModelInput[activeApiEngine.id]"
+                      type="text"
+                      class="mf-input"
+                      :placeholder="t('engines.addCustomModelPlaceholder')"
+                      @keydown.enter.prevent="handleAddCustomModelToEngine(activeApiEngine)"
+                    />
+                    <button
+                      type="button"
+                      class="mf-mini-btn"
+                      @click="handleAddCustomModelToEngine(activeApiEngine)"
+                    >
+                      + {{ t("common.add") }}
+                    </button>
+                  </div>
+                </div>
+
+                <div v-if="engineStatusMsg[activeApiEngine.id]" class="mf-ops-hint-box">
+                  {{ engineStatusMsg[activeApiEngine.id] }}
+                </div>
+              </div>
+            </div>
           </template>
 
           <!-- 9. About / Version -->

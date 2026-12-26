@@ -40,24 +40,30 @@ test("workbench components render in both languages with the same store", async 
       },
       onConfirm: async () => null,
     };
-    for (const name of [
-      "PromptPresetModal", "AppUpdateModal", "SafetyGateModal", "TopicOutlinePopover", "BotModal", "SettingsModal", "QuickSwitchModal",
-      "ProjectModal", "Sidebar", "Composer", "MessageList",
-    ]) {
+    const renderCases = [
+      { name: "PromptPresetModal", props: { open: true, target: { scope: "topic", chatId: "test", title: "Demo" } } },
+      { name: "AppUpdateModal", props: {} },
+      { name: "SafetyGateModal", props: {} },
+      { name: "TopicOutlinePopover", props: { open: true } },
+      { name: "SidebarModelPickerModal", props: { open: true } },
+      { name: "SettingsModal", props: { open: true } },
+      { name: "SettingsModal", props: { open: true, initialTab: "models" } },
+      { name: "SettingsModal", props: { open: true, initialTab: "api" } },
+      { name: "QuickSwitchModal", props: { open: true } },
+      { name: "ProjectModal", props: { open: true } },
+      { name: "Sidebar", props: {} },
+      { name: "Composer", props: {} },
+      { name: "MessageList", props: {} },
+    ];
+    for (const { name, props } of renderCases) {
       const { default: component } = await vite.ssrLoadModule(`/src/components/${name}.vue`);
       for (const locale of ["en", "zh-CN"]) {
         setLocale(locale);
-        const props =
-          (name.endsWith("Modal") && name !== "AppUpdateModal" && name !== "SafetyGateModal") ||
-          name === "TopicOutlinePopover"
-            ? { open: true }
-            : {};
-        if (name === "PromptPresetModal") props.target = { scope: "topic", chatId: "test", title: "Demo" };
         const app = createSSRApp(component, props);
         app.use(pinia);
         const html = await renderToString(app);
         assert.ok(html.length > 100, name);
-        assert.equal(/\p{Script=Han}/u.test(html), locale === "zh-CN", name);
+        assert.equal(/\p{Script=Han}/u.test(html), locale === "zh-CN", `${name} (${JSON.stringify(props)})`);
       }
     }
   } finally {

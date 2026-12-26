@@ -1,15 +1,14 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
-import type { BotConfig, DefaultGroupConfig, ProjectItem } from "@/types/workbench";
+import type { DefaultGroupConfig, EngineTabCategory, ProjectItem } from "@/types/workbench";
 import Sidebar from "@/components/Sidebar.vue";
 import ChatHeader from "@/components/ChatHeader.vue";
 import MessageList from "@/components/MessageList.vue";
 import Composer from "@/components/Composer.vue";
 import SearchDrawer from "@/components/SearchDrawer.vue";
-import BotModal from "@/components/BotModal.vue";
-import BotOpsModal from "@/components/BotOpsModal.vue";
+import SidebarModelPickerModal from "@/components/SidebarModelPickerModal.vue";
 import GroupSettingsModal from "@/components/GroupSettingsModal.vue";
 import ProjectModal from "@/components/ProjectModal.vue";
 import ImportProjectsModal from "@/components/ImportProjectsModal.vue";
@@ -111,9 +110,7 @@ function startSidebarResize(ev: MouseEvent): void {
 }
 
 const searchOpen = ref(false);
-const botModalOpen = ref(false);
-const editingBot = ref<BotConfig | null>(null);
-const opsBotId = ref<string | null>(null);
+const modelPickerOpen = ref(false);
 const groupModalOpen = ref(false);
 const editingGroup = ref<DefaultGroupConfig | null>(null);
 
@@ -132,16 +129,36 @@ function openImportProjects(tab?: "scan" | "bundle"): void {
   importModalOpen.value = true;
 }
 const settingsModalOpen = ref(false);
+const settingsInitialTab = ref<string | null>(null);
 const presetModalTarget = ref<PresetModalTarget | null>(null);
 
-function openBotModal(bot?: BotConfig): void {
-  editingBot.value = bot || null;
-  botModalOpen.value = true;
+watch(
+  () => store.settingsOpenRequest?.seq,
+  (seq) => {
+    if (!seq) return;
+    settingsInitialTab.value = store.settingsOpenRequest?.tab || "models";
+    settingsModalOpen.value = true;
+  },
+);
+
+function openModelPickerOrSettings(): void {
+  if (store.enabledModels.length > 0) {
+    modelPickerOpen.value = true;
+  } else {
+    settingsInitialTab.value = "models";
+    store.requestOpenSettings("models");
+    settingsModalOpen.value = true;
+  }
 }
 
-function openBotOps(botId: string): void {
-  botModalOpen.value = false;
-  opsBotId.value = botId;
+function openSettingsAtTab(tab?: EngineTabCategory | string): void {
+  if (tab) {
+    settingsInitialTab.value = tab;
+    store.requestOpenSettings(tab);
+  } else {
+    settingsInitialTab.value = null;
+  }
+  settingsModalOpen.value = true;
 }
 
 function openProjectModal(project?: ProjectItem): void {
@@ -231,12 +248,11 @@ onBeforeUnmount(() => {
     <Sidebar
       :class="{ 'is-collapsed': sidebarCollapsed }"
       :style="sidebarCollapsed ? undefined : { width: `${sidebarWidth}px` }"
-      @open-bot-modal="openBotModal"
-      @open-bot-ops="openBotOps"
+      @open-model-picker="modelPickerOpen = true"
       @open-group-modal="openGroupModal"
       @open-project-modal="openProjectModal"
       @open-import-projects="openImportProjects"
-      @open-settings="settingsModalOpen = true"
+      @open-settings="openSettingsAtTab()"
       @open-preset-modal="(t) => (presetModalTarget = t)"
     />
     <div
@@ -260,7 +276,7 @@ onBeforeUnmount(() => {
       <div class="mf-workspace-body">
         <div class="mf-chat-column">
           <MessageList
-            @open-bot-modal="openBotModal()"
+            @open-bot-modal="openModelPickerOrSettings()"
             @open-project-modal="openProjectModal()"
             @open-import-projects="openImportProjects()"
           />
@@ -270,22 +286,10 @@ onBeforeUnmount(() => {
       </div>
     </main>
 
-    <BotModal
-      :open="botModalOpen"
-      :editing-bot="editingBot"
-      @close="botModalOpen = false"
-      @open-ops="openBotOps"
-    />
-    <BotOpsModal
-      :open="Boolean(opsBotId)"
-      :bot-id="opsBotId"
-      @close="opsBotId = null"
-      @open-edit="
-        (b) => {
-          opsBotId = null;
-          openBotModal(b);
-        }
-      "
+    <SidebarModelPickerModal
+      :open="modelPickerOpen"
+      @close="modelPickerOpen = false"
+      @open-settings="(tab) => openSettingsAtTab(tab)"
     />
     <GroupSettingsModal
       :open="groupModalOpen"
@@ -305,7 +309,11 @@ onBeforeUnmount(() => {
     <LightboxModal />
     <AppUpdateModal />
     <QuickSwitchModal :open="quickSwitchOpen" @close="quickSwitchOpen = false" />
-    <SettingsModal :open="settingsModalOpen" @close="settingsModalOpen = false" />
+    <SettingsModal
+      :open="settingsModalOpen"
+      :initial-tab="settingsInitialTab"
+      @close="settingsModalOpen = false"
+    />
     <PromptPresetModal
       :open="Boolean(presetModalTarget)"
       :target="presetModalTarget"

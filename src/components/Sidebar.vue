@@ -19,8 +19,7 @@ import IconPickerPopover from "@/components/IconPickerPopover.vue";
 import { useI18n } from "@/i18n";
 
 const emit = defineEmits<{
-  (e: "open-bot-modal", bot?: BotConfig): void;
-  (e: "open-bot-ops", botId: string): void;
+  (e: "open-model-picker"): void;
   (e: "open-group-modal", group?: DefaultGroupConfig | null): void;
   (e: "open-project-modal", project?: ProjectItem): void;
   (e: "open-import-projects", tab?: "scan" | "bundle"): void;
@@ -30,7 +29,6 @@ const emit = defineEmits<{
 
 const store = useWorkbenchStore();
 const { t, locale, displayGroupName } = useI18n();
-const scanningBots = ref(false);
 const showArchivedProjects = ref<Record<string, boolean>>({});
 const foldedBots = ref<Record<string, boolean>>({});
 const collapsedProjects = ref<Record<string, boolean>>({});
@@ -133,7 +131,7 @@ onBeforeUnmount(() => {
 });
 
 const botSections = computed(() =>
-  store.bots.map((bot) => {
+  store.sidebarBots.map((bot) => {
     const scope = dmChatId(bot.id);
     const allProjects = store.projects.filter((p) => p.groupId === scope);
     return {
@@ -169,7 +167,7 @@ const visibleSections = computed(() =>
 );
 
 const totalPrivateUnread = computed(() =>
-  store.bots.reduce((sum, bot) => sum + privateUnread(bot.id), 0),
+  store.sidebarBots.reduce((sum, bot) => sum + privateUnread(bot.id), 0),
 );
 
 function groupUnreadCount(groupId: string): number {
@@ -320,27 +318,16 @@ function botStatusDotClass(botId: string): string {
 function botStatusLabel(botId: string): string {
   const bot = store.bots.find((b) => b.id === botId);
   const rt = store.botRuntime[botId];
+  if (bot?.remoteMissing) {
+    return t("engines.remoteMissingBadge");
+  }
   if (bot?.api) {
     if (!bot.enabled) return t("common.paused");
     if (rt?.status === "error") return diagnostic(rt.lastError || "") || t("sidebar.botCheckConfig");
-    return `@${bot.api.handle} · ${rt?.status === "online" ? bot.api.model : t("sidebar.botChecking")}`;
+    const modelLabel = bot.api.model || t("header.cliDefaultModel");
+    return `@${bot.api.handle} · ${rt?.status === "online" ? modelLabel : t("sidebar.botChecking")}`;
   }
-  const managedSuffix = bot?.exePath ? (bot.autoStart ? t("sidebar.botAutoStartTag") : t("sidebar.botManagedTag")) : "";
-  if (!rt || rt.status === "offline") return `${t("sidebar.botOffline")}${managedSuffix}`;
-  if (rt.status === "connecting") return t("sidebar.botConnecting");
-  if (rt.status === "error") return `${t("sidebar.botError")}${managedSuffix}`;
-  const eng = rt.engine || bot?.engine;
-  return eng ? `${eng} · ${t("sidebar.botOnline")}${managedSuffix}` : `${t("sidebar.botOnline")}${managedSuffix}`;
-}
-
-async function handleScanLocalBots(): Promise<void> {
-  if (scanningBots.value) return;
-  scanningBots.value = true;
-  try {
-    await store.syncDiscoveredLocalBots({ silent: false });
-  } finally {
-    scanningBots.value = false;
-  }
+  return t("sidebar.botOffline");
 }
 
 function startCreateRequirement(projectId: string): void {
@@ -455,13 +442,13 @@ function statusBadgeLabel(status: RequirementStatus): string {
         >
           <span class="mf-section-chevron">{{ store.dmGroupFolded ? "▸" : "▾" }}</span>
           <span>{{ t("sidebar.privateChats") }}</span>
-          <span class="mf-section-count">({{ store.bots.length }})</span>
+          <span class="mf-section-count">({{ store.sidebarBots.length }})</span>
           <span v-if="store.dmGroupFolded && totalPrivateUnread > 0" class="mf-unread-pill">
             {{ totalPrivateUnread }}
           </span>
         </button>
         <div class="mf-header-actions">
-          <button type="button" class="mf-mini-btn" @click="emit('open-bot-modal')">{{ t("sidebar.addBtn") }}</button>
+          <button type="button" class="mf-mini-btn" @click="emit('open-model-picker')">{{ t("sidebar.addBtn") }}</button>
         </div>
       </div>
       <div class="mf-conversations">
@@ -487,7 +474,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
           <div class="mf-bot-info">
             <div class="mf-bot-name-row">
               <span class="mf-bot-name">{{ bot.name }}</span>
-              <span class="mf-bot-port">{{ bot.api ? displayBotModeLabel(bot.api, locale) : ":" + bot.port }}</span>
+              <span class="mf-bot-port">{{ bot.api ? displayBotModeLabel(bot.api, locale) : "" }}</span>
             </div>
             <div class="mf-bot-sub" :title="botStatusLabel(bot.id)">{{ botStatusLabel(bot.id) }}</div>
           </div>
@@ -496,36 +483,12 @@ function statusBadgeLabel(status: RequirementStatus): string {
           </span>
           <div class="mf-bot-row-actions" @click.stop>
             <button
-              v-if="
-                bot.exePath &&
-                bot.dir &&
-                (!store.botRuntime[bot.id] ||
-                  store.botRuntime[bot.id].status === 'offline' ||
-                  store.botRuntime[bot.id].status === 'error')
-              "
-              type="button"
-              class="mf-row-action start"
-              :title="t('sidebar.startBotTitle')"
-              @click="store.startManagedBot(bot.id)"
-            >
-              ▶
-            </button>
-            <button
-              v-if="!bot.api"
               type="button"
               class="mf-row-action"
-              :title="t('sidebar.opsTitle')"
-              @click="emit('open-bot-ops', bot.id)"
+              :title="t('sidebar.hideFromSidebarTitle')"
+              @click="store.setModelSidebarVisible(bot.id, false)"
             >
-              🛠
-            </button>
-            <button
-              type="button"
-              class="mf-row-action"
-              :title="t('sidebar.editBotTitle')"
-              @click="emit('open-bot-modal', bot)"
-            >
-              ⚙
+              ✕
             </button>
           </div>
         </div>
@@ -957,16 +920,6 @@ function statusBadgeLabel(status: RequirementStatus): string {
             type="button"
             class="mf-context-menu-item"
             @click="
-              void store.selectRequirement(contextMenu.req.id).then(() => store.requestOpenTopicModelPicker());
-              closeContextMenu();
-            "
-          >
-            <span>{{ t("sidebar.menu.topicModel") }}</span>
-          </button>
-          <button
-            type="button"
-            class="mf-context-menu-item"
-            @click="
               emit('open-preset-modal', {
                 scope: 'topic',
                 chatId: contextMenu.req.chatId,
@@ -1092,6 +1045,17 @@ function statusBadgeLabel(status: RequirementStatus): string {
           <button
             type="button"
             class="mf-context-menu-item"
+            @click="
+              store.requestOpenSettings('models');
+              emit('open-settings');
+              closeContextMenu();
+            "
+          >
+            <span>⚙️ {{ t("picker.footerSettingsLink") }}</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
             :title="t('onboard.sidebarBtnTitle')"
             @click="
               store.openOnboardingWizard();
@@ -1099,18 +1063,6 @@ function statusBadgeLabel(status: RequirementStatus): string {
             "
           >
             <span>{{ t("onboard.sidebarBtn") }}</span>
-          </button>
-          <button
-            type="button"
-            class="mf-context-menu-item"
-            :disabled="scanningBots"
-            :title="t('sidebar.scanLocalBotsTitle')"
-            @click="
-              void handleScanLocalBots();
-              closeContextMenu();
-            "
-          >
-            <span>{{ scanningBots ? t("sidebar.scanning") : `🔍 ${t("sidebar.scanLocalBots")}` }}</span>
           </button>
         </template>
 

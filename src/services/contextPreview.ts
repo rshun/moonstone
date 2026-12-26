@@ -489,9 +489,11 @@ export function buildBotSendSnapshot(
     .map((a) => a.imageInput!);
 
   const includedActiveSkills = shared.activeSkills.filter((sk) => !excludedSkillSet.has(sk.name));
+  const autoSkillsForBot =
+    bot.api && !isDirect(bot.api.provider) ? [...shared.autoIndexSkills] : [];
   const skillSection = bot.api
     ? buildSkillSystemSection({
-        autoIndexSkills: [...shared.autoIndexSkills],
+        autoIndexSkills: autoSkillsForBot,
         activeSkills: includedActiveSkills.map((sk) => ({ name: sk.name, content: sk.content })),
       })
     : "";
@@ -733,26 +735,26 @@ export function buildBotSendSnapshot(
     requiredRetainedLabels.push("System Prompt");
   }
 
-  if (shared.autoIndexSkills.length > 0) {
+  if (autoSkillsForBot.length > 0) {
     const idxSection = buildSkillSystemSection({
-      autoIndexSkills: [...shared.autoIndexSkills],
+      autoIndexSkills: autoSkillsForBot,
       activeSkills: [],
     });
     if (idxSection) {
       sourceItems.push({
         id: "skill_index",
         kind: "skill_index",
-        label: `Skill Index (${shared.autoIndexSkills.length})`,
+        label: `Skill Index (${autoSkillsForBot.length})`,
         required: true,
         canToggle: false,
         included: true,
         statusTag: "included",
         estimatedTokens: estimateTextTokens(idxSection),
         rawBytes: utf8Bytes(idxSection),
-        snippet: shared.autoIndexSkills.map((s) => s.name).join(", "),
+        snippet: autoSkillsForBot.map((s) => s.name).join(", "),
         getFullContent: () => idxSection,
       });
-      requiredRetainedLabels.push(`Skill Index (${shared.autoIndexSkills.length})`);
+      requiredRetainedLabels.push(`Skill Index (${autoSkillsForBot.length})`);
     }
   }
 

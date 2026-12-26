@@ -25,10 +25,9 @@ const inputRef = ref<HTMLInputElement | null>(null);
 
 const entries = computed<QuickSwitchEntry[]>(() => {
   const list: QuickSwitchEntry[] = [];
-  for (const bot of store.bots) {
-    const sub = bot.api
-      ? `${displayBotModeLabel(bot.api, locale.value)} · ${displayBotModelLabel(bot.api, locale.value)} · @${bot.api.handle}`
-      : `${locale.value === "en" ? "Local agent-bot" : "本地 agent-bot"} · :${bot.port}`;
+  for (const bot of store.sidebarBots) {
+    if (!bot.api) continue;
+    const sub = `${displayBotModeLabel(bot.api, locale.value)} · ${displayBotModelLabel(bot.api, locale.value)} · @${bot.api.handle}`;
     list.push({
       key: `dm:${bot.id}`,
       kind: "dm",
@@ -36,7 +35,7 @@ const entries = computed<QuickSwitchEntry[]>(() => {
       icon: bot.avatar || "🤖",
       title: `${bot.name} (${t("header.privateBadge")})`,
       sub,
-      searchText: `${bot.name} ${bot.api?.handle || ""} ${bot.api?.model || ""} dm`.toLowerCase(),
+      searchText: `${bot.name} ${bot.api.handle || ""} ${bot.api.model || ""} dm`.toLowerCase(),
     });
   }
   for (const req of store.requirements) {

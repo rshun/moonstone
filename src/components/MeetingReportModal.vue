@@ -21,9 +21,13 @@ const isGeneratingCurrentChat = computed(() =>
 );
 
 const availableWriterBots = computed(() => {
-  const pool = store.chatBots.filter((b) => Boolean(b.api));
-  if (pool.length > 0) return pool;
-  return store.bots.filter((b) => Boolean(b.api));
+  const activePool = store.chatBots.filter((b) => Boolean(b.api) && b.enabled);
+  const healthyActive = activePool.filter((b) => !b.remoteMissing);
+  if (healthyActive.length > 0) return healthyActive;
+  if (activePool.length > 0) return activePool;
+  const globalPool = store.enabledModels;
+  const healthyGlobal = globalPool.filter((b) => !b.remoteMissing);
+  return healthyGlobal.length > 0 ? healthyGlobal : globalPool;
 });
 
 const targetMessageCount = computed(() => {
@@ -45,8 +49,12 @@ const targetMessageCount = computed(() => {
 watch(reportModal, (st) => {
   if (!st?.open) return;
   const pool = availableWriterBots.value;
-  if (!writerBotId.value || !pool.some((b) => b.id === writerBotId.value)) {
-    const online = pool.find((b) => store.botRuntime[b.id]?.status === "online") || pool[0];
+  const remembered = pool.find((b) => b.id === writerBotId.value && !b.remoteMissing);
+  if (!remembered) {
+    const online =
+      pool.find((b) => !b.remoteMissing && store.botRuntime[b.id]?.status === "online") ||
+      pool.find((b) => store.botRuntime[b.id]?.status === "online") ||
+      pool[0];
     writerBotId.value = online?.id || "";
   }
   mode.value = "meeting_report";

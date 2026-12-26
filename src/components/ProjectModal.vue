@@ -1,13 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from "vue";
-import BotAvatar from "@/components/BotAvatar.vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { useI18n, type I18nKey } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { BotConfig, ProjectItem } from "@/types/workbench";
-import { listApiModels, pickLocalDirectory } from "@/utils/nativeBridge";
+import { pickLocalDirectory } from "@/utils/nativeBridge";
 import { ICON_CATEGORIES, projectIcon } from "@/utils/icons";
-import { displayBotModelLabel, isDirect, isDirectModelDefault, validateDirectModel } from "@/services/apiChat";
-import { evaluateChannelWriteScope } from "@/services/channelPermissions";
+import { evaluateChannelWriteScope, isSameOrAncestorPath } from "@/services/channelPermissions";
 
 const props = defineProps<{ open: boolean; editingProject?: ProjectItem | null }>();
 const emit = defineEmits<{ (e: "close"): void }>();
@@ -30,7 +28,7 @@ const ICON_CAT_KEY: Record<string, I18nKey> = {
 };
 
 const store = useWorkbenchStore();
-const { t, locale, displayGroupName } = useI18n();
+const { t, displayGroupName } = useI18n();
 
 const name = ref("");
 const nameInput = ref<HTMLInputElement | null>(null);
@@ -38,28 +36,11 @@ const icon = ref("📁");
 const activeIconCat = ref("dev");
 const workDir = ref("");
 const background = ref("");
-const writeDirsText = ref("");
+const allowCliWrite = ref(false);
 const archived = ref(false);
 const confirmingDelete = ref(false);
-const projectModelDrafts = reactive<Record<string, string>>({});
-const refreshingBotModels = reactive<Record<string, boolean>>({});
-const MODEL_INHERIT = "__inherit__";
 
 const targetScope = computed(() => props.editingProject?.groupId ?? store.projectScope);
-const scopedApiBots = computed<BotConfig[]>(() => {
-  if (targetScope.value.startsWith("dm:")) {
-    const botId = targetScope.value.slice(3);
-    const bot = store.bots.find((b) => b.id === botId);
-    return bot?.api ? [bot] : [];
-  }
-  const grp = store.groups.find((g) => g.id === targetScope.value);
-  if (grp) {
-    const allowed = new Set(grp.botIds);
-    return store.bots.filter((b) => allowed.has(b.id) && Boolean(b.api));
-  }
-  return store.groupBots.filter((b) => Boolean(b.api));
-});
-
 const scopedAllBots = computed<BotConfig[]>(() => {
   if (targetScope.value.startsWith("dm:")) {
     const botId = targetScope.value.slice(3);
@@ -69,17 +50,15 @@ const scopedAllBots = computed<BotConfig[]>(() => {
   const grp = store.groups.find((g) => g.id === targetScope.value);
   if (grp) {
     const allowed = new Set(grp.botIds);
-    return store.bots.filter((b) => allowed.has(b.id));
+    return store.bots.filter((b) => allowed.has(b.id) && b.enabled);
   }
   return store.groupBots;
 });
 
-const draftWriteDirsList = computed<string[]>(() =>
-  writeDirsText.value
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean),
-);
+const draftWriteDirsList = computed<string[]>(() => {
+  const cleanDir = workDir.value.trim();
+  return allowCliWrite.value && cleanDir ? [cleanDir] : [];
+});
 
 const mcpEnabledForHttp = computed<boolean>(
   () =>
@@ -134,30 +113,23 @@ watch(
       icon.value = projectIcon(props.editingProject.icon);
       workDir.value = props.editingProject.workDir;
       background.value = props.editingProject.background;
-      writeDirsText.value = props.editingProject.writeDirs.join("\n");
+      const cleanRoot = props.editingProject.workDir.trim();
+      allowCliWrite.value = Boolean(
+        cleanRoot &&
+          props.editingProject.writeDirs.some(
+            (d) => d.trim() === cleanRoot || isSameOrAncestorPath(d.trim(), cleanRoot),
+          ),
+      );
       archived.value = props.editingProject.archived;
     } else {
       name.value = "";
       icon.value = "🧭";
       workDir.value = "";
       background.value = "";
-      writeDirsText.value = "";
+      allowCliWrite.value = false;
       archived.value = false;
     }
     activeIconCat.value = ICON_CATEGORIES.find((cat) => cat.icons.includes(icon.value))?.id ?? "dev";
-    for (const k of Object.keys(projectModelDrafts)) {
-      delete projectModelDrafts[k];
-    }
-    const existingOverrides = props.editingProject
-      ? store.projectModelOverrides[props.editingProject.id] || {}
-      : {};
-    for (const bot of scopedApiBots.value) {
-      if (Object.prototype.hasOwnProperty.call(existingOverrides, bot.id)) {
-        projectModelDrafts[bot.id] = existingOverrides[bot.id] ?? "";
-      } else {
-        projectModelDrafts[bot.id] = MODEL_INHERIT;
-      }
-    }
     if (props.open) nextTick(() => nameInput.value?.focus());
   },
   { immediate: true },
@@ -169,19 +141,6 @@ async function browseWorkDir(): Promise<void> {
     workDir.value = picked;
   } else {
     store.showToast(t("projectModal.msg.dirPickerUnsupported"));
-  }
-}
-
-function addWorkDirToWritable(): void {
-  const dir = workDir.value.trim();
-  if (!dir) return;
-  const lines = writeDirsText.value
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (!lines.includes(dir)) {
-    lines.push(dir);
-    writeDirsText.value = lines.join("\n");
   }
 }
 
@@ -206,26 +165,6 @@ async function handleDeleteProject(): Promise<void> {
   emit("close");
 }
 
-async function refreshProjectBotModels(bot: BotConfig): Promise<void> {
-  if (!bot.api || refreshingBotModels[bot.id]) return;
-  refreshingBotModels[bot.id] = true;
-  try {
-    const models = await listApiModels(bot.api);
-    await store.updateBotCachedModels(bot.id, models);
-    if (models.length === 0) {
-      store.showToast(
-        bot.api.provider === "codex"
-          ? t("projectModal.msg.codexCacheMissing")
-          : t("projectModal.msg.noModels"),
-      );
-    }
-  } catch (err) {
-    store.showToast(err instanceof Error ? err.message : String(err));
-  } finally {
-    refreshingBotModels[bot.id] = false;
-  }
-}
-
 async function handleSave(): Promise<void> {
   if (icon.value.trim() && projectIcon(icon.value) !== icon.value.trim()) {
     store.showToast(t("projectModal.msg.iconSingleChar"));
@@ -235,39 +174,15 @@ async function handleSave(): Promise<void> {
     store.showToast(t("projectModal.msg.nameRequired"));
     return;
   }
-  for (const bot of scopedApiBots.value) {
-    if (!bot.api) continue;
-    const draft = projectModelDrafts[bot.id] ?? MODEL_INHERIT;
-    if (draft !== MODEL_INHERIT && isDirect(bot.api.provider)) {
-      const err = validateDirectModel(draft);
-      if (err) {
-        store.showToast(`${bot.name}：${err}`);
-        return;
-      }
-    }
-  }
-  const writeDirs = writeDirsText.value
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const saved = await store.saveProject({
+  await store.saveProject({
     id: props.editingProject?.id,
     name: name.value.trim(),
     icon: icon.value.trim() || "📁",
     workDir: workDir.value.trim(),
     background: background.value.trim(),
-    writeDirs,
+    writeDirs: draftWriteDirsList.value,
     archived: archived.value,
   });
-  for (const bot of scopedApiBots.value) {
-    if (!bot.api) continue;
-    const draft = projectModelDrafts[bot.id] ?? MODEL_INHERIT;
-    if (draft === MODEL_INHERIT) {
-      await store.setProjectBotModel(saved.id, bot.id, null);
-    } else if (isDirect(bot.api.provider) || draft.trim()) {
-      await store.setProjectBotModel(saved.id, bot.id, draft);
-    }
-  }
   store.showToast(props.editingProject ? t("projectModal.msg.updated") : t("projectModal.msg.created"));
   emit("close");
 }
@@ -279,7 +194,7 @@ async function handleSave(): Promise<void> {
       <div class="mf-modal-header">
         <h3>
           {{ editingProject ? t("projectModal.titleEdit") : t("projectModal.titleNew") }} ·
-          {{ store.isPrivate ? (store.activeBot?.name || "Bot") : displayGroupName(store.group) }}
+          {{ store.isPrivate ? (store.activeBot?.name || "AI") : displayGroupName(store.group) }}
         </h3>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
       </div>
@@ -351,19 +266,18 @@ async function handleSave(): Promise<void> {
             </div>
 
             <div class="mf-field">
-              <div class="mf-label-row">
-                <label>{{ t("projectModal.writeDirsLabel") }}</label>
-                <button type="button" class="mf-mini-btn" @click="addWorkDirToWritable">
-                  {{ t("projectModal.addWriteDir") }}
-                </button>
+              <label class="mf-checkbox-line">
+                <input
+                  v-model="allowCliWrite"
+                  type="checkbox"
+                  :disabled="!workDir.trim()"
+                />
+                <span>{{ t("projectModal.allowCliWriteCheck") }}</span>
+              </label>
+              <div class="mf-muted" style="font-size: 12px; margin-top: 4px">
+                {{ t("projectModal.allowCliWriteHint") }}
               </div>
-              <textarea
-                v-model="writeDirsText"
-                rows="3"
-                class="mf-textarea-field"
-                :placeholder="t('projectModal.writeDirsPlaceholder')"
-              />
-              <div v-if="scopedAllBots.length > 0" class="mf-ops-hint-box" style="margin-top: 6px">
+              <div v-if="scopedAllBots.length > 0" class="mf-ops-hint-box" style="margin-top: 8px">
                 <div style="font-weight: 600; margin-bottom: 4px">
                   {{ t("projectModal.channelPermTitle") }}
                 </div>
@@ -376,76 +290,6 @@ async function handleSave(): Promise<void> {
                   <span>{{ bot.name }}</span>
                   <span>{{ formatDraftChannelPerm(bot) }}</span>
                 </div>
-              </div>
-            </div>
-
-            <div class="mf-field">
-              <div class="mf-label-row">
-                <label>{{ t("projectModal.modelsTitle") }}</label>
-              </div>
-              <div v-if="scopedApiBots.length > 0" class="mf-project-models-list">
-                <div v-for="bot in scopedApiBots" :key="bot.id" class="mf-project-model-row">
-                  <div class="mf-project-model-bot">
-                    <BotAvatar :bot-id="bot.id" />
-                    <span>{{ bot.name }}</span>
-                  </div>
-                  <div class="mf-project-model-controls">
-                    <select
-                      :value="
-                        projectModelDrafts[bot.id] === MODEL_INHERIT
-                          ? MODEL_INHERIT
-                          : isDirect(bot.api!.provider) && isDirectModelDefault(projectModelDrafts[bot.id])
-                            ? ''
-                            : (bot.api?.cachedModels ?? []).includes(projectModelDrafts[bot.id] || '')
-                              ? projectModelDrafts[bot.id]
-                              : '__custom__'
-                      "
-                      class="mf-input mf-project-model-select"
-                      @change="
-                        (ev) => {
-                          const v = (ev.target as HTMLSelectElement).value;
-                          if (v !== '__custom__') {
-                            projectModelDrafts[bot.id] = v;
-                          } else if (projectModelDrafts[bot.id] === MODEL_INHERIT) {
-                            projectModelDrafts[bot.id] = bot.api?.model || '';
-                          }
-                        }
-                      "
-                    >
-                      <option :value="MODEL_INHERIT">
-                        {{ t("projectModal.followBotDefault", { label: displayBotModelLabel(bot.api!, locale) }) }}
-                      </option>
-                      <option v-if="isDirect(bot.api!.provider)" value="">{{ t("header.cliDefaultModel") }}</option>
-                      <option
-                        v-for="m in bot.api?.cachedModels ?? []"
-                        :key="m"
-                        :value="m"
-                      >
-                        {{ m }}
-                      </option>
-                      <option value="__custom__">{{ t("projectModal.customModel") }}</option>
-                    </select>
-                    <input
-                      v-if="projectModelDrafts[bot.id] !== MODEL_INHERIT"
-                      v-model="projectModelDrafts[bot.id]"
-                      type="text"
-                      class="mf-input mf-project-model-input"
-                      :placeholder="isDirect(bot.api!.provider) ? t('header.cliDefaultPlaceholder') : t('header.modelIdPlaceholder')"
-                    />
-                    <button
-                      type="button"
-                      class="mf-mini-btn"
-                      :disabled="refreshingBotModels[bot.id]"
-                      :title="t('common.refresh')"
-                      @click="refreshProjectBotModels(bot)"
-                    >
-                      {{ refreshingBotModels[bot.id] ? "…" : "↻" }}
-                    </button>
-                  </div>
-                </div>
-              </div>
-              <div v-else class="mf-muted">
-                {{ t("projectModal.noDirectApiBots") }}
               </div>
             </div>
 

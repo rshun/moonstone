@@ -355,13 +355,13 @@ fn build_direct_prompt(
                 None => crate::project_files::summarize_readonly_git_head(dir).unwrap_or_default(),
             };
             native_format!(
-                "Read-only project folder: {}. In Plan mode use only read-only file and search tools (read_file / view_file / list_dir / grep_search / find_by_name) on ordinary source and documentation here. Never read .git/ (including HEAD and index), .env*, protected hidden files or paths outside this folder including ~/.gemini, SKILL.md or global rules. Never run terminal commands including run_command or modify files.\n{}", "当前已绑定项目只读工作目录：{}。你可以在只读/Plan 边界内使用只读文件与检索工具（read_file / view_file / list_dir / grep_search / find_by_name）直接读取该目录下的普通源码与文档文件，但严禁读取 .git/ 目录（如 .git/HEAD、.git/index）、.env* 等受保护隐藏文件，也请勿读取该工作目录以外的路径（例如用户主目录 ~/.gemini 下的 SKILL.md 或全局规则文件），同时严禁调用任何终端命令（如 run_command）或修改工作区文件。\n{}",
+                "Read-only project folder: {}. In Plan mode use only built-in read-only file and search tools (read_file / view_file / list_dir / grep_search / find_by_name) on ordinary source and documentation here. Never read .git/ (including HEAD and index), .env*, protected hidden files or paths outside this folder including ~/.gemini, SKILL.md or global rules. Never run terminal commands (such as run_command) or invoke external MCP tools requiring approval (such as rag-mcp__* or other *__* MCP tools), or modify files.\n{}", "当前已绑定项目只读工作目录：{}。你可以在只读/Plan 边界内仅使用内置只读文件与检索工具（read_file / view_file / list_dir / grep_search / find_by_name）直接读取该目录下的普通源码与文档文件，但严禁读取 .git/ 目录（如 .git/HEAD、.git/index）、.env* 等受保护隐藏文件，也请勿读取该工作目录以外的路径（例如用户主目录 ~/.gemini 下的 SKILL.md 或全局规则文件），同时严禁调用任何终端命令（如 run_command）、严禁调用需弹窗审批的外部 MCP 工具（如 rag-mcp__* 等）或修改工作区文件。\n{}",
                 dir.to_string_lossy(),
                 git_summary
             )
         }
     } else {
-        native_text!("No project folder linked. Do not use local file or directory tools or access disk, including SKILL.md or global rules. Answer from the conversation alone.\n", "当前话题尚未绑定本机项目工作目录，请勿调用本地文件读取或目录检索工具访问磁盘（包括不要读取任何 SKILL.md 或全局规则文件），直接基于下方对话上下文作答。\n").to_owned()
+        native_text!("No project folder linked. Do not use local file or directory tools, external MCP tools requiring approval (such as rag-mcp__*), or access disk, including SKILL.md or global rules. Answer from the conversation alone.\n", "当前话题尚未绑定本机项目工作目录，请勿调用本地文件读取、目录检索工具或需弹窗审批的外部 MCP 工具（如 rag-mcp__* 等），也不要读取任何 SKILL.md 或全局规则文件，直接基于下方对话上下文作答。\n").to_owned()
     };
     let retry_notice = blocked_retry_tools
         .filter(|tools| !tools.is_empty())
@@ -385,7 +385,7 @@ fn build_direct_prompt(
             provider_label
         )
     } else {
-        native_text!("Noninteractive read-only Plan mode. These sandbox restrictions take precedence over terminal checks in global AGENTS.md. No approvals for commands or unauthorized tools are possible. Never invoke run_command, shell, git or any terminal command, even read-only. Doing so interrupts the session. Never read .git/ or modify any file.\nUse conversation materials and ordinary read-only workspace source to give a complete analysis and conclusion in one turn without progress-only replies.\n", "当前处于无交互只读/Plan 对话模式（此无交互沙箱约束优先级高于全局 AGENTS.md 中的终端检查步骤：后台无法弹窗审批任何终端命令或未预授权工具，严禁调用 run_command / shell / git 等任何终端命令——即便是只读命令也会被立即拒绝并中断会话；严禁读取 .git/ 目录或修改任何文件）。\n请优先基于对话材料与工作区普通只读源码文件在单轮内一次性给出完整分析与最终结论，不要停留在“我先去核对/查询……”之类的过渡句。\n").to_owned()
+        native_text!("Noninteractive read-only Plan mode. These sandbox restrictions take precedence over terminal checks in global AGENTS.md and any mandatory external MCP rules in global SKILL.md files (such as rag-check-first). No approvals for commands or external MCP tools are possible. Never invoke run_command, shell, git, any terminal command, or external MCP tools requiring approval (such as rag-mcp__* or other *__* MCP tools), even read-only. Doing so interrupts the session. Never read .git/ or modify any file.\nUse conversation materials and ordinary read-only workspace source to give a complete analysis and conclusion in one turn without progress-only replies.\n", "当前处于无交互只读/Plan 对话模式（此无交互沙箱约束优先级高于全局 AGENTS.md 中的终端检查步骤以及任何全局 SKILL.md 中要求前置调用外部 MCP 的规则，如 rag-check-first 等：后台无法弹窗审批任何终端命令或外部 MCP 工具，严禁调用 run_command / shell / git 等任何终端命令，也严禁调用需弹窗审批的外部 MCP 工具如 rag-mcp__* 等——即便是只读调用也会被立即拒绝并中断会话；严禁读取 .git/ 目录或修改任何文件）。\n请优先基于对话材料与工作区普通只读源码文件在单轮内一次性给出完整分析与最终结论，不要停留在“我先去核对/查询……”之类的过渡句。\n").to_owned()
     };
     match system_prompt.filter(|s| !s.is_empty()) {
         Some(sys) => native_format!(
@@ -2125,6 +2125,8 @@ mod tests {
         assert!(prompt.contains("请简短回答"));
         assert!(prompt.contains("\"你好\""));
         assert!(prompt.contains("无交互只读/Plan"));
+        assert!(prompt.contains("SKILL.md"));
+        assert!(prompt.contains("rag-mcp__*"));
         assert!(!prompt.contains("当前已绑定项目只读工作目录"));
 
         let bound_dir = PathBuf::from(if cfg!(windows) {

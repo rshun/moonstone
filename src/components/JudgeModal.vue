@@ -9,14 +9,23 @@ const { t } = useI18n();
 const selectedJudgeId = ref<string>("");
 
 const judgeCandidates = computed<BotConfig[]>(() => {
-  return store.bots.filter((b) => Boolean(b.api));
+  const all = store.enabledModels;
+  const healthy = all.filter((b) => !b.remoteMissing);
+  return healthy.length > 0 ? healthy : all;
 });
 
 watch(
   () => store.judgeModalState?.open,
   (isOpen) => {
     if (!isOpen) return;
+    const remembered = judgeCandidates.value.find(
+      (b) => b.id === selectedJudgeId.value && !b.remoteMissing,
+    );
+    if (remembered) return;
     const onlineFirst =
+      judgeCandidates.value.find(
+        (b) => !b.remoteMissing && store.botRuntime[b.id]?.status === "online",
+      ) ||
       judgeCandidates.value.find((b) => store.botRuntime[b.id]?.status === "online") ||
       judgeCandidates.value[0];
     selectedJudgeId.value = onlineFirst?.id || "";

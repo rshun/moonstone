@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import TopicOutlinePopover from "@/components/TopicOutlinePopover.vue";
 import { useI18n } from "@/i18n";
@@ -9,13 +9,9 @@ import {
   displayBotModeLabel,
   displayBotModelLabel,
   isDirect,
-  isDirectModelDefault,
   isMeetingReportMessage,
   isValidReasoningEffort,
-  validateDirectModel,
-  type ModelOverrideSource,
 } from "@/services/apiChat";
-import { listApiModels } from "@/utils/nativeBridge";
 
 const props = defineProps<{ sidebarCollapsed?: boolean }>();
 
@@ -28,20 +24,14 @@ const emit = defineEmits<{
 
 const store = useWorkbenchStore();
 const { t, locale, displayGroupName } = useI18n();
-const modelPickerOpen = ref(false);
-const modelPickerWrapRef = ref<HTMLElement | null>(null);
-const groupModelPickerOpen = ref(false);
-const groupModelPickerWrapRef = ref<HTMLElement | null>(null);
+const effortPickerOpen = ref(false);
+const effortPickerWrapRef = ref<HTMLElement | null>(null);
+const groupEffortPickerOpen = ref(false);
+const groupEffortPickerWrapRef = ref<HTMLElement | null>(null);
 const aiFilterOpen = ref(false);
 const aiFilterWrapRef = ref<HTMLElement | null>(null);
 const outlineOpen = ref(false);
 const outlineWrapRef = ref<HTMLElement | null>(null);
-const customModelInput = ref("");
-const refreshingModels = ref(false);
-const modelPickerError = ref<string | null>(null);
-const groupCustomInputs = reactive<Record<string, string>>({});
-const groupRefreshing = reactive<Record<string, boolean>>({});
-const groupPickerErrors = reactive<Record<string, string>>({});
 
 const activeApiBot = computed(() => (store.activeBot?.api ? store.activeBot : null));
 const activeBotIsOpenCodeBuild = computed(
@@ -52,51 +42,20 @@ const activeBotIsOpenCodeBuild = computed(
         activeApiBot.value.api.directMode === "build",
     ),
 );
-const groupOpenCodeBuildBots = computed(() =>
-  groupApiBots.value.filter(
-    (b) => isDirect(b.api.provider) && b.api.directMode === "build",
-  ),
-);
-const hasLocalWritableProject = computed(
-  () =>
-    store.activeTarget?.kind === "requirement" &&
-    store.chatBots.some((b) => !b.api) &&
-    (store.activeProject?.writeDirs?.length ?? 0) > 0,
-);
-const activeBotModels = computed(() => activeApiBot.value?.api?.cachedModels ?? []);
 const isTopicView = computed(() => store.activeTarget?.kind === "requirement");
-const activeResolvedModel = computed(() => {
-  const bot = activeApiBot.value;
-  if (!bot?.api) return null;
-  if (store.activeTarget?.kind === "requirement") {
-    return store.resolveBotModelForChat(bot, store.activeChatId, store.activeProject?.id);
-  }
-  return {
-    model: isDirect(bot.api.provider) && isDirectModelDefault(bot.api.model) ? "" : bot.api.model.trim(),
-    displayLabel: displayBotModelLabel(bot.api, locale.value),
-    source: "bot" as ModelOverrideSource,
-  };
-});
 const groupApiBots = computed(() =>
   !store.isPrivate && store.activeTarget?.kind === "requirement"
     ? store.groupBots.filter((b): b is BotConfig & { api: NonNullable<BotConfig["api"]> } => Boolean(b.api))
     : [],
 );
+const groupOpenCodeBuildBots = computed(() =>
+  groupApiBots.value.filter(
+    (b) => isDirect(b.api.provider) && b.api.directMode === "build",
+  ),
+);
 const hasApiOrDirectBot = computed(
   () => Boolean(store.activeBot?.api) || groupApiBots.value.length > 0,
 );
-const groupTopicOverrideCount = computed(() => {
-  const cid = store.activeChatId;
-  const map = cid ? store.topicModelOverrides[cid] : undefined;
-  if (!map) return 0;
-  return groupApiBots.value.filter((b) => Object.prototype.hasOwnProperty.call(map, b.id)).length;
-});
-
-function sourceLabel(src: ModelOverrideSource): string {
-  if (src === "topic") return t("header.sourceTopic");
-  if (src === "project") return t("header.sourceProject");
-  return t("header.sourceBot");
-}
 
 function effortLabel(effort: ReasoningEffort | undefined): string {
   if (effort === "none") return t("effort.none");
@@ -141,7 +100,7 @@ const filterableBots = computed(() => {
       if (!metaMap.has(m.botId)) {
         metaMap.set(m.botId, {
           id: m.botId,
-          name: m.senderName || "Bot",
+          name: m.senderName || "AI",
           avatar: m.senderAvatar,
           color: m.senderColor,
         });
@@ -200,208 +159,52 @@ const aiFilterButtonLabel = computed(() => {
 watch(
   () => store.activeChatId,
   () => {
-    modelPickerOpen.value = false;
-    groupModelPickerOpen.value = false;
+    effortPickerOpen.value = false;
+    groupEffortPickerOpen.value = false;
     aiFilterOpen.value = false;
     outlineOpen.value = false;
   },
 );
 
-watch(
-  () => store.modelPickerTriggerSeq,
-  () => {
-    if (!store.activeTarget || store.activeTarget.kind !== "requirement") return;
-    if (store.isPrivate && activeApiBot.value?.api) {
-      modelPickerOpen.value = true;
-      groupModelPickerOpen.value = false;
-      aiFilterOpen.value = false;
-      modelPickerError.value = null;
-      const resolved = activeResolvedModel.value;
-      customModelInput.value = resolved?.model ?? "";
-    } else if (!store.isPrivate && groupApiBots.value.length > 0) {
-      openGroupModelPicker(true);
-    }
-  },
-);
-
-function syncGroupCustomInputs(): void {
-  for (const bot of groupApiBots.value) {
-    const resolved = store.resolveBotModelForChat(bot, store.activeChatId, store.activeProject?.id);
-    groupCustomInputs[bot.id] = resolved?.model ?? "";
-    delete groupPickerErrors[bot.id];
-  }
+function toggleEffortPicker(): void {
+  effortPickerOpen.value = !effortPickerOpen.value;
+  groupEffortPickerOpen.value = false;
+  aiFilterOpen.value = false;
+  outlineOpen.value = false;
 }
 
-function openGroupModelPicker(forceOpen = false): void {
-  const next = forceOpen ? true : !groupModelPickerOpen.value;
-  groupModelPickerOpen.value = next;
-  modelPickerOpen.value = false;
+function toggleGroupEffortPicker(): void {
+  groupEffortPickerOpen.value = !groupEffortPickerOpen.value;
+  effortPickerOpen.value = false;
   aiFilterOpen.value = false;
-  if (next) {
-    syncGroupCustomInputs();
-  }
-}
-
-function toggleModelPicker(): void {
-  modelPickerOpen.value = !modelPickerOpen.value;
-  groupModelPickerOpen.value = false;
-  aiFilterOpen.value = false;
-  modelPickerError.value = null;
-  if (modelPickerOpen.value && activeApiBot.value?.api) {
-    const api = activeApiBot.value.api;
-    if (isTopicView.value && activeResolvedModel.value) {
-      customModelInput.value = activeResolvedModel.value.model;
-    } else {
-      customModelInput.value = isDirect(api.provider) && isDirectModelDefault(api.model) ? "" : api.model;
-    }
-  }
+  outlineOpen.value = false;
 }
 
 function toggleAiFilterMenu(): void {
   aiFilterOpen.value = !aiFilterOpen.value;
-  modelPickerOpen.value = false;
-  groupModelPickerOpen.value = false;
+  effortPickerOpen.value = false;
+  groupEffortPickerOpen.value = false;
   outlineOpen.value = false;
 }
 
 function toggleOutlineMenu(): void {
   outlineOpen.value = !outlineOpen.value;
-  modelPickerOpen.value = false;
-  groupModelPickerOpen.value = false;
+  effortPickerOpen.value = false;
+  groupEffortPickerOpen.value = false;
   aiFilterOpen.value = false;
 }
 
-async function applyModelChoice(nextModel: string, asBotGlobal = false): Promise<void> {
-  const bot = activeApiBot.value;
-  if (!bot?.api) return;
-  if (isDirect(bot.api.provider)) {
-    const err = validateDirectModel(nextModel);
-    if (err) {
-      modelPickerError.value = err;
-      return;
-    }
-  } else if (!nextModel.trim()) {
-    modelPickerError.value = t("header.msg.modelIdRequired");
-    return;
-  }
-  if (isTopicView.value && store.activeChatId && !asBotGlobal) {
-    await store.setTopicBotModel(store.activeChatId, bot.id, nextModel);
-    store.showToast(
-      t("header.msg.topicModelSet", {
-        name: bot.name,
-        model: isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? t("header.cliDefaultModel") : nextModel.trim(),
-      }),
-    );
-  } else {
-    await store.updateBotModel(bot.id, nextModel);
-    store.showToast(
-      t("header.msg.globalModelSet", {
-        name: bot.name,
-        model: isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? t("header.cliDefaultModel") : nextModel.trim(),
-      }),
-    );
-  }
-  modelPickerOpen.value = false;
-  modelPickerError.value = null;
-}
-
-async function clearActiveTopicModelOverride(): Promise<void> {
-  const bot = activeApiBot.value;
-  if (!bot || !store.activeChatId) return;
-  await store.setTopicBotModel(store.activeChatId, bot.id, null);
-  modelPickerOpen.value = false;
-  modelPickerError.value = null;
-  store.showToast(t("header.msg.followDefault", { name: bot.name }));
-}
-
-async function refreshActiveBotModels(): Promise<void> {
-  const bot = activeApiBot.value;
-  if (!bot?.api || refreshingModels.value) return;
-  refreshingModels.value = true;
-  modelPickerError.value = null;
-  try {
-    const models = await listApiModels(bot.api);
-    await store.updateBotCachedModels(bot.id, models);
-    if (models.length === 0) {
-      modelPickerError.value =
-        bot.api.provider === "codex"
-          ? t("header.modelFetchEmptyCodex")
-          : isDirect(bot.api.provider)
-            ? t("header.modelFetchEmptyDirect")
-            : t("header.modelFetchEmptyApi");
-    }
-  } catch (err) {
-    modelPickerError.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    refreshingModels.value = false;
-  }
-}
-
-async function applyGroupTopicBotModel(bot: BotConfig, nextModel: string | null): Promise<void> {
-  if (!bot.api || !store.activeChatId) return;
-  if (nextModel === null) {
-    await store.setTopicBotModel(store.activeChatId, bot.id, null);
-    const resolved = store.resolveBotModelForChat(bot, store.activeChatId, store.activeProject?.id);
-    groupCustomInputs[bot.id] = resolved?.model ?? "";
-    delete groupPickerErrors[bot.id];
-    store.showToast(t("header.msg.followDefault", { name: bot.name }));
-    return;
-  }
-  if (isDirect(bot.api.provider)) {
-    const err = validateDirectModel(nextModel);
-    if (err) {
-      groupPickerErrors[bot.id] = err;
-      return;
-    }
-  } else if (!nextModel.trim()) {
-    groupPickerErrors[bot.id] = t("header.msg.modelIdRequired");
-    return;
-  }
-  await store.setTopicBotModel(store.activeChatId, bot.id, nextModel);
-  groupCustomInputs[bot.id] =
-    isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? "" : nextModel.trim();
-  delete groupPickerErrors[bot.id];
-  store.showToast(
-    t("header.msg.topicModelSet", {
-      name: bot.name,
-      model: isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? t("header.cliDefaultModel") : nextModel.trim(),
-    }),
-  );
-}
-
-async function refreshGroupBotModels(bot: BotConfig): Promise<void> {
-  if (!bot.api || groupRefreshing[bot.id]) return;
-  groupRefreshing[bot.id] = true;
-  delete groupPickerErrors[bot.id];
-  try {
-    const models = await listApiModels(bot.api);
-    await store.updateBotCachedModels(bot.id, models);
-    if (models.length === 0) {
-      groupPickerErrors[bot.id] =
-        bot.api.provider === "codex"
-          ? t("header.modelFetchEmptyCodex")
-          : isDirect(bot.api.provider)
-            ? t("header.modelFetchEmptyDirect")
-            : t("header.modelFetchEmptyApi");
-    }
-  } catch (err) {
-    groupPickerErrors[bot.id] = err instanceof Error ? err.message : String(err);
-  } finally {
-    groupRefreshing[bot.id] = false;
-  }
-}
-
 function handleOutsideClick(ev: MouseEvent): void {
-  if (modelPickerOpen.value) {
-    const el = modelPickerWrapRef.value;
+  if (effortPickerOpen.value) {
+    const el = effortPickerWrapRef.value;
     if (el && ev.target instanceof Node && !el.contains(ev.target)) {
-      modelPickerOpen.value = false;
+      effortPickerOpen.value = false;
     }
   }
-  if (groupModelPickerOpen.value) {
-    const el = groupModelPickerWrapRef.value;
+  if (groupEffortPickerOpen.value) {
+    const el = groupEffortPickerWrapRef.value;
     if (el && ev.target instanceof Node && !el.contains(ev.target)) {
-      groupModelPickerOpen.value = false;
+      groupEffortPickerOpen.value = false;
     }
   }
   if (aiFilterOpen.value) {
@@ -447,25 +250,27 @@ onBeforeUnmount(() => {
           <span class="mf-crumb-muted">{{ t("header.privateBadge") }}</span>
           <span class="mf-crumb-sep">/</span>
           <span class="mf-crumb-main"><BotAvatar :bot-id="store.activeBot.id" /> {{ store.activeBot.name }}</span>
-          <div v-if="store.activeBot.api" ref="modelPickerWrapRef" class="mf-model-picker-wrap">
+          <div v-if="store.activeBot.api" ref="effortPickerWrapRef" class="mf-model-picker-wrap">
             <button
               type="button"
               class="mf-pill-subtle clickable"
-              :title="t('header.dmModelTitle')"
-              @click="toggleModelPicker"
+              :title="t('header.reasoningEffortLabel')"
+              @click="toggleEffortPicker"
             >
               {{ displayBotModeLabel(store.activeBot.api, locale) }} · {{ displayBotModelLabel(store.activeBot.api, locale) }}<template v-if="activeEffortFor(store.activeBot).effort"> · 🧠 {{ activeEffortFor(store.activeBot).effort }}</template> ▾
             </button>
-            <div v-if="modelPickerOpen" class="mf-model-popover">
+            <div v-if="effortPickerOpen" class="mf-model-popover">
               <div class="mf-model-popover-head">
-                <span>{{ t("header.switchModel") }}</span>
+                <span>{{ t("header.reasoningEffortLabel") }}</span>
                 <button
                   type="button"
-                  class="mf-mini-btn"
-                  :disabled="refreshingModels"
-                  @click="refreshActiveBotModels"
+                  class="mf-link-btn"
+                  @click="
+                    effortPickerOpen = false;
+                    store.requestOpenSettings(isDirect(store.activeBot.api.provider) ? 'models' : 'api');
+                  "
                 >
-                  {{ refreshingModels ? t("header.refreshing") : t("header.refreshList") }}
+                  ⚙️ {{ t("sidebar.settings") }}
                 </button>
               </div>
               <div class="mf-model-effort-row">
@@ -483,45 +288,14 @@ onBeforeUnmount(() => {
                   <option value="xhigh">{{ t("effort.xhigh") }}</option>
                 </select>
               </div>
-              <div class="mf-model-popover-custom">
-                <input
-                  v-model="customModelInput"
-                  class="mf-input"
-                  :placeholder="isDirect(store.activeBot.api.provider) ? t('header.cliDefaultPlaceholder') : t('header.modelIdPlaceholder')"
-                  @keydown.enter.prevent="applyModelChoice(customModelInput)"
-                />
-                <button type="button" class="mf-mini-btn" @click="applyModelChoice(customModelInput)">
-                  {{ t("common.apply") }}
-                </button>
-              </div>
-              <div v-if="modelPickerError" class="mf-model-popover-err">{{ modelPickerError }}</div>
-              <div class="mf-model-popover-list">
-                <button
-                  v-if="isDirect(store.activeBot.api.provider)"
-                  type="button"
-                  class="mf-model-option"
-                  :class="{ active: isDirectModelDefault(store.activeBot.api.model) }"
-                  @click="applyModelChoice('')"
-                >
-                  {{ t("header.cliDefaultModel") }}
-                </button>
-                <button
-                  v-for="m in activeBotModels"
-                  :key="m"
-                  type="button"
-                  class="mf-model-option"
-                  :class="{ active: store.activeBot.api.model === m }"
-                  @click="applyModelChoice(m)"
-                >
-                  {{ m }}
-                </button>
-              </div>
             </div>
           </div>
-          <span v-else class="mf-pill-subtle">127.0.0.1:{{ store.activeBot.port }}</span>
         </div>
         <div v-if="store.activeBot.api" class="mf-header-sub">
           <span v-if="activeBotIsOpenCodeBuild" class="mf-writable-badge">{{ t("header.writableBuildBadge") }}</span>
+          <span v-if="store.activeBot.remoteMissing" class="mf-engine-warn-tag" style="margin-right: 6px">
+            {{ t("engines.remoteMissingBadge") }}
+          </span>
           {{
             activeBotIsOpenCodeBuild
               ? t("header.dmSubBuild")
@@ -530,7 +304,6 @@ onBeforeUnmount(() => {
                 : t("header.dmSubApi")
           }}
         </div>
-        <div v-else class="mf-header-sub">{{ t("header.dmSubLocal") }}</div>
       </template>
 
       <template
@@ -540,7 +313,7 @@ onBeforeUnmount(() => {
       >
         <div class="mf-breadcrumb">
           <span class="mf-crumb-muted">
-            {{ store.isPrivate ? `${store.activeBot?.name || "Bot"} · ${t("header.privateBadge")}` : displayGroupName(store.group) }}
+            {{ store.isPrivate ? `${store.activeBot?.name || "AI"} · ${t("header.privateBadge")}` : displayGroupName(store.group) }}
           </span>
           <span class="mf-crumb-sep">/</span>
           <button
@@ -555,45 +328,32 @@ onBeforeUnmount(() => {
           <span class="mf-crumb-main">
             {{ store.activeRequirement.icon || "💬" }} {{ store.activeRequirement.title }}
           </span>
-          <div v-if="store.activeBot?.api" ref="modelPickerWrapRef" class="mf-model-picker-wrap">
+
+          <div v-if="store.activeBot?.api" ref="effortPickerWrapRef" class="mf-model-picker-wrap">
             <button
               type="button"
               class="mf-pill-subtle clickable"
-              :title="t('header.dmTopicModelTitle')"
-              @click="toggleModelPicker"
+              :title="t('header.reasoningEffortLabel')"
+              @click="toggleEffortPicker"
             >
               {{ displayBotModeLabel(store.activeBot.api, locale) }} ·
-              {{ activeResolvedModel?.displayLabel ?? displayBotModelLabel(store.activeBot.api, locale) }}
+              {{ displayBotModelLabel(store.activeBot.api, locale) }}
               <template v-if="activeEffortFor(store.activeBot).effort"> · 🧠 {{ activeEffortFor(store.activeBot).effort }}</template>
-              <span
-                v-if="activeResolvedModel && activeResolvedModel.source !== 'bot'"
-                class="mf-model-source-badge"
-              >
-                {{ sourceLabel(activeResolvedModel.source) }}
-              </span>
               ▾
             </button>
-            <div v-if="modelPickerOpen" class="mf-model-popover">
+            <div v-if="effortPickerOpen" class="mf-model-popover">
               <div class="mf-model-popover-head">
-                <span>{{ t("header.topicModel") }} ({{ sourceLabel(activeResolvedModel?.source ?? "bot") }})</span>
-                <div style="display: flex; gap: 4px">
-                  <button
-                    v-if="activeResolvedModel?.source === 'topic'"
-                    type="button"
-                    class="mf-mini-btn"
-                    @click="clearActiveTopicModelOverride"
-                  >
-                    {{ t("header.restoreInherit") }}
-                  </button>
-                  <button
-                    type="button"
-                    class="mf-mini-btn"
-                    :disabled="refreshingModels"
-                    @click="refreshActiveBotModels"
-                  >
-                    {{ refreshingModels ? t("header.refreshing") : `↻ ${t("common.refresh")}` }}
-                  </button>
-                </div>
+                <span>{{ t("header.reasoningEffortLabel") }}</span>
+                <button
+                  type="button"
+                  class="mf-link-btn"
+                  @click="
+                    effortPickerOpen = false;
+                    store.requestOpenSettings(isDirect(store.activeBot.api.provider) ? 'models' : 'api');
+                  "
+                >
+                  ⚙️ {{ t("sidebar.settings") }}
+                </button>
               </div>
               <div class="mf-model-effort-row">
                 <label>{{ t("header.reasoningEffortLabel") }}</label>
@@ -616,62 +376,21 @@ onBeforeUnmount(() => {
                   <option value="xhigh">{{ t("effort.xhigh") }}</option>
                 </select>
               </div>
-              <div class="mf-model-popover-custom">
-                <input
-                  v-model="customModelInput"
-                  class="mf-input"
-                  :placeholder="isDirect(store.activeBot.api.provider) ? t('header.cliDefaultPlaceholder') : t('header.modelIdPlaceholder')"
-                  @keydown.enter.prevent="applyModelChoice(customModelInput)"
-                />
-                <button type="button" class="mf-mini-btn" @click="applyModelChoice(customModelInput)">
-                  {{ t("header.applyTopic") }}
-                </button>
-                <button
-                  type="button"
-                  class="mf-mini-btn"
-                  @click="applyModelChoice(customModelInput, true)"
-                >
-                  {{ t("header.setDefault") }}
-                </button>
-              </div>
-              <div v-if="modelPickerError" class="mf-model-popover-err">{{ modelPickerError }}</div>
-              <div class="mf-model-popover-list">
-                <button
-                  v-if="isDirect(store.activeBot.api.provider)"
-                  type="button"
-                  class="mf-model-option"
-                  :class="{ active: activeResolvedModel?.model === '' }"
-                  @click="applyModelChoice('')"
-                >
-                  {{ t("header.cliDefaultModel") }}
-                </button>
-                <button
-                  v-for="m in activeBotModels"
-                  :key="m"
-                  type="button"
-                  class="mf-model-option"
-                  :class="{ active: activeResolvedModel?.model === m }"
-                  @click="applyModelChoice(m)"
-                >
-                  {{ m }}
-                </button>
-              </div>
             </div>
           </div>
 
-          <div v-else-if="!store.isPrivate && groupApiBots.length > 0" ref="groupModelPickerWrapRef" class="mf-model-picker-wrap">
+          <div v-else-if="!store.isPrivate && groupApiBots.length > 0" ref="groupEffortPickerWrapRef" class="mf-model-picker-wrap">
             <button
               type="button"
               class="mf-pill-subtle clickable"
-              :class="{ active: groupTopicOverrideCount > 0 }"
-              :title="t('header.topicModelTitle')"
-              @click="openGroupModelPicker()"
+              :title="t('header.reasoningEffortLabel')"
+              @click="toggleGroupEffortPicker"
             >
-              {{ t("header.topicModelBtn") }}{{ groupTopicOverrideCount > 0 ? t("header.topicModelOverride", { count: groupTopicOverrideCount }) : "" }} ▾
+              🧠 {{ t("header.reasoningEffortLabel") }} ▾
             </button>
-            <div v-if="groupModelPickerOpen" class="mf-model-popover mf-group-model-popover">
+            <div v-if="groupEffortPickerOpen" class="mf-model-popover mf-group-model-popover">
               <div class="mf-model-popover-head">
-                <span>{{ t("header.topicModelHeader") }}</span>
+                <span>{{ t("header.reasoningEffortLabel") }}</span>
               </div>
               <div class="mf-group-model-list">
                 <div v-for="gb in groupApiBots" :key="gb.id" class="mf-group-model-item">
@@ -679,75 +398,7 @@ onBeforeUnmount(() => {
                     <span class="mf-group-model-bot-name">
                       <BotAvatar :bot-id="gb.id" />
                       <span>{{ gb.name }}</span>
-                      <span class="mf-model-source-badge">
-                        {{ sourceLabel(store.resolveBotModelForChat(gb, store.activeChatId, store.activeProject?.id)?.source ?? "bot") }}
-                      </span>
                     </span>
-                    <div class="mf-group-model-item-actions">
-                      <button
-                        v-if="store.resolveBotModelForChat(gb, store.activeChatId, store.activeProject?.id)?.source === 'topic'"
-                        type="button"
-                        class="mf-mini-btn"
-                        @click="applyGroupTopicBotModel(gb, null)"
-                      >
-                        {{ t("header.inheritShort") }}
-                      </button>
-                      <button
-                        type="button"
-                        class="mf-mini-btn"
-                        :disabled="groupRefreshing[gb.id]"
-                        @click="refreshGroupBotModels(gb)"
-                      >
-                        {{ groupRefreshing[gb.id] ? "…" : "↻" }}
-                      </button>
-                    </div>
-                  </div>
-                  <div class="mf-group-model-item-controls">
-                    <select
-                      :value="
-                        isDirect(gb.api.provider) &&
-                        isDirectModelDefault(
-                          store.resolveBotModelForChat(gb, store.activeChatId, store.activeProject?.id)?.model,
-                        )
-                          ? ''
-                          : (gb.api.cachedModels ?? []).includes(
-                                store.resolveBotModelForChat(gb, store.activeChatId, store.activeProject?.id)?.model || '',
-                              )
-                            ? store.resolveBotModelForChat(gb, store.activeChatId, store.activeProject?.id)?.model
-                            : '__custom__'
-                      "
-                      class="mf-input"
-                      @change="
-                        (ev) => {
-                          const v = (ev.target as HTMLSelectElement).value;
-                          if (v !== '__custom__') void applyGroupTopicBotModel(gb, v);
-                        }
-                      "
-                    >
-                      <option v-if="isDirect(gb.api.provider)" value="">{{ t("header.cliDefaultModel") }}</option>
-                      <option v-for="m in gb.api.cachedModels ?? []" :key="m" :value="m">{{ m }}</option>
-                      <option value="__custom__">
-                        {{
-                          t("header.customModelOption", {
-                            label: store.resolveBotModelForChat(gb, store.activeChatId, store.activeProject?.id)?.displayLabel || "",
-                          })
-                        }}
-                      </option>
-                    </select>
-                    <input
-                      v-model="groupCustomInputs[gb.id]"
-                      type="text"
-                      class="mf-input"
-                      :placeholder="isDirect(gb.api.provider) ? t('header.cliDefaultShortPlaceholder') : t('header.modelIdPlaceholder')"
-                      @keydown.enter.prevent="applyGroupTopicBotModel(gb, groupCustomInputs[gb.id] ?? '')"
-                    />
-                    <button
-                      type="button"
-                      class="mf-mini-btn"
-                      @click="applyGroupTopicBotModel(gb, groupCustomInputs[gb.id] ?? '')"
-                    >
-                      {{ t("common.apply") }}
-                    </button>
                   </div>
                   <div class="mf-model-effort-row compact">
                     <label>{{ t("header.reasoningEffortLabel") }}</label>
@@ -770,9 +421,6 @@ onBeforeUnmount(() => {
                       <option value="xhigh">{{ t("effort.xhigh") }}</option>
                     </select>
                   </div>
-                  <div v-if="groupPickerErrors[gb.id]" class="mf-model-popover-err">
-                    {{ groupPickerErrors[gb.id] }}
-                  </div>
                 </div>
               </div>
             </div>
@@ -780,18 +428,18 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="store.activeBot?.api" class="mf-header-sub">
           <span v-if="activeBotIsOpenCodeBuild" class="mf-writable-badge">{{ t("header.writableBuildBadge") }}</span>
+          <span v-if="store.activeBot.remoteMissing" class="mf-engine-warn-tag" style="margin-right: 6px">
+            {{ t("engines.remoteMissingBadge") }}
+          </span>
           <span>
             {{ displayBotModeLabel(store.activeBot.api, locale) }} ·
-            {{ activeResolvedModel?.displayLabel ?? displayBotModelLabel(store.activeBot.api, locale) }} ·
+            {{ displayBotModelLabel(store.activeBot.api, locale) }} ·
             {{ t("header.topicSubRecent") }}
           </span>
         </div>
-        <div v-else-if="groupOpenCodeBuildBots.length > 0 || hasLocalWritableProject" class="mf-header-sub">
-          <span v-if="groupOpenCodeBuildBots.length > 0" class="mf-writable-badge">
+        <div v-else-if="groupOpenCodeBuildBots.length > 0" class="mf-header-sub">
+          <span class="mf-writable-badge">
             {{ t("header.writableBuildBadge") }}: {{ groupOpenCodeBuildBots.map((b) => b.name).join(", ") }}
-          </span>
-          <span v-if="hasLocalWritableProject" class="mf-writable-badge">
-            {{ t("header.localWritableBadge") }}
           </span>
         </div>
       </template>
@@ -833,18 +481,8 @@ onBeforeUnmount(() => {
             : t("header.reportBtn")
         }}
       </button>
-      <template v-if="store.isPrivate && store.activeBot && !store.activeBot.api">
-        <button
-          type="button"
-          class="mf-header-btn"
-          :title="t('header.newSessionTitle')"
-          @click="store.resetActiveDmSession()"
-        >
-          {{ t("header.newSession") }}
-        </button>
-      </template>
 
-      <!-- Non-floating AI Filter Dropdown (Item 4) -->
+      <!-- Non-floating AI Filter Dropdown -->
       <div v-if="showAiFilter" ref="aiFilterWrapRef" class="mf-ai-filter-header-wrap">
         <button
           type="button"

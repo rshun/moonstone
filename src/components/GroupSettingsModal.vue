@@ -23,7 +23,7 @@ watch(
   ([isOpen]) => {
     if (!isOpen) return;
     confirmingDelete.value = false;
-    const validIds = new Set(store.bots.map((b) => b.id));
+    const validIds = new Set(store.enabledModels.map((b) => b.id));
     if (props.editingGroup) {
       groupName.value = displayGroupName(props.editingGroup);
       selectedBotIds.value = props.editingGroup.botIds.filter((id) => validIds.has(id));
@@ -105,20 +105,39 @@ async function handleDeleteGroup(): Promise<void> {
         </div>
 
         <div class="mf-field">
-          <label>{{ t("groupModal.label") }}</label>
-          <div class="mf-bot-check-list">
-            <label v-for="bot in store.bots" :key="bot.id" class="mf-bot-check-item">
+          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px">
+            <label style="margin: 0">{{ t("groupModal.label") }}</label>
+            <button
+              type="button"
+              class="mf-link-btn"
+              @click="
+                emit('close');
+                store.requestOpenSettings('models');
+              "
+            >
+              ⚙️ {{ t("picker.footerSettingsLink") }}
+            </button>
+          </div>
+          <div v-if="store.enabledModels.length > 0" class="mf-bot-check-list">
+            <label v-for="bot in store.enabledModels" :key="bot.id" class="mf-bot-check-item">
               <input
                 type="checkbox"
                 :checked="selectedBotIds.includes(bot.id)"
                 @change="toggleBot(bot.id)"
               />
-              <span><BotAvatar :bot-id="bot.id" /> {{ bot.name }}</span>
-              <span v-if="bot.api" class="mf-muted">{{ displayBotModeLabel(bot.api, locale) }} · @{{ bot.api.handle }}</span>
-              <span v-else class="mf-muted">
-                (:{{ bot.port }} · {{ store.botRuntime[bot.id]?.status === "online" ? t("sidebar.botOnline") : t("sidebar.botOffline") }})
+              <span>
+                <BotAvatar :bot-id="bot.id" /> {{ bot.name }}
+                <span v-if="bot.remoteMissing" class="mf-engine-warn-tag" style="margin-left: 4px">
+                  {{ t("engines.remoteMissingShort") }}
+                </span>
+              </span>
+              <span v-if="bot.api" class="mf-muted">
+                {{ displayBotModeLabel(bot.api, locale) }} · @{{ bot.api.handle }}
               </span>
             </label>
+          </div>
+          <div v-else class="mf-muted">
+            {{ t("picker.emptyDesc") }}
           </div>
         </div>
 

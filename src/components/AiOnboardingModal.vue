@@ -4,23 +4,16 @@ import { useI18n } from "@/i18n";
 import {
   ONBOARDING_CLI_PRESETS,
   ONBOARDING_CLOUD_PRESETS,
-  dedupeBotHandle,
-  isLocalInstanceAlreadyAdded,
   isProviderAlreadyAdded,
   type OnboardingCliPreset,
   type OnboardingCloudPreset,
 } from "@/services/onboarding";
+import { CLI_DEFAULT_MODEL_KEY } from "@/services/engines";
 import { useWorkbenchStore } from "@/stores/workbench";
-import type {
-  ApiProfile,
-  BotConfig,
-  DiscoveredLocalBot,
-  LocalModelServiceInfo,
-} from "@/types/workbench";
+import type { BotConfig, LocalModelServiceInfo } from "@/types/workbench";
 import { createId } from "@/utils/id";
 import {
   checkApiProfile,
-  discoverLocalBots,
   isTauriRuntime,
   probeLocalModelServicesNative,
   saveApiSecret,
@@ -43,9 +36,6 @@ const localServices = ref<LocalModelServiceInfo[]>([
 ]);
 const localModelChecked = reactive<Record<string, boolean>>({});
 const localSelectedModel = reactive<Record<string, string>>({});
-
-const discoveredAgentBots = ref<DiscoveredLocalBot[]>([]);
-const agentBotChecked = reactive<Record<string, boolean>>({});
 
 interface CloudDraftState {
   checked: boolean;
@@ -94,10 +84,6 @@ function isCloudAdded(preset: OnboardingCloudPreset): boolean {
   );
 }
 
-function isAgentInstanceAdded(inst: DiscoveredLocalBot): boolean {
-  return isLocalInstanceAlreadyAdded(inst, store.bots);
-}
-
 async function runEnvironmentScan(): Promise<void> {
   scanning.value = true;
   errorMsg.value = "";
@@ -143,22 +129,6 @@ async function runEnvironmentScan(): Promise<void> {
     }
   })();
 
-  const agentBotsTask = (async () => {
-    if (!tauri) {
-      discoveredAgentBots.value = [];
-      return;
-    }
-    try {
-      const found = await discoverLocalBots();
-      discoveredAgentBots.value = found;
-      for (const inst of found) {
-        agentBotChecked[inst.id] = !isAgentInstanceAdded(inst);
-      }
-    } catch {
-      discoveredAgentBots.value = [];
-    }
-  })();
-
   const cloudEnvTask = Promise.all(
     ONBOARDING_CLOUD_PRESETS.map(async (preset) => {
       const draft = cloudDrafts[preset.id];
@@ -184,7 +154,7 @@ async function runEnvironmentScan(): Promise<void> {
   );
 
   try {
-    await Promise.allSettled([cliTask, localSvcTask, agentBotsTask, cloudEnvTask]);
+    await Promise.allSettled([cliTask, localSvcTask, cloudEnvTask]);
   } finally {
     scanning.value = false;
   }
@@ -235,11 +205,6 @@ const selectedCount = computed(() => {
       count += 1;
     }
   }
-  for (const inst of discoveredAgentBots.value) {
-    if (agentBotChecked[inst.id] && !isAgentInstanceAdded(inst)) {
-      count += 1;
-    }
-  }
   for (const preset of ONBOARDING_CLOUD_PRESETS) {
     const draft = cloudDrafts[preset.id];
     if (draft?.checked && !isCloudAdded(preset)) {
@@ -249,15 +214,6 @@ const selectedCount = computed(() => {
   return count;
 });
 
-function collectExistingHandles(): Set<string> {
-  const set = new Set<string>();
-  for (const b of store.bots) {
-    const h = (b.api?.handle || store.botRuntime[b.id]?.botHandle || b.name || "").trim().toLowerCase();
-    if (h) set.add(h);
-  }
-  return set;
-}
-
 async function handleSkip(): Promise<void> {
   await store.dismissOnboardingWizard();
 }
@@ -266,7 +222,6 @@ async function handleConfirm(): Promise<void> {
   if (saving.value || selectedCount.value === 0) return;
   errorMsg.value = "";
 
-  // Validate selected cloud presets first before mutating state
   for (const preset of ONBOARDING_CLOUD_PRESETS) {
     const draft = cloudDrafts[preset.id];
     if (!draft?.checked || isCloudAdded(preset)) continue;
@@ -283,37 +238,27 @@ async function handleConfirm(): Promise<void> {
 
   saving.value = true;
   const createdBots: BotConfig[] = [];
-  const usedHandles = collectExistingHandles();
   const joinGroup = addToDefaultGroup.value;
 
   try {
-    // 1. Direct CLIs
+    // 1. Direct CLIs -> register into engineProviders & enable default CLI model in sidebar
     for (const preset of ONBOARDING_CLI_PRESETS) {
       if (!cliChecked[preset.provider] || !cliInstalled[preset.provider] || isCliAdded(preset)) {
         continue;
       }
-      const handle = dedupeBotHandle(preset.handle, usedHandles);
-      usedHandles.add(handle);
-      const bot = await store.saveBot(
+      const res = await store.toggleEngineModelEnabled(
+        preset.provider,
+        CLI_DEFAULT_MODEL_KEY,
+        true,
         {
-          name: preset.name,
-          avatar: preset.avatar,
-          color: preset.color,
-          host: "127.0.0.1",
-          port: 18791,
-          token: "",
-          enabled: true,
-          api: {
-            provider: preset.provider,
-            keyEnv: "",
-            model: "",
-            handle,
-            directMode: preset.directMode,
-          },
+          inSidebar: true,
+          customName: preset.name,
+          addToDefaultGroup: joinGroup,
         },
-        { addToDefaultGroup: joinGroup },
       );
-      createdBots.push(bot);
+      if (res.ok && res.entry) {
+        createdBots.push(res.entry);
+      }
     }
 
     // 2. Local Model Servers (Ollama / LM Studio)
@@ -327,90 +272,53 @@ async function handleConfirm(): Promise<void> {
       ) {
         continue;
       }
-      const isOllama = svc.provider === "ollama";
-      const handle = dedupeBotHandle(svc.provider, usedHandles);
-      usedHandles.add(handle);
-      const bot = await store.saveBot(
-        {
-          name: isOllama ? "Ollama" : "LM Studio",
-          avatar: isOllama ? "🦙" : "🧪",
-          color: isOllama ? "#0d9488" : "#6366f1",
-          host: "127.0.0.1",
-          port: 18791,
-          token: "",
+      const eng = store.engineProviders.find((e) => e.id === svc.provider);
+      if (eng) {
+        await store.saveEngineProvider({
+          ...eng,
           enabled: true,
-          api: {
-            provider: svc.provider,
-            authMode: "none",
-            keyEnv: "",
-            baseUrl: svc.baseUrl,
-            model: chosenModel,
-            handle,
-            cachedModels: [...svc.models],
-          },
-        },
-        { addToDefaultGroup: joinGroup },
-      );
-      createdBots.push(bot);
+          baseUrl: svc.baseUrl,
+          cachedModels: [...svc.models],
+        });
+      }
+      const res = await store.toggleEngineModelEnabled(svc.provider, chosenModel, true, {
+        inSidebar: true,
+        addToDefaultGroup: joinGroup,
+      });
+      if (res.ok && res.entry) {
+        createdBots.push(res.entry);
+      }
     }
 
-    // 3. Local agent-bot instances
-    const selectedInstances = discoveredAgentBots.value.filter(
-      (inst) => agentBotChecked[inst.id] && !isAgentInstanceAdded(inst),
-    );
-    if (selectedInstances.length > 0) {
-      const imported = await store.importSelectedLocalBots(selectedInstances, joinGroup);
-      createdBots.push(...imported);
-    }
-
-    // 4. Cloud API cards
+    // 3. Cloud API cards -> save into matching built-in engine & enable selected sub-model
     for (const preset of ONBOARDING_CLOUD_PRESETS) {
       const draft = cloudDrafts[preset.id];
       if (!draft?.checked || isCloudAdded(preset)) continue;
 
-      const cleanName = draft.name.trim() || preset.name;
-      const handle = dedupeBotHandle(
-        preset.id === "openai" && cleanName.toLowerCase() !== "openai"
-          ? cleanName
-          : preset.handle,
-        usedHandles,
-      );
-      usedHandles.add(handle);
-
-      let secretId: string | undefined;
+      const eng = store.engineProviders.find((e) => e.id === preset.id);
+      const secretId = eng?.secretId || createId("sec");
       if (draft.authMode === "stored") {
-        secretId = createId("sec");
         await saveApiSecret(secretId, draft.apiKey.trim());
       }
-
-      const api: ApiProfile = {
-        provider: preset.provider,
-        authMode: draft.authMode,
-        secretId,
-        keyEnv: draft.authMode === "env" ? preset.keyEnv : "",
-        baseUrl:
-          preset.provider === "deepseek"
-            ? undefined
-            : draft.baseUrl.trim() || preset.baseUrl,
-        model: draft.model.trim() || preset.defaultModel,
-        handle,
-      };
-
-      const bot = await store.saveBot(
-        {
-          name: cleanName,
-          avatar: preset.avatar,
-          color: preset.color,
-          host: "127.0.0.1",
-          port: 18791,
-          token: "",
+      if (eng) {
+        await store.saveEngineProvider({
+          ...eng,
           enabled: true,
-          api,
-        },
-        { addToDefaultGroup: joinGroup },
-      );
+          authMode: draft.authMode,
+          secretId,
+          keyEnv: draft.authMode === "env" ? preset.keyEnv : eng.keyEnv,
+          baseUrl: draft.baseUrl.trim() || preset.baseUrl || eng.baseUrl,
+        });
+      }
+      const modelId = draft.model.trim() || preset.defaultModel;
+      const res = await store.toggleEngineModelEnabled(preset.id, modelId, true, {
+        inSidebar: true,
+        addToDefaultGroup: joinGroup,
+      });
       draft.apiKey = "";
-      createdBots.push(bot);
+      if (res.ok && res.entry) {
+        createdBots.push(res.entry);
+      }
     }
 
     await store.dismissOnboardingWizard();
@@ -546,47 +454,13 @@ async function handleConfirm(): Promise<void> {
                 v-model="localSelectedModel[svc.provider]"
                 class="mf-input mf-onboard-inline-input"
               >
-                <option v-for="m in svc.models" :key="m" :value="m">{{ m }}</option>
+                <option v-for="m in localServices.find((x) => x.provider === svc.provider)?.models ?? []" :key="m" :value="m">{{ m }}</option>
               </select>
             </div>
           </div>
         </section>
 
-        <!-- 3. Discovered Local agent-bot Instances (only shown when present) -->
-        <section v-if="discoveredAgentBots.length > 0" class="mf-onboard-section">
-          <div class="mf-onboard-sec-title">{{ t("onboard.secAgentBots") }}</div>
-          <div class="mf-onboard-grid">
-            <label
-              v-for="inst in discoveredAgentBots"
-              :key="inst.id"
-              class="mf-onboard-card"
-              :class="{
-                selected: agentBotChecked[inst.id] && !isAgentInstanceAdded(inst),
-                disabled: isAgentInstanceAdded(inst),
-              }"
-            >
-              <input
-                v-model="agentBotChecked[inst.id]"
-                type="checkbox"
-                :disabled="isAgentInstanceAdded(inst)"
-              />
-              <span class="mf-onboard-avatar" style="background: #4f8cff">🤖</span>
-              <div class="mf-onboard-card-info">
-                <div class="mf-onboard-card-name">{{ inst.display_name || inst.id }}</div>
-                <div class="mf-onboard-status ok">
-                  <template v-if="isAgentInstanceAdded(inst)">
-                    {{ t("onboard.alreadyAdded") }}
-                  </template>
-                  <template v-else>
-                    127.0.0.1:{{ inst.port }}{{ inst.engine ? ` · ${inst.engine}` : "" }}
-                  </template>
-                </div>
-              </div>
-            </label>
-          </div>
-        </section>
-
-        <!-- 4. Cloud API Quick Setup Cards -->
+        <!-- 3. Cloud API Quick Setup Cards -->
         <section class="mf-onboard-section">
           <div class="mf-onboard-sec-title">{{ t("onboard.secCloud") }}</div>
           <div class="mf-onboard-cloud-list">
