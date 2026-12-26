@@ -90,6 +90,10 @@ import {
   type MemoryExtractionPlan,
   type MemorySourceLinkStatus,
 } from "@/services/projectMemory";
+import {
+  normalizeChatFontSelection,
+  resolveChatFontCssStack,
+} from "@/services/chatFonts";
 import { buildJudgeVerdictPrompt } from "@/services/compare";
 import {
   acknowledgeSyncOutbox,
@@ -235,6 +239,7 @@ import type {
   SyncOpRecord,
   SyncRebindConflictSummary,
   SyncStreamPosition,
+  SystemFontInfo,
   ThemeMode,
   TurnAdoptionRecord,
   TurnBotExclusionState,
@@ -279,6 +284,7 @@ import {
   listMcpServersNative,
   listRestoredCopiesNative,
   listSkillsNative,
+  listSystemFontsNative,
   listenWindowMetricsChanged,
   loadChatOutline,
   loadMessagesForChat,
@@ -370,6 +376,7 @@ function createInitialState(): PersistedWorkbenchState {
     desktopNotifications: false,
     groupFolded: true,
     messageFontSize: 14,
+    messageFontFamily: "default",
     bots: [],
     group: {
       id: "default",
@@ -497,7 +504,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.3.0");
+  const appVersion = ref<string>("1.3.1");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -620,6 +627,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const customPromptPresets = ref<CustomPromptPreset[]>([]);
   const quickSnippets = ref<QuickSnippet[]>([]);
   const messageFontSize = ref<number>(14);
+  const messageFontFamily = ref<string>("default");
+  const systemFonts = ref<SystemFontInfo[]>([]);
+  const loadingSystemFonts = ref<boolean>(false);
   const projectModelOverrides = reactive<Record<string, Record<string, string>>>({});
   const topicModelOverrides = reactive<Record<string, Record<string, string>>>({});
   const topicReasoningOverrides = reactive<Record<string, Record<string, ReasoningEffort>>>({});
@@ -822,6 +832,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   function applyMessageFontSizeToDom(): void {
     if (typeof document === "undefined") return;
     document.documentElement.style.setProperty("--mf-msg-font-size", `${messageFontSize.value}px`);
+    document.documentElement.style.setProperty(
+      "--mf-msg-font-family",
+      resolveChatFontCssStack(messageFontFamily.value, systemFonts.value),
+    );
   }
 
   async function setManualUiZoomPercent(percent: number): Promise<void> {
@@ -843,6 +857,31 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     applyMessageFontSizeToDom();
     await saveState();
     showToast(msgText("messageFontSizeSetToPx", next), 1600);
+  }
+
+  async function setMessageFontFamily(selection: string): Promise<void> {
+    const next = normalizeChatFontSelection(selection);
+    if (messageFontFamily.value === next) {
+      applyMessageFontSizeToDom();
+      return;
+    }
+    messageFontFamily.value = next;
+    applyMessageFontSizeToDom();
+    await saveState();
+  }
+
+  async function loadSystemFonts(refresh = false): Promise<SystemFontInfo[]> {
+    if (loadingSystemFonts.value) return systemFonts.value;
+    if (!refresh && systemFonts.value.length > 0) return systemFonts.value;
+    loadingSystemFonts.value = true;
+    try {
+      const fonts = await listSystemFontsNative(refresh);
+      systemFonts.value = fonts;
+      applyMessageFontSizeToDom();
+      return fonts;
+    } finally {
+      loadingSystemFonts.value = false;
+    }
   }
 
   async function setDesktopNotifications(enabled: boolean): Promise<void> {
@@ -988,6 +1027,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       groupFolded: Boolean(groupFoldedById[groups.value[0]?.id ?? "default"]),
       groupFoldedById: { ...groupFoldedById },
       messageFontSize: messageFontSize.value,
+      messageFontFamily: messageFontFamily.value,
       closeToTray: closeToTray.value,
       globalShortcut: globalShortcut.value || undefined,
       customShortcuts:
@@ -1224,7 +1264,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           .map((s) => ({ ...s }))
       : [];
     messageFontSize.value = clampMessageFontSize(loaded.messageFontSize ?? 14);
+    messageFontFamily.value = normalizeChatFontSelection(loaded.messageFontFamily);
     applyMessageFontSizeToDom();
+    if (messageFontFamily.value.startsWith("system:")) {
+      void loadSystemFonts(false);
+    }
     void setCloseToTrayNative(closeToTray.value);
     if (globalShortcut.value) {
       void setGlobalShortcutNative(globalShortcut.value)
@@ -1480,7 +1524,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void refreshSyncPassphraseStatus();
     }
     rescheduleSyncPollTimer();
-    void getAppVersionNative("1.3.0").then((ver) => {
+    void getAppVersionNative("1.3.1").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     if (typeof window !== "undefined") {
@@ -8901,10 +8945,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   async function checkAppUpdate(opts?: { silent?: boolean }): Promise<AppUpdateCheckInfo | null> {
+    const silent = opts?.silent ?? false;
     if (checkingAppUpdate.value || installingAppUpdate.value) {
+      if (!silent && appUpdateInfo.value?.update_available) {
+        appUpdateModalOpen.value = true;
+      }
       return appUpdateInfo.value;
     }
-    const silent = opts?.silent ?? false;
     checkingAppUpdate.value = true;
     if (!silent) {
       appUpdateError.value = null;
@@ -8934,6 +8981,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
       return info;
     } catch (err) {
+      if (!silent && appUpdateInfo.value?.update_available) {
+        appUpdateLastStatus.value = "available";
+        appUpdateModalOpen.value = true;
+        return appUpdateInfo.value;
+      }
       appUpdateLastStatus.value = "error";
       if (!silent) {
         showToast(err instanceof Error ? msgText("updateCheckFailed", err.message) : msgText("updateCheckError"));
@@ -9820,6 +9872,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     uiZoomScale,
     effectiveUiZoom,
     messageFontSize,
+    messageFontFamily,
+    systemFonts,
+    loadingSystemFonts,
     desktopNotifications,
     resolvedTheme,
     bots,
@@ -10016,6 +10071,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     resetUiZoomAuto,
     setManualUiZoomPercent,
     setMessageFontSize,
+    setMessageFontFamily,
+    loadSystemFonts,
     setDesktopNotifications,
     toggleDesktopNotifications,
     toggleAutoCheckUpdates,

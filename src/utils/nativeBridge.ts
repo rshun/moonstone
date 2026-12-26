@@ -40,6 +40,7 @@ import type {
   SearchHit,
   SkillContent,
   SkillSummary,
+  SystemFontInfo,
   SyncPullResult,
   UsageLedgerSummary,
   WindowZoomMetrics,
@@ -1389,7 +1390,31 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "1.3.0"): Promise<string> {
+let systemFontsMockForTests: ((refresh: boolean) => Promise<SystemFontInfo[]> | SystemFontInfo[]) | null = null;
+
+export function setSystemFontsMockForTests(
+  fn: ((refresh: boolean) => Promise<SystemFontInfo[]> | SystemFontInfo[]) | null,
+): void {
+  systemFontsMockForTests = fn;
+}
+
+export async function listSystemFontsNative(refresh = false): Promise<SystemFontInfo[]> {
+  if (systemFontsMockForTests) {
+    const mocked = await systemFontsMockForTests(refresh);
+    return Array.isArray(mocked) ? mocked.map((f) => ({ ...f })) : [];
+  }
+  if (isTauriRuntime()) {
+    try {
+      const rows = await tauriInvoke<SystemFontInfo[]>("list_system_fonts", { refresh });
+      return Array.isArray(rows) ? rows : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+export async function getAppVersionNative(fallback = "1.3.1"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -1401,7 +1426,7 @@ export async function getAppVersionNative(fallback = "1.3.0"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "1.3.0"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "1.3.1"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }
@@ -2452,7 +2477,7 @@ export async function createWorkbenchBackupNative(
   const manifest: BackupManifestV1 = {
     formatVersion: "moonstone.backup.v1",
     minReaderVersion: "1.2.5",
-    appVersion: "1.3.0",
+    appVersion: "1.3.1",
     createdAt: new Date().toISOString(),
     backupStatus: degradedMessageCount > 0 ? "partial" : "complete",
     contentSha256,

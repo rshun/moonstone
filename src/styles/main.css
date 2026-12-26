@@ -6,6 +6,12 @@
 [data-theme="light"] {
   color-scheme: light;
   --mf-msg-font-size: 14px;
+  --mf-default-sans-font-family: "Plus Jakarta Sans", "Segoe UI Variable Text", "Segoe UI",
+    -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI",
+    sans-serif;
+  --mf-code-font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo,
+    Consolas, monospace;
+  --mf-msg-font-family: var(--mf-default-sans-font-family);
 
   /* Light Palette: Airy Pearl-Slate & Moonstone Blue */
   --bg-root: #f1f5fb;
@@ -1789,6 +1795,7 @@ select {
   min-width: 0;
   max-width: 100%;
   font-size: var(--mf-msg-font-size, 14px);
+  font-family: var(--mf-msg-font-family, var(--mf-default-sans-font-family));
 }
 .mf-markdown table {
   display: block;
@@ -1811,7 +1818,7 @@ select {
   background: var(--bg-inline-code);
   padding: 1.5px 5.5px;
   border-radius: 5px;
-  font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--mf-code-font-family);
   font-size: 12.5px;
 }
 .mf-msg-user .mf-markdown code:not(.hljs) {
@@ -1858,11 +1865,18 @@ select {
   border-color: var(--success);
 }
 
+.mf-code-block pre,
+.mf-code-block code,
+.mf-markdown pre,
+.mf-markdown pre code {
+  font-family: var(--mf-code-font-family);
+}
+
 .mf-code-block pre {
   margin: 0;
   padding: 11px 13px;
   overflow-x: auto;
-  font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--mf-code-font-family);
   font-size: 12.5px;
   color: var(--hljs-text);
 }
@@ -2497,6 +2511,7 @@ select {
   width: 100%;
   resize: none;
   font-size: var(--mf-msg-font-size, 14px);
+  font-family: var(--mf-msg-font-family, var(--mf-default-sans-font-family));
   line-height: 1.5;
   background: transparent;
   border: none;
@@ -7840,4 +7855,41 @@ select {
 .mf-staged-chip.memory-chip {
   border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
   background: color-mix(in srgb, var(--accent) 10%, var(--bg-surface-2));
+}
+
+/* v1.3.1 Chat Dialog Font Family Selector & Live Preview */
+.mf-font-family-section {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.mf-font-family-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.mf-font-family-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mf-font-search-input {
+  width: 190px;
+}
+
+.mf-font-select {
+  width: min(290px, 72vw);
+}
+
+.mf-font-preview-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-2);
 }

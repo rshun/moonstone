@@ -328,7 +328,6 @@ onBeforeUnmount(() => {
       @close="importModalOpen = false"
     />
     <LightboxModal />
-    <AppUpdateModal />
     <QuickSwitchModal :open="quickSwitchOpen" @close="quickSwitchOpen = false" />
     <SettingsModal
       :open="settingsModalOpen"
@@ -346,6 +345,7 @@ onBeforeUnmount(() => {
     <AiOnboardingModal />
     <ExternalSendConfirmModal />
     <SafetyGateModal />
+    <AppUpdateModal />
 
     <div v-if="store.toastMessage" class="mf-toast">{{ store.toastMessage }}</div>
     <AppContextMenu />
