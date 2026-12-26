@@ -141,16 +141,6 @@ watch(
   },
 );
 
-function openModelPickerOrSettings(): void {
-  if (store.enabledModels.length > 0) {
-    modelPickerOpen.value = true;
-  } else {
-    settingsInitialTab.value = "models";
-    store.requestOpenSettings("models");
-    settingsModalOpen.value = true;
-  }
-}
-
 function openSettingsAtTab(tab?: EngineTabCategory | string): void {
   if (tab) {
     settingsInitialTab.value = tab;
@@ -265,6 +255,37 @@ onBeforeUnmount(() => {
     />
 
     <main class="mf-main">
+      <div
+        v-if="store.activeWorkspaceCopy"
+        class="mf-isolated-copy-banner"
+        role="status"
+        data-testid="isolated-copy-banner"
+      >
+        <div class="mf-isolated-copy-banner-main">
+          <span class="mf-isolated-copy-badge">{{ t("backup.isolatedStatusBadge") }}</span>
+          <div class="mf-isolated-copy-text">
+            <strong>{{ t("backup.workspaceBannerTitle", { label: store.activeWorkspaceCopy.label }) }}</strong>
+            <span>{{ t("backup.workspaceBannerDesc") }}</span>
+          </div>
+        </div>
+        <div class="mf-isolated-copy-actions">
+          <button
+            type="button"
+            class="mf-mini-btn"
+            @click="openSettingsAtTab('backup')"
+          >
+            {{ t("backup.openBackupSettingsBtn") }}
+          </button>
+          <button
+            type="button"
+            class="mf-mini-btn primary"
+            @click="store.switchWorkspaceCopy(null)"
+          >
+            {{ t("backup.returnToPrimaryBtn") }}
+          </button>
+        </div>
+      </div>
+
       <ChatHeader
         :sidebar-collapsed="sidebarCollapsed"
         @toggle-sidebar="toggleSidebar"
@@ -276,7 +297,6 @@ onBeforeUnmount(() => {
       <div class="mf-workspace-body">
         <div class="mf-chat-column">
           <MessageList
-            @open-bot-modal="openModelPickerOrSettings()"
             @open-project-modal="openProjectModal()"
             @open-import-projects="openImportProjects()"
           />

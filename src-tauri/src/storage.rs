@@ -216,6 +216,32 @@ impl LocalStore {
         })
     }
 
+    pub fn db_path(&self) -> Option<&Path> {
+        self.db_path.as_deref()
+    }
+
+    pub(crate) fn with_consistent_read<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&Connection) -> Result<T, String>,
+    {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        let started_tx = if conn.is_autocommit() {
+            conn.execute_batch("BEGIN DEFERRED;")
+                .map_err(|e| format!("begin consistent read snapshot: {e}"))?;
+            true
+        } else {
+            false
+        };
+        let result = f(&conn);
+        if started_tx {
+            let _ = conn.execute_batch("ROLLBACK;");
+        }
+        result
+    }
+
     pub fn get_kv(&self, key: &str) -> Result<Option<String>, String> {
         let conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
         conn.query_row(

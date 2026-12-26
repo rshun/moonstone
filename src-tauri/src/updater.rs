@@ -793,7 +793,7 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-struct Sha256Hasher {
+pub(crate) struct Sha256Hasher {
     state: [u32; 8],
     buffer: [u8; 64],
     buffer_len: usize,
@@ -801,7 +801,7 @@ struct Sha256Hasher {
 }
 
 impl Sha256Hasher {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
@@ -869,7 +869,7 @@ impl Sha256Hasher {
         state[7] = state[7].wrapping_add(h);
     }
 
-    fn update(&mut self, mut input: &[u8]) {
+    pub(crate) fn update(&mut self, mut input: &[u8]) {
         self.total_len = self.total_len.wrapping_add(input.len() as u64);
         if self.buffer_len > 0 {
             let needed = 64 - self.buffer_len;
@@ -898,7 +898,7 @@ impl Sha256Hasher {
         }
     }
 
-    fn finalize_hex(mut self) -> String {
+    pub(crate) fn finalize_hex(mut self) -> String {
         let bit_len = self.total_len.wrapping_mul(8);
         self.buffer[self.buffer_len] = 0x80;
         self.buffer_len += 1;

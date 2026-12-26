@@ -58,7 +58,7 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Moonstone ${{ github.ref_name }}"
-          releaseBody: "Cross-platform multi-bot desktop workbench for Moonstone (Windows x86-64/Arm64, macOS Arm64, Linux x86-64)."
+          releaseBody: "Cross-platform multi-AI desktop workbench for Moonstone (Windows x86-64/Arm64, macOS Arm64, Linux x86-64)."
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

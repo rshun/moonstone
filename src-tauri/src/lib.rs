@@ -18,6 +18,7 @@ macro_rules! native_format {
 }
 
 mod api_chat;
+mod backup;
 mod discovery;
 mod extensions;
 mod mcp_client;
@@ -37,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use storage::{
     ChatOutlineNode, ExportSnapshotManifest, LocalStore, MessageCursor, SearchHit,
     StoredLocateWindow, StoredMessage, StoredMessagePage,
@@ -281,13 +282,44 @@ pub struct LockAcquireResult {
 }
 
 pub(crate) struct AppState {
-    store: LocalStore,
-    locks: Mutex<HashMap<String, ProjectLockEntry>>,
+    primary_store: Arc<LocalStore>,
+    pub(crate) active_copy: Mutex<Option<backup::ActiveRestoredCopyState>>,
+    pub(crate) locks: Mutex<HashMap<String, ProjectLockEntry>>,
     cache_dir: PathBuf,
     pub(crate) data_dir: PathBuf,
     close_to_tray: AtomicBool,
     active_global_shortcut: Mutex<Option<String>>,
     _single_instance: single_instance::SingleInstanceGuard,
+}
+
+impl AppState {
+    pub(crate) fn primary_store(&self) -> &Arc<LocalStore> {
+        &self.primary_store
+    }
+
+    pub(crate) fn active_store(&self) -> Result<Arc<LocalStore>, String> {
+        let guard = self
+            .active_copy
+            .lock()
+            .map_err(|_| "active copy mutex poisoned".to_string())?;
+        if let Some(ref copy) = *guard {
+            Ok(Arc::clone(&copy.store))
+        } else {
+            Ok(Arc::clone(&self.primary_store))
+        }
+    }
+
+    pub(crate) fn active_workspace_dir(&self) -> Result<PathBuf, String> {
+        let guard = self
+            .active_copy
+            .lock()
+            .map_err(|_| "active copy mutex poisoned".to_string())?;
+        if let Some(ref copy) = *guard {
+            Ok(copy.copy_dir.clone())
+        } else {
+            Ok(self.data_dir.clone())
+        }
+    }
 }
 
 fn normalize_shortcut_input(raw: Option<&str>) -> Result<Option<String>, String> {
@@ -475,22 +507,22 @@ fn set_window_title(window: tauri::WebviewWindow, title: String) -> Result<(), S
 
 #[tauri::command]
 fn load_workbench_state(state: State<AppState>) -> Result<Option<String>, String> {
-    state.store.get_kv("workbench_v1")
+    state.active_store()?.get_kv("workbench_v1")
 }
 
 #[tauri::command]
 fn save_workbench_state(state: State<AppState>, payload_json: String) -> Result<(), String> {
-    state.store.set_kv("workbench_v1", &payload_json)
+    state.active_store()?.set_kv("workbench_v1", &payload_json)
 }
 
 #[tauri::command]
 fn pending_sync_ops(state: State<AppState>) -> Result<Vec<String>, String> {
-    state.store.pending_sync_ops()
+    state.active_store()?.pending_sync_ops()
 }
 
 #[tauri::command]
 fn ack_sync_ops(state: State<AppState>, ids: Vec<String>) -> Result<(), String> {
-    state.store.ack_sync_ops(&ids)
+    state.active_store()?.ack_sync_ops(&ids)
 }
 
 #[tauri::command]
@@ -499,12 +531,14 @@ fn upsert_message(
     message: StoredMessage,
     ops: Option<Vec<serde_json::Value>>,
 ) -> Result<bool, String> {
-    state.store.upsert_with_ops(&message, ops.as_deref().unwrap_or_default())
+    state
+        .active_store()?
+        .upsert_with_ops(&message, ops.as_deref().unwrap_or_default())
 }
 
 #[tauri::command]
 fn sync_message_payloads(state: State<AppState>, ids: Vec<String>) -> Result<Vec<String>, String> {
-    state.store.sync_message_payloads(&ids)
+    state.active_store()?.sync_message_payloads(&ids)
 }
 
 #[tauri::command]
@@ -513,7 +547,7 @@ fn list_messages(
     chat_id: String,
     limit: Option<i64>,
 ) -> Result<Vec<StoredMessage>, String> {
-    state.store.list_messages(&chat_id, limit.unwrap_or(500))
+    state.active_store()?.list_messages(&chat_id, limit.unwrap_or(500))
 }
 
 #[tauri::command]
@@ -525,7 +559,7 @@ fn query_messages_page(
     cursor: Option<MessageCursor>,
     upper_bound: Option<MessageCursor>,
 ) -> Result<StoredMessagePage, String> {
-    state.store.query_messages_page(
+    state.active_store()?.query_messages_page(
         &chat_id,
         mode.as_deref().unwrap_or("latest"),
         limit.unwrap_or(500),
@@ -542,7 +576,7 @@ fn locate_message_window(
     before_count: Option<i64>,
     after_count: Option<i64>,
 ) -> Result<StoredLocateWindow, String> {
-    state.store.locate_message_window(
+    state.active_store()?.locate_message_window(
         &chat_id,
         &message_id,
         before_count.unwrap_or(100),
@@ -555,7 +589,7 @@ fn list_chat_outline(
     state: State<AppState>,
     chat_id: String,
 ) -> Result<Vec<ChatOutlineNode>, String> {
-    state.store.list_chat_outline(&chat_id)
+    state.active_store()?.list_chat_outline(&chat_id)
 }
 
 #[tauri::command]
@@ -563,7 +597,7 @@ fn begin_export_snapshot(
     state: State<AppState>,
     chat_ids: Vec<String>,
 ) -> Result<ExportSnapshotManifest, String> {
-    state.store.begin_export_snapshot(&chat_ids)
+    state.active_store()?.begin_export_snapshot(&chat_ids)
 }
 
 #[tauri::command]
@@ -574,7 +608,7 @@ fn read_export_snapshot_page(
     after_cursor: Option<MessageCursor>,
     limit: Option<i64>,
 ) -> Result<StoredMessagePage, String> {
-    state.store.read_export_snapshot_page(
+    state.active_store()?.read_export_snapshot_page(
         &snapshot_id,
         &chat_id,
         after_cursor.as_ref(),
@@ -584,7 +618,7 @@ fn read_export_snapshot_page(
 
 #[tauri::command]
 fn close_export_snapshot(state: State<AppState>, snapshot_id: String) -> Result<bool, String> {
-    state.store.close_export_snapshot(&snapshot_id)
+    state.active_store()?.close_export_snapshot(&snapshot_id)
 }
 
 #[tauri::command]
@@ -595,18 +629,18 @@ fn search_messages(
     limit: Option<i64>,
 ) -> Result<Vec<SearchHit>, String> {
     state
-        .store
+        .active_store()?
         .search_messages(&query, chat_id.as_deref(), limit.unwrap_or(50))
 }
 
 #[tauri::command]
 fn get_bot_cursor(state: State<AppState>, bot_id: String) -> Result<i64, String> {
-    state.store.get_cursor(&bot_id)
+    state.active_store()?.get_cursor(&bot_id)
 }
 
 #[tauri::command]
 fn set_bot_cursor(state: State<AppState>, bot_id: String, last_seq_id: i64) -> Result<(), String> {
-    state.store.set_cursor(&bot_id, last_seq_id)
+    state.active_store()?.set_cursor(&bot_id, last_seq_id)
 }
 
 fn acquire_lock_in_registry(
@@ -941,7 +975,7 @@ fn export_markdown_file(file_path: String, markdown_content: String) -> Result<S
 
 #[tauri::command]
 fn delete_chat_messages(state: State<AppState>, chat_id: String) -> Result<usize, String> {
-    state.store.delete_messages_by_chat(&chat_id)
+    state.active_store()?.delete_messages_by_chat(&chat_id)
 }
 
 #[tauri::command]
@@ -951,7 +985,7 @@ fn delete_messages_by_ids(
     message_ids: Vec<String>,
     ops: Option<Vec<serde_json::Value>>,
 ) -> Result<usize, String> {
-    state.store.delete_messages_by_ids(&chat_id, &message_ids, ops.as_deref().unwrap_or_default())
+    state.active_store()?.delete_messages_by_ids(&chat_id, &message_ids, ops.as_deref().unwrap_or_default())
 }
 
 #[tauri::command]
@@ -1133,7 +1167,8 @@ pub fn run() {
                     .blocking_show();
             }
             app.manage(AppState {
-                store,
+                primary_store: Arc::new(store),
+                active_copy: Mutex::new(None),
                 locks: Mutex::new(HashMap::new()),
                 cache_dir,
                 data_dir,
@@ -1209,6 +1244,13 @@ pub fn run() {
             extensions::read_agents_md,
             usage_ledger::record_bot_usage,
             usage_ledger::get_usage_ledger_summary,
+            backup::inspect_storage_footprint,
+            backup::create_workbench_backup,
+            backup::inspect_workbench_backup,
+            backup::restore_workbench_backup_to_copy,
+            backup::list_restored_copies,
+            backup::get_active_workspace_copy,
+            backup::switch_active_workspace_copy,
             api_chat::probe_local_model_services,
             sync::detect_cloud_sync_dirs,
             sync::get_local_device_info,

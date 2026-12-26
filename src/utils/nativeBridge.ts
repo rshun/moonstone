@@ -1,5 +1,6 @@
 import { msgText, nativeError, diagnostic } from "../i18n/messages.ts";
 import type {
+  ActiveWorkspaceCopyInfo,
   AgentsMdBundle,
   ApiChatChunkEvent,
   ApiChatResult,
@@ -7,12 +8,21 @@ import type {
   ApiProfile,
   AppUpdateCheckInfo,
   AppUpdateProgressPayload,
+  BackupAttachmentStats,
+  BackupCreateResult,
+  BackupDiffMetric,
+  BackupInspectionResult,
+  BackupManifestV1,
+  BackupScopeManifest,
   BotUsageRecordInput,
   ChatExportTopicManifest,
   ChatMessage,
   ChatOutlineNode,
   ExportSnapshotManifest,
+  LogicalStorageBreakdown,
   MessageCursor,
+  RestoredCopySummary,
+  StorageFootprintSummary,
   SyncOpRecord,
   CloudSyncCandidate,
   DetectedExtensionPaths,
@@ -648,6 +658,7 @@ export function resetFallbackMessageStoreForTests(
   memoryExportSnapshots.clear();
   memoryExportedArtifacts.length = 0;
   browserLocks.clear();
+  resetMemoryBackupStoreForTests();
   browserPathAliasMapForTests = opts?.pathAliases ? { ...opts.pathAliases } : undefined;
   if (hasBrowserLocalStorage()) {
     const keysToRemove: string[] = [];
@@ -1378,7 +1389,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "1.2.4"): Promise<string> {
+export async function getAppVersionNative(fallback = "1.2.5"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -1390,7 +1401,7 @@ export async function getAppVersionNative(fallback = "1.2.4"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "1.2.4"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "1.2.5"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }
@@ -1585,6 +1596,9 @@ export async function syncWriteDeviceStateNative(
   deviceId: string,
   statePayload: string,
 ): Promise<void> {
+  if (mockSyncWritesForTests) {
+    mockSyncWritesForTests.push({ kind: "state", syncDir, deviceId, payload: statePayload });
+  }
   if (!isTauriRuntime()) return;
   await tauriInvoke<void>("sync_write_device_state", { syncDir, deviceId, statePayload });
 }
@@ -1595,6 +1609,9 @@ export async function syncAppendDeviceOpsNative(
   opsFile: string,
   lines: string[],
 ): Promise<number> {
+  if (mockSyncWritesForTests && lines.length > 0) {
+    mockSyncWritesForTests.push({ kind: "ops", syncDir, deviceId, payload: lines.join("\n") });
+  }
   if (!isTauriRuntime() || lines.length === 0) return 0;
   return tauriInvoke<number>("sync_append_device_ops", { syncDir, deviceId, opsFile, lines });
 }
@@ -1604,6 +1621,9 @@ export async function syncPullRemoteChangesNative(
   localDeviceId: string,
   watermarks: Record<string, number>,
 ): Promise<SyncPullResult> {
+  if (mockSyncPullHandlerForTests) {
+    return mockSyncPullHandlerForTests(syncDir, localDeviceId, watermarks);
+  }
   if (!isTauriRuntime()) {
     return {
       ready: false,
@@ -1650,4 +1670,1147 @@ export async function loadSyncPassphraseNative(): Promise<string> {
 export async function deleteSyncPassphraseNative(): Promise<void> {
   if (!isTauriRuntime()) return;
   await tauriInvoke<void>("sync_delete_passphrase");
+}
+
+// ============================================================================
+// SAFE-01: Manual Backup, Storage Footprint & Isolated Restored Copies Bridge
+// ============================================================================
+
+let mockSyncPullHandlerForTests:
+  | ((
+      syncDir: string,
+      localDeviceId: string,
+      watermarks: Record<string, number>,
+    ) => Promise<SyncPullResult> | SyncPullResult)
+  | null = null;
+let mockSyncWritesForTests: Array<{
+  kind: "state" | "ops";
+  syncDir: string;
+  deviceId: string;
+  payload: string;
+}> | null = null;
+
+export function setSyncRemoteMockForTests(
+  handler:
+    | ((
+        syncDir: string,
+        localDeviceId: string,
+        watermarks: Record<string, number>,
+      ) => Promise<SyncPullResult> | SyncPullResult)
+    | null,
+): void {
+  mockSyncPullHandlerForTests = handler;
+  mockSyncWritesForTests = handler ? [] : null;
+}
+
+export function getSyncMockWritesForTests(): Array<{
+  kind: "state" | "ops";
+  syncDir: string;
+  deviceId: string;
+  payload: string;
+}> {
+  return mockSyncWritesForTests ? [...mockSyncWritesForTests] : [];
+}
+
+interface InMemoryWorkspaceImage {
+  stateJson: string | null;
+  journal: Map<string, string>;
+  rowsByChat: Map<string, StoredMessageDTO[]>;
+  ledgerLines: string[];
+}
+
+interface InMemoryBackupArchive {
+  manifest: BackupManifestV1;
+  workbenchJson: string;
+  messages: StoredMessageDTO[];
+  ledgerLines: string[];
+  rawBytesEstimate: number;
+}
+
+const memoryBackupsByPath = new Map<string, InMemoryBackupArchive>();
+const memoryRestoredCopies = new Map<
+  string,
+  { summary: RestoredCopySummary; workspace: InMemoryWorkspaceImage }
+>();
+let memoryPrimarySnapshotWhenInCopy: InMemoryWorkspaceImage | null = null;
+let memoryActiveCopyId: string | null = null;
+let memoryUsageLedgerLines: string[] = [];
+let memoryBackupFaultsForTests: {
+  availableBytes?: number;
+  failAfterMessages?: number;
+} | null = null;
+let nextMemoryCopySeq = 1;
+
+function resetMemoryBackupStoreForTests(): void {
+  memoryBackupsByPath.clear();
+  memoryRestoredCopies.clear();
+  memoryPrimarySnapshotWhenInCopy = null;
+  memoryActiveCopyId = null;
+  memoryUsageLedgerLines = [];
+  memoryBackupFaultsForTests = null;
+  mockSyncPullHandlerForTests = null;
+  mockSyncWritesForTests = null;
+}
+
+export function setMemoryBackupFaultsForTests(
+  faults: { availableBytes?: number; failAfterMessages?: number } | null,
+): void {
+  memoryBackupFaultsForTests = faults;
+}
+
+export function seedMemoryUsageLedgerForTests(lines: string[]): void {
+  memoryUsageLedgerLines = [...lines];
+}
+
+export function getRawMemoryBackupArchiveForTests(filePath: string): string | null {
+  const rec = memoryBackupsByPath.get(filePath);
+  if (!rec) return null;
+  return JSON.stringify(rec);
+}
+
+export function tamperMemoryBackupForTests(
+  filePath: string,
+  mutator: (archive: {
+    manifest: BackupManifestV1;
+    workbenchJson: string;
+    messages: StoredMessageDTO[];
+  }) => void,
+): void {
+  const rec = memoryBackupsByPath.get(filePath);
+  if (!rec) throw new Error(`Backup not found: ${filePath}`);
+  mutator(rec);
+}
+
+function simpleDeterministicHexHash(input: string): string {
+  // Deterministic 64-hex hash for non-Tauri fallback unit tests
+  const seeds = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ];
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input.charCodeAt(i);
+    const lane = i & 7;
+    seeds[lane] = (Math.imul(seeds[lane] ^ ch, 0x01000193) + ((i + 1) * 0x9e3779b9)) >>> 0;
+    const nextLane = (lane + 3) & 7;
+    seeds[nextLane] = (seeds[nextLane] ^ ((seeds[lane] << 7) | (seeds[lane] >>> 25))) >>> 0;
+  }
+  return seeds.map((n) => (n >>> 0).toString(16).padStart(8, "0")).join("");
+}
+
+function computeFallbackArchiveHash(
+  workbenchJson: string,
+  messages: StoredMessageDTO[],
+  ledgerLines: string[],
+): string {
+  const sortedMsgs = [...messages].sort((a, b) => a.id.localeCompare(b.id));
+  const canonical = [
+    "moonstone.backup.v1",
+    `workbench_v1:${workbenchJson}`,
+    ...sortedMsgs.map((m) => `msg:${m.id}\t${m.chat_id}\t${m.created_at}\t${m.payload_json}`),
+    ...ledgerLines.map((l) => `ledger:${l}`),
+  ].join("\n");
+  return simpleDeterministicHexHash(canonical);
+}
+
+function sanitizeBaseUrlFallback(raw?: string): string {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+  const noHash = trimmed.split("#")[0] || "";
+  const noQuery = noHash.split("?")[0] || "";
+  const schemeIdx = noQuery.indexOf("://");
+  if (schemeIdx < 0) return noQuery;
+  const scheme = noQuery.slice(0, schemeIdx + 3);
+  const rest = noQuery.slice(schemeIdx + 3);
+  const slashIdx = rest.indexOf("/");
+  const auth = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+  const path = slashIdx >= 0 ? rest.slice(slashIdx) : "";
+  const atIdx = auth.lastIndexOf("@");
+  return `${scheme}${atIdx >= 0 ? auth.slice(atIdx + 1) : auth}${path}`;
+}
+
+function buildScopeManifestFallback(includeUsageLedger: boolean): BackupScopeManifest {
+  const included = [
+    "projects_and_topics",
+    "groups_and_portable_models",
+    "messages_reports_and_pins",
+    "reply_versions_and_turn_adoptions",
+    "prompt_presets_and_quick_snippets",
+    "inline_attachments_and_attachment_metadata",
+  ];
+  if (includeUsageLedger) included.push("usage_ledger");
+  const excluded = [
+    "os_credentials_and_api_keys",
+    "local_work_dirs_and_write_scopes",
+    "outbound_approvals_and_active_locks",
+    "sync_identity_watermarks_and_outboxes",
+  ];
+  if (!includeUsageLedger) excluded.push("usage_ledger_optional");
+  return {
+    included,
+    notApplicable: ["project_memory_v1_3", "workflows_v1_4"],
+    excluded,
+  };
+}
+
+function projectPortableWorkbenchFallback(rawJson: string | null): {
+  sanitized: Record<string, unknown>;
+  validChatIds: Set<string>;
+} {
+  const parsed: Record<string, unknown> = rawJson ? JSON.parse(rawJson) : {};
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Workbench state root must be a JSON object");
+  }
+  const dst: Record<string, unknown> = {};
+  for (const key of [
+    "locale",
+    "themeMode",
+    "colorPalette",
+    "uiZoomMode",
+    "uiZoomScale",
+    "desktopNotifications",
+    "autoCheckUpdates",
+    "chatSystemPrompts",
+    "includeProjectBgByChat",
+    "shareGroupContextByChat",
+    "compareViewByChat",
+    "multiBotDispatchMode",
+    "dmGroupFolded",
+    "groupFolded",
+    "groupFoldedById",
+    "messageFontSize",
+    "closeToTray",
+    "globalShortcut",
+    "customShortcuts",
+    "aiTimeoutMinutes",
+    "onboardingCompleted",
+    "customPromptPresets",
+    "quickSnippets",
+    "projectModelOverrides",
+    "topicModelOverrides",
+    "topicReasoningOverrides",
+    "peerReplyContextPolicy",
+    "peerReplyPolicyByChat",
+    "contextBudgetPreset",
+    "usageUnitPrices",
+    "turnAdoptionsByChat",
+    "unreadByChat",
+    "activeTarget",
+  ]) {
+    if (parsed[key] !== undefined && parsed[key] !== null) {
+      dst[key] = JSON.parse(JSON.stringify(parsed[key]));
+    }
+  }
+
+  const isLocalOrCli = (p: string) =>
+    ["codex", "antigravity", "grok", "opencode", "ollama", "lmstudio"].includes(p);
+
+  if (Array.isArray(parsed.engineProviders)) {
+    dst.engineProviders = parsed.engineProviders.map((rawEng) => {
+      const e = (rawEng || {}) as Record<string, unknown>;
+      const provider = String(e.provider || "compatible");
+      const clean: Record<string, unknown> = {
+        id: e.id,
+        tab: e.tab,
+        builtin: e.builtin,
+        provider,
+        name: e.name,
+        avatar: e.avatar,
+        color: e.color,
+        enabled: Boolean(e.enabled),
+        authMode: isLocalOrCli(provider) ? "none" : "stored",
+        directMode: "plan",
+      };
+      const cleanUrl = sanitizeBaseUrlFallback(typeof e.baseUrl === "string" ? e.baseUrl : "");
+      if (cleanUrl) clean.baseUrl = cleanUrl;
+      for (const k of [
+        "systemPrompt",
+        "thinkingBudget",
+        "reasoningEffort",
+        "cachedModels",
+        "customModels",
+        "remoteMissingModels",
+      ]) {
+        if (e[k] !== undefined) clean[k] = JSON.parse(JSON.stringify(e[k]));
+      }
+      return clean;
+    });
+  }
+
+  const validChatIds = new Set<string>();
+  const botsArr = Array.isArray(parsed.bots) ? parsed.bots : [];
+  dst.bots = botsArr
+    .filter((b) => b && typeof b === "object" && typeof (b as Record<string, unknown>).id === "string")
+    .map((rawBot) => {
+      const b = rawBot as Record<string, unknown>;
+      const id = String(b.id);
+      validChatIds.add(`dm:${id}`);
+      const clean: Record<string, unknown> = {
+        id,
+        name: b.name,
+        avatar: b.avatar,
+        color: b.color,
+        host: "127.0.0.1",
+        port: 0,
+        token: "",
+        enabled: Boolean(b.enabled),
+      };
+      for (const k of ["providerId", "inSidebar", "remoteMissing"]) {
+        if (b[k] !== undefined) clean[k] = b[k];
+      }
+      if (b.api && typeof b.api === "object") {
+        const api = b.api as Record<string, unknown>;
+        const provider = String(api.provider || "compatible");
+        const cleanApi: Record<string, unknown> = {
+          provider,
+          keyEnv: "",
+          model: api.model || "",
+          handle: api.handle || "",
+          authMode: isLocalOrCli(provider) ? "none" : "stored",
+          directMode: "plan",
+        };
+        const cleanUrl = sanitizeBaseUrlFallback(typeof api.baseUrl === "string" ? api.baseUrl : "");
+        if (cleanUrl) cleanApi.baseUrl = cleanUrl;
+        for (const ak of ["cachedModels", "systemPrompt", "timeoutMinutes", "thinkingBudget", "reasoningEffort"]) {
+          if (api[ak] !== undefined) cleanApi[ak] = JSON.parse(JSON.stringify(api[ak]));
+        }
+        clean.api = cleanApi;
+      }
+      return clean;
+    });
+
+  dst.group = parsed.group
+    ? JSON.parse(JSON.stringify(parsed.group))
+    : { id: "default", name: "Group", botIds: [], mode: "mention", maxTurns: 4 };
+  if (Array.isArray(parsed.groups)) {
+    dst.groups = JSON.parse(JSON.stringify(parsed.groups));
+  }
+
+  const projectIds = new Set<string>();
+  const projectsArr = Array.isArray(parsed.projects) ? parsed.projects : [];
+  dst.projects = projectsArr
+    .filter((p) => p && typeof p === "object" && !(p as Record<string, unknown>).deletedAt)
+    .map((rawProj) => {
+      const p = rawProj as Record<string, unknown>;
+      const pid = String(p.id || "");
+      projectIds.add(pid);
+      const hint = typeof p.repoHint === "string" && !/[/\\:]/.test(p.repoHint) ? p.repoHint.trim() : "";
+      const clean: Record<string, unknown> = {
+        id: pid,
+        groupId: p.groupId,
+        name: p.name,
+        icon: p.icon,
+        workDir: "",
+        writeDirs: [],
+        background: p.background || "",
+        archived: Boolean(p.archived),
+        createdAt: p.createdAt,
+        updatedAt: p.updatedAt,
+      };
+      if (hint) clean.repoHint = hint;
+      return clean;
+    });
+
+  const reqsArr = Array.isArray(parsed.requirements) ? parsed.requirements : [];
+  dst.requirements = reqsArr
+    .filter((r) => {
+      if (!r || typeof r !== "object") return false;
+      const ro = r as Record<string, unknown>;
+      return !ro.deletedAt && projectIds.has(String(ro.projectId || ""));
+    })
+    .map((rawReq) => {
+      const r = rawReq as Record<string, unknown>;
+      const cid = String(r.chatId || "");
+      if (cid) validChatIds.add(cid);
+      return {
+        id: r.id,
+        projectId: r.projectId,
+        groupId: r.groupId,
+        title: r.title,
+        icon: r.icon,
+        status: r.status,
+        chatId: cid,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+      };
+    });
+
+  return { sanitized: dst, validChatIds };
+}
+
+function captureCurrentMemoryWorkspaceImage(): InMemoryWorkspaceImage {
+  const clonedRows = new Map<string, StoredMessageDTO[]>();
+  for (const [cid, rows] of memoryMessageRowsByChat.entries()) {
+    clonedRows.set(
+      cid,
+      rows.map((r) => ({ ...r })),
+    );
+  }
+  return {
+    stateJson: memoryStateJson,
+    journal: new Map(memoryJournal),
+    rowsByChat: clonedRows,
+    ledgerLines: [...memoryUsageLedgerLines],
+  };
+}
+
+function applyMemoryWorkspaceImage(img: InMemoryWorkspaceImage): void {
+  memoryStateJson = img.stateJson;
+  memoryJournal.clear();
+  for (const [k, v] of img.journal.entries()) memoryJournal.set(k, v);
+  memoryMessageRowsByChat.clear();
+  for (const [cid, rows] of img.rowsByChat.entries()) {
+    memoryMessageRowsByChat.set(
+      cid,
+      rows.map((r) => ({ ...r })),
+    );
+  }
+  memoryUsageLedgerLines = [...img.ledgerLines];
+  if (hasBrowserLocalStorage()) {
+    if (memoryStateJson) {
+      localStorage.setItem(LS_STATE_KEY, memoryStateJson);
+    } else {
+      localStorage.removeItem(LS_STATE_KEY);
+    }
+  }
+}
+
+export async function pickBackupSavePathNative(defaultFileName: string): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const selected = await save({
+      title: msgText("selectBackupSavePath"),
+      defaultPath: defaultFileName,
+      filters: [{ name: msgText("moonstoneBackupFilter"), extensions: ["mbkp", "db"] }],
+    });
+    return typeof selected === "string" && selected.trim() ? selected.trim() : null;
+  }
+  return defaultFileName;
+}
+
+export async function pickBackupOpenPathNative(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title: msgText("selectBackupOpenPath"),
+      filters: [{ name: msgText("moonstoneBackupFilter"), extensions: ["mbkp", "db", "sqlite"] }],
+    });
+    return typeof selected === "string" && selected.trim() ? selected.trim() : null;
+  }
+  return null;
+}
+
+export async function inspectStorageFootprintNative(): Promise<StorageFootprintSummary> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<StorageFootprintSummary>("inspect_storage_footprint");
+  }
+  const logical: LogicalStorageBreakdown = {
+    workbenchConfigBytes: 0,
+    chatMessagesBytes: 0,
+    replyVersionsBytes: 0,
+    attachmentsBytes: 0,
+    gitSummariesBytes: 0,
+    syncJournalBytes: 0,
+    totalLogicalBytes: 0,
+    projectCount: 0,
+    topicCount: 0,
+    messageCount: 0,
+    versionCount: 0,
+    attachmentCount: 0,
+    inlineAttachmentCount: 0,
+    metadataOnlyAttachmentCount: 0,
+    reportCount: 0,
+    pinnedCount: 0,
+    syncPendingOpCount: memoryJournal.size,
+  };
+
+  if (memoryStateJson) {
+    try {
+      const wb = JSON.parse(memoryStateJson) as Record<string, unknown>;
+      logical.projectCount = Array.isArray(wb.projects)
+        ? wb.projects.filter((p) => !(p as Record<string, unknown>).deletedAt).length
+        : 0;
+      logical.topicCount = Array.isArray(wb.requirements)
+        ? wb.requirements.filter((r) => !(r as Record<string, unknown>).deletedAt).length
+        : 0;
+      let syncSub = 0;
+      for (const sk of [
+        "syncConfig",
+        "pendingSyncOps",
+        "syncOutboxes",
+        "deferredSyncPatches",
+        "quarantinedSyncEventsBySpace",
+      ]) {
+        if (wb[sk] !== undefined) syncSub += JSON.stringify(wb[sk]).length;
+      }
+      logical.syncJournalBytes += syncSub;
+      logical.workbenchConfigBytes = Math.max(0, memoryStateJson.length - syncSub);
+    } catch {
+      logical.workbenchConfigBytes = memoryStateJson.length;
+    }
+  }
+  for (const jv of memoryJournal.values()) {
+    logical.syncJournalBytes += jv.length;
+  }
+  for (const rows of memoryMessageRowsByChat.values()) {
+    for (const row of rows) {
+      const rowLen = row.payload_json.length;
+      try {
+        const m = JSON.parse(row.payload_json) as ChatMessage;
+        if (m.deletedAt) continue;
+        logical.messageCount += 1;
+        if (m.pinned) logical.pinnedCount += 1;
+        if (m.kind === "context_divider" && (m.summary || "").trim()) logical.reportCount += 1;
+        let gitLen = m.buildDiffSummary ? JSON.stringify(m.buildDiffSummary).length : 0;
+        let verLen = 0;
+        if (Array.isArray(m.replyVersions)) {
+          logical.versionCount += m.replyVersions.length;
+          let verGit = 0;
+          for (const v of m.replyVersions) {
+            if (v.buildDiffSummary) verGit += JSON.stringify(v.buildDiffSummary).length;
+          }
+          gitLen += verGit;
+          verLen = Math.max(0, JSON.stringify(m.replyVersions).length - verGit);
+        }
+        let attLen = 0;
+        if (Array.isArray(m.attachments)) {
+          logical.attachmentCount += m.attachments.length;
+          for (const a of m.attachments) {
+            if ((a.url || "").startsWith("data:")) logical.inlineAttachmentCount += 1;
+            else logical.metadataOnlyAttachmentCount += 1;
+          }
+          attLen = JSON.stringify(m.attachments).length;
+        }
+        logical.replyVersionsBytes += verLen;
+        logical.gitSummariesBytes += gitLen;
+        logical.attachmentsBytes += attLen;
+        logical.chatMessagesBytes += Math.max(0, rowLen - verLen - gitLen - attLen);
+      } catch {
+        logical.messageCount += 1;
+        logical.chatMessagesBytes += rowLen;
+      }
+    }
+  }
+  logical.totalLogicalBytes =
+    logical.workbenchConfigBytes +
+    logical.chatMessagesBytes +
+    logical.replyVersionsBytes +
+    logical.attachmentsBytes +
+    logical.gitSummariesBytes +
+    logical.syncJournalBytes;
+
+  const dbMainBytes = logical.totalLogicalBytes + 4096;
+  const usageLedgerBytes = memoryUsageLedgerLines.reduce((s, l) => s + l.length + 1, 0);
+  let restoredCopiesBytes = 0;
+  for (const entry of memoryRestoredCopies.values()) {
+    restoredCopiesBytes += entry.summary.diskBytes;
+  }
+  const isIsolatedCopy = memoryActiveCopyId !== null;
+  const totalPhysicalBytes = isIsolatedCopy
+    ? dbMainBytes + usageLedgerBytes
+    : dbMainBytes + usageLedgerBytes + restoredCopiesBytes;
+
+  return {
+    isIsolatedCopy,
+    activeCopyId: memoryActiveCopyId,
+    physical: {
+      dbMainBytes,
+      dbWalBytes: 0,
+      dbShmBytes: 0,
+      dbTotalBytes: dbMainBytes,
+      usageLedgerBytes,
+      restoredCopiesBytes,
+      restoredCopiesCount: memoryRestoredCopies.size,
+      totalPhysicalBytes,
+    },
+    logical,
+    inspectedAt: new Date().toISOString(),
+  };
+}
+
+export async function createWorkbenchBackupNative(
+  filePath: string,
+  includeUsageLedger = false,
+  allowPartial = false,
+): Promise<BackupCreateResult> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<BackupCreateResult>("create_workbench_backup", {
+      filePath,
+      includeUsageLedger,
+      allowPartial,
+    });
+  }
+  const cleanPath = filePath.trim();
+  if (!cleanPath) throw new Error("Backup path must not be empty");
+  if (memoryBackupsByPath.has(cleanPath)) {
+    throw new Error("Target backup file already exists. Refusing to overwrite an existing backup.");
+  }
+
+  const { sanitized, validChatIds } = projectPortableWorkbenchFallback(memoryStateJson);
+  const workbenchJson = JSON.stringify(sanitized);
+
+  const outMessages: StoredMessageDTO[] = [];
+  let replyVersionCount = 0;
+  let reportCount = 0;
+  let pinnedCount = 0;
+  let degradedMessageCount = 0;
+  const attStats: BackupAttachmentStats = {
+    totalCount: 0,
+    inlineDataCount: 0,
+    metadataOnlyCount: 0,
+    strippedExternalUrlCount: 0,
+  };
+
+  for (const [cid, rows] of memoryMessageRowsByChat.entries()) {
+    if (cid.startsWith("grp:") && !validChatIds.has(cid)) continue;
+    for (const row of rows) {
+      if (
+        memoryBackupFaultsForTests?.failAfterMessages !== undefined &&
+        outMessages.length >= memoryBackupFaultsForTests.failAfterMessages
+      ) {
+        throw new Error("SIMULATED_MID_WRITE_FAILURE: disk write interrupted");
+      }
+      let parsedMsg: Record<string, unknown>;
+      try {
+        parsedMsg = JSON.parse(row.payload_json) as Record<string, unknown>;
+      } catch (err) {
+        if (!allowPartial) {
+          throw new Error(`BACKUP_PARTIAL_CONFIRM_REQUIRED: degraded message ${row.id}`);
+        }
+        degradedMessageCount += 1;
+        const fallbackPayload = JSON.stringify({
+          id: row.id,
+          chatId: row.chat_id,
+          senderType: row.sender_type,
+          senderName: row.sender_name,
+          text: row.text,
+          parseDegraded: true,
+          parseDegradedReason: String(err),
+          createdAt: row.created_at,
+        });
+        outMessages.push({ ...row, payload_json: fallbackPayload });
+        continue;
+      }
+      if (parsedMsg.deletedAt) continue;
+
+      const cleanMsg: Record<string, unknown> = {};
+      for (const k of [
+        "id",
+        "chatId",
+        "kind",
+        "botId",
+        "botHandle",
+        "seqId",
+        "senderType",
+        "senderName",
+        "senderAvatar",
+        "senderColor",
+        "text",
+        "reasoning",
+        "usage",
+        "durationMs",
+        "modelName",
+        "triggerMessageId",
+        "apiRecipients",
+        "apiRecipientHandles",
+        "replyTo",
+        "reactions",
+        "excludeFromContext",
+        "manualExcludeFromContext",
+        "activeVersionId",
+        "activeVersionUpdatedAt",
+        "activeVersionOpId",
+        "adoptionRecord",
+        "summary",
+        "summaryMode",
+        "summarySourceIds",
+        "summaryEdited",
+        "useAsContextAnchor",
+        "compactedCount",
+        "compactedByBotId",
+        "compactedAt",
+        "pinned",
+        "parseDegraded",
+        "parseDegradedReason",
+        "createdAt",
+        "updatedAt",
+      ]) {
+        if (parsedMsg[k] !== undefined && parsedMsg[k] !== null) {
+          cleanMsg[k] = JSON.parse(JSON.stringify(parsedMsg[k]));
+        }
+      }
+      if (parsedMsg.buildDiffSummary && typeof parsedMsg.buildDiffSummary === "object") {
+        const bds: Record<string, unknown> = {
+          ...(parsedMsg.buildDiffSummary as Record<string, unknown>),
+          workDir: "",
+        };
+        delete bds.repoRoot;
+        cleanMsg.buildDiffSummary = bds;
+      }
+      if (Array.isArray(parsedMsg.attachments)) {
+        cleanMsg.attachments = parsedMsg.attachments.map((rawAtt) => {
+          const a = (rawAtt || {}) as Record<string, unknown>;
+          attStats.totalCount += 1;
+          const url = typeof a.url === "string" ? a.url.trim() : "";
+          const isInline = url.startsWith("data:");
+          if (isInline) attStats.inlineDataCount += 1;
+          else {
+            attStats.metadataOnlyCount += 1;
+            if (url) attStats.strippedExternalUrlCount += 1;
+          }
+          return {
+            attachment_id: a.attachment_id,
+            name: a.name,
+            mime: a.mime,
+            size: a.size,
+            sha256: a.sha256,
+            is_image: Boolean(a.is_image),
+            created_at: a.created_at,
+            url: isInline ? url : "",
+          };
+        });
+      }
+      if (Array.isArray(parsedMsg.replyVersions)) {
+        const cleanVers = parsedMsg.replyVersions.map((rv) => {
+          const v = { ...(rv as Record<string, unknown>) };
+          if (v.buildDiffSummary && typeof v.buildDiffSummary === "object") {
+            const vbds: Record<string, unknown> = {
+              ...(v.buildDiffSummary as Record<string, unknown>),
+              workDir: "",
+            };
+            delete vbds.repoRoot;
+            v.buildDiffSummary = vbds;
+          }
+          return v;
+        });
+        replyVersionCount += cleanVers.length;
+        cleanMsg.replyVersions = cleanVers;
+      }
+      if (cleanMsg.pinned) pinnedCount += 1;
+      if (cleanMsg.kind === "context_divider" && typeof cleanMsg.summary === "string" && cleanMsg.summary.trim()) {
+        reportCount += 1;
+      }
+      if (cleanMsg.parseDegraded) degradedMessageCount += 1;
+      outMessages.push({
+        ...row,
+        payload_json: JSON.stringify(cleanMsg),
+      });
+    }
+  }
+
+  const ledgerLines = includeUsageLedger ? [...memoryUsageLedgerLines] : [];
+  const rawBytesEstimate =
+    workbenchJson.length +
+    outMessages.reduce((s, m) => s + m.payload_json.length, 0) +
+    ledgerLines.reduce((s, l) => s + l.length, 0) +
+    4096;
+
+  if (
+    memoryBackupFaultsForTests?.availableBytes !== undefined &&
+    memoryBackupFaultsForTests.availableBytes < rawBytesEstimate + 65536
+  ) {
+    throw new Error(
+      `Insufficient free disk space on destination volume (available ${memoryBackupFaultsForTests.availableBytes} B).`,
+    );
+  }
+
+  const contentSha256 = computeFallbackArchiveHash(workbenchJson, outMessages, ledgerLines);
+  const projectsList = (sanitized.projects as unknown[]) || [];
+  const reqsList = (sanitized.requirements as unknown[]) || [];
+  const groupsList = (sanitized.groups as unknown[]) || [sanitized.group];
+  const botsList = (sanitized.bots as unknown[]) || [];
+
+  const manifest: BackupManifestV1 = {
+    formatVersion: "moonstone.backup.v1",
+    minReaderVersion: "1.2.5",
+    appVersion: "1.2.5",
+    createdAt: new Date().toISOString(),
+    backupStatus: degradedMessageCount > 0 ? "partial" : "complete",
+    contentSha256,
+    includesUsageLedger: includeUsageLedger,
+    projectCount: projectsList.length,
+    groupCount: groupsList.length,
+    topicCount: reqsList.length,
+    messageCount: outMessages.length,
+    replyVersionCount,
+    reportCount,
+    pinnedCount,
+    modelCount: botsList.length,
+    degradedMessageCount,
+    usageLedgerRecordCount: ledgerLines.length,
+    attachments: attStats,
+    scope: buildScopeManifestFallback(includeUsageLedger),
+  };
+
+  memoryBackupsByPath.set(cleanPath, {
+    manifest,
+    workbenchJson,
+    messages: outMessages,
+    ledgerLines,
+    rawBytesEstimate,
+  });
+
+  return {
+    filePath: cleanPath,
+    fileSizeBytes: rawBytesEstimate,
+    manifest,
+  };
+}
+
+function makeFallbackDiffMetric(current: number, backup: number): BackupDiffMetric {
+  return { current, backup, delta: backup - current };
+}
+
+export async function inspectWorkbenchBackupNative(filePath: string): Promise<BackupInspectionResult> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<BackupInspectionResult>("inspect_workbench_backup", { filePath });
+  }
+  const cleanPath = filePath.trim();
+  const fileName = cleanPath.split(/[/\\]/).pop() || "backup.mbkp";
+  const rec = memoryBackupsByPath.get(cleanPath);
+  if (!rec) {
+    return {
+      filePath: cleanPath,
+      fileName,
+      fileSizeBytes: 0,
+      canRestore: false,
+      errorCode: "FILE_NOT_FOUND",
+      errorMessage: `Backup file not found: ${cleanPath}`,
+      sqliteQuickCheckOk: false,
+      formatCompatible: false,
+      checksumVerified: false,
+      brokenLinkCount: 0,
+      brokenLinks: [],
+      manifest: null,
+      diff: null,
+    };
+  }
+
+  if (rec.manifest.formatVersion !== "moonstone.backup.v1") {
+    return {
+      filePath: cleanPath,
+      fileName,
+      fileSizeBytes: rec.rawBytesEstimate,
+      canRestore: false,
+      errorCode: "UNSUPPORTED_FORMAT_VERSION",
+      errorMessage: `Unsupported formatVersion: ${rec.manifest.formatVersion}`,
+      sqliteQuickCheckOk: true,
+      formatCompatible: false,
+      checksumVerified: false,
+      brokenLinkCount: 0,
+      brokenLinks: [],
+      manifest: rec.manifest,
+      diff: null,
+    };
+  }
+
+  const verParts = rec.manifest.minReaderVersion.split(".").map((n) => Number(n) || 0);
+  const capParts = [1, 2, 5];
+  const requiresNewer =
+    (verParts[0] || 0) > capParts[0] ||
+    ((verParts[0] || 0) === capParts[0] && (verParts[1] || 0) > capParts[1]) ||
+    ((verParts[0] || 0) === capParts[0] &&
+      (verParts[1] || 0) === capParts[1] &&
+      (verParts[2] || 0) > capParts[2]);
+  if (requiresNewer) {
+    return {
+      filePath: cleanPath,
+      fileName,
+      fileSizeBytes: rec.rawBytesEstimate,
+      canRestore: false,
+      errorCode: "NEWER_APP_REQUIRED",
+      errorMessage: `Backup requires Moonstone v${rec.manifest.minReaderVersion} or newer.`,
+      sqliteQuickCheckOk: true,
+      formatCompatible: false,
+      checksumVerified: false,
+      brokenLinkCount: 0,
+      brokenLinks: [],
+      manifest: rec.manifest,
+      diff: null,
+    };
+  }
+
+  const actualHash = computeFallbackArchiveHash(rec.workbenchJson, rec.messages, rec.ledgerLines);
+  if (actualHash !== rec.manifest.contentSha256) {
+    return {
+      filePath: cleanPath,
+      fileName,
+      fileSizeBytes: rec.rawBytesEstimate,
+      canRestore: false,
+      errorCode: "CHECKSUM_MISMATCH",
+      errorMessage: "Backup content SHA-256 checksum mismatch.",
+      sqliteQuickCheckOk: true,
+      formatCompatible: true,
+      checksumVerified: false,
+      brokenLinkCount: 0,
+      brokenLinks: [],
+      manifest: rec.manifest,
+      diff: null,
+    };
+  }
+
+  let wb: Record<string, unknown>;
+  try {
+    wb = JSON.parse(rec.workbenchJson) as Record<string, unknown>;
+  } catch {
+    return {
+      filePath: cleanPath,
+      fileName,
+      fileSizeBytes: rec.rawBytesEstimate,
+      canRestore: false,
+      errorCode: "CORRUPT_WORKBENCH_JSON",
+      errorMessage: "Corrupted workbench_v1 JSON.",
+      sqliteQuickCheckOk: true,
+      formatCompatible: true,
+      checksumVerified: true,
+      brokenLinkCount: 0,
+      brokenLinks: [],
+      manifest: rec.manifest,
+      diff: null,
+    };
+  }
+
+  const brokenLinks: string[] = [];
+  const backupProjIds = new Set<string>();
+  const backupTopicIds = new Set<string>();
+  const backupReqChatIds = new Set<string>();
+  for (const p of (wb.projects as Array<Record<string, unknown>>) || []) {
+    if (typeof p.id === "string" && p.id) backupProjIds.add(p.id);
+    else brokenLinks.push("project missing id");
+  }
+  for (const r of (wb.requirements as Array<Record<string, unknown>>) || []) {
+    const rid = String(r.id || "");
+    const pid = String(r.projectId || "");
+    const cid = String(r.chatId || "");
+    if (!backupProjIds.has(pid)) brokenLinks.push(`topic ${rid} missing project ${pid}`);
+    backupTopicIds.add(rid);
+    backupReqChatIds.add(cid);
+  }
+  for (const m of rec.messages) {
+    if (m.chat_id.startsWith("grp:") && !backupReqChatIds.has(m.chat_id)) {
+      brokenLinks.push(`message ${m.id} references missing chatId ${m.chat_id}`);
+    }
+    try {
+      const mp = JSON.parse(m.payload_json) as ChatMessage;
+      if (mp.activeVersionId) {
+        const vids = new Set((mp.replyVersions || []).map((v) => v.versionId));
+        if (!vids.has(mp.activeVersionId)) {
+          brokenLinks.push(`message ${m.id} references missing activeVersionId ${mp.activeVersionId}`);
+        }
+      }
+    } catch {
+      brokenLinks.push(`message ${m.id} has invalid JSON`);
+    }
+  }
+  if (brokenLinks.length > 0) {
+    return {
+      filePath: cleanPath,
+      fileName,
+      fileSizeBytes: rec.rawBytesEstimate,
+      canRestore: false,
+      errorCode: "BROKEN_REFERENCES",
+      errorMessage: `Detected ${brokenLinks.length} broken reference(s).`,
+      sqliteQuickCheckOk: true,
+      formatCompatible: true,
+      checksumVerified: true,
+      brokenLinkCount: brokenLinks.length,
+      brokenLinks,
+      manifest: rec.manifest,
+      diff: null,
+    };
+  }
+
+  const curFp = await inspectStorageFootprintNative();
+  const curWb = memoryStateJson ? (JSON.parse(memoryStateJson) as Record<string, unknown>) : {};
+  const curProjIds = new Set<string>(
+    ((curWb.projects as Array<Record<string, unknown>>) || [])
+      .filter((p) => !p.deletedAt)
+      .map((p) => String(p.id)),
+  );
+  const curTopicIds = new Set<string>(
+    ((curWb.requirements as Array<Record<string, unknown>>) || [])
+      .filter((r) => !r.deletedAt)
+      .map((r) => String(r.id)),
+  );
+  const curModelsCount = Array.isArray(curWb.bots) ? curWb.bots.length : 0;
+
+  const idDiff = (cur: Set<string>, bak: Set<string>): BackupDiffMetric => {
+    let common = 0;
+    for (const id of bak) if (cur.has(id)) common += 1;
+    return {
+      current: cur.size,
+      backup: bak.size,
+      delta: bak.size - cur.size,
+      commonCount: common,
+      onlyInBackupCount: bak.size - common,
+      onlyInCurrentCount: cur.size - common,
+    };
+  };
+
+  return {
+    filePath: cleanPath,
+    fileName,
+    fileSizeBytes: rec.rawBytesEstimate,
+    canRestore: true,
+    errorCode: null,
+    errorMessage: null,
+    sqliteQuickCheckOk: true,
+    formatCompatible: true,
+    checksumVerified: true,
+    brokenLinkCount: 0,
+    brokenLinks: [],
+    manifest: rec.manifest,
+    diff: {
+      projects: idDiff(curProjIds, backupProjIds),
+      topics: idDiff(curTopicIds, backupTopicIds),
+      messages: makeFallbackDiffMetric(curFp.logical.messageCount, rec.manifest.messageCount),
+      replyVersions: makeFallbackDiffMetric(curFp.logical.versionCount, rec.manifest.replyVersionCount),
+      reports: makeFallbackDiffMetric(curFp.logical.reportCount, rec.manifest.reportCount),
+      pinnedMessages: makeFallbackDiffMetric(curFp.logical.pinnedCount, rec.manifest.pinnedCount),
+      models: makeFallbackDiffMetric(curModelsCount, rec.manifest.modelCount),
+    },
+  };
+}
+
+export async function restoreWorkbenchBackupToCopyNative(
+  filePath: string,
+  label?: string,
+): Promise<RestoredCopySummary> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<RestoredCopySummary>("restore_workbench_backup_to_copy", {
+      filePath,
+      label: label?.trim() || null,
+    });
+  }
+  const insp = await inspectWorkbenchBackupNative(filePath);
+  if (!insp.canRestore || !insp.manifest) {
+    throw new Error(insp.errorMessage || "Backup verification failed.");
+  }
+  const rec = memoryBackupsByPath.get(filePath.trim())!;
+  if (
+    memoryBackupFaultsForTests?.availableBytes !== undefined &&
+    memoryBackupFaultsForTests.availableBytes < rec.rawBytesEstimate + 65536
+  ) {
+    throw new Error("Insufficient free disk space to create isolated restored copy.");
+  }
+  if (
+    memoryBackupFaultsForTests?.failAfterMessages !== undefined &&
+    rec.messages.length > memoryBackupFaultsForTests.failAfterMessages
+  ) {
+    throw new Error("SIMULATED_RESTORE_INTERRUPT: staging aborted");
+  }
+
+  const copyId = `copy_${Date.now()}_${nextMemoryCopySeq++}`;
+  const { sanitized } = projectPortableWorkbenchFallback(rec.workbenchJson);
+  sanitized.externalSendAckBotIds = [];
+  sanitized.localProjectPaths = {};
+  sanitized.pendingSyncOps = [];
+  sanitized.syncOutboxes = {};
+  sanitized.deferredSyncPatches = {};
+  sanitized.quarantinedSyncEventsBySpace = {};
+  sanitized.chatDraftsByChat = {};
+  sanitized.syncConfig = {
+    enabled: false,
+    syncDir: "",
+    deviceId: `restored_${copyId}`,
+    e2eeEnabled: false,
+    devRoots: [],
+    watermarks: {},
+  };
+
+  const rowsByChat = new Map<string, StoredMessageDTO[]>();
+  for (const m of rec.messages) {
+    const arr = rowsByChat.get(m.chat_id) || [];
+    arr.push({ ...m });
+    rowsByChat.set(m.chat_id, arr);
+  }
+
+  const nowIso = new Date().toISOString();
+  const summary: RestoredCopySummary = {
+    copyId,
+    label: label?.trim() || `${insp.fileName} (${nowIso.slice(0, 19).replace("T", " ")})`,
+    sourceBackupFileName: insp.fileName,
+    sourceBackupCreatedAt: insp.manifest.createdAt,
+    restoredAt: nowIso,
+    backupStatus: insp.manifest.backupStatus,
+    projectCount: insp.manifest.projectCount,
+    topicCount: insp.manifest.topicCount,
+    messageCount: insp.manifest.messageCount,
+    includesUsageLedger: insp.manifest.includesUsageLedger,
+    contentSha256: insp.manifest.contentSha256,
+    diskBytes: rec.rawBytesEstimate,
+  };
+
+  memoryRestoredCopies.set(copyId, {
+    summary,
+    workspace: {
+      stateJson: JSON.stringify(sanitized),
+      journal: new Map(),
+      rowsByChat,
+      ledgerLines: [...rec.ledgerLines],
+    },
+  });
+  return { ...summary };
+}
+
+export async function listRestoredCopiesNative(): Promise<RestoredCopySummary[]> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<RestoredCopySummary[]>("list_restored_copies");
+  }
+  return Array.from(memoryRestoredCopies.values())
+    .map((v) => ({ ...v.summary }))
+    .sort((a, b) => b.restoredAt.localeCompare(a.restoredAt));
+}
+
+export async function getActiveWorkspaceCopyNative(): Promise<ActiveWorkspaceCopyInfo> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<ActiveWorkspaceCopyInfo>("get_active_workspace_copy");
+  }
+  const active = memoryActiveCopyId ? memoryRestoredCopies.get(memoryActiveCopyId) : undefined;
+  return {
+    isIsolatedCopy: Boolean(active),
+    copy: active ? { ...active.summary } : null,
+  };
+}
+
+export async function switchActiveWorkspaceCopyNative(
+  copyId: string | null,
+): Promise<ActiveWorkspaceCopyInfo> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<ActiveWorkspaceCopyInfo>("switch_active_workspace_copy", {
+      copyId: copyId?.trim() || null,
+    });
+  }
+  if (browserLocks.size > 0) {
+    throw new Error("Active project write lock held; finish or stop writable task before switching copies.");
+  }
+  const targetId = copyId?.trim() || null;
+
+  // Save edits made in currently active workspace slot before switching
+  if (memoryActiveCopyId) {
+    const curCopy = memoryRestoredCopies.get(memoryActiveCopyId);
+    if (curCopy) {
+      curCopy.workspace = captureCurrentMemoryWorkspaceImage();
+    }
+  } else if (targetId) {
+    memoryPrimarySnapshotWhenInCopy = captureCurrentMemoryWorkspaceImage();
+  }
+
+  if (!targetId) {
+    if (memoryPrimarySnapshotWhenInCopy) {
+      applyMemoryWorkspaceImage(memoryPrimarySnapshotWhenInCopy);
+      memoryPrimarySnapshotWhenInCopy = null;
+    }
+    memoryActiveCopyId = null;
+    return { isIsolatedCopy: false, copy: null };
+  }
+
+  const target = memoryRestoredCopies.get(targetId);
+  if (!target) {
+    throw new Error(`Restored copy not found: ${targetId}`);
+  }
+  memoryActiveCopyId = targetId;
+  applyMemoryWorkspaceImage(target.workspace);
+  return { isIsolatedCopy: true, copy: { ...target.summary } };
 }

@@ -49,6 +49,8 @@ test("workbench components render in both languages with the same store", async 
       { name: "SettingsModal", props: { open: true } },
       { name: "SettingsModal", props: { open: true, initialTab: "models" } },
       { name: "SettingsModal", props: { open: true, initialTab: "api" } },
+      { name: "SettingsModal", props: { open: true, initialTab: "backup" } },
+      { name: "SettingsModal", props: { open: true, initialTab: "sync" } },
       { name: "QuickSwitchModal", props: { open: true } },
       { name: "ProjectModal", props: { open: true } },
       { name: "Sidebar", props: {} },

@@ -38,30 +38,11 @@ interface SlashCommandItem {
 }
 
 const SLASH_COMMANDS: SlashCommandItem[] = [
-  { name: "status", icon: "📊", descKey: "cmd.status.desc" },
-  { name: "model", args: "[model | all <model>]", icon: "🧠", descKey: "cmd.model.desc" },
-  { name: "new", args: "[note]", icon: "✨", descKey: "cmd.new.desc" },
-  { name: "reset", icon: "♻️", descKey: "cmd.reset.desc" },
-  { name: "group", args: "[on | off]", icon: "👥", descKey: "cmd.group.desc", groupOnly: true },
-  { name: "continue", args: "[note]", icon: "▶️", descKey: "cmd.continue.desc" },
-  { name: "stop", icon: "⏹️", descKey: "cmd.stop.desc" },
-  { name: "preset", args: "[use <name> | off]", icon: "🎭", descKey: "cmd.preset.desc" },
-  { name: "usage", icon: "📈", descKey: "cmd.usage.desc" },
-  { name: "quota", icon: "🔋", descKey: "cmd.quota.desc" },
-  { name: "mcp", args: "[doctor | add | del]", icon: "🔌", descKey: "cmd.mcp.desc" },
-  { name: "dir", icon: "📂", descKey: "cmd.dir.desc" },
-  { name: "project", args: "[use <alias> | add]", icon: "🧭", descKey: "cmd.project.desc" },
-  { name: "memory", icon: "💡", descKey: "cmd.memory.desc" },
-  { name: "bg", args: "<task | list>", icon: "⚙️", descKey: "cmd.bg.desc", needsArg: true },
-  { name: "sessions", args: "[id]", icon: "🗂️", descKey: "cmd.sessions.desc" },
-  { name: "task", args: "<schedule | list>", icon: "⏰", descKey: "cmd.task.desc", needsArg: true },
-  { name: "shell", args: "[on | off]", icon: "💻", descKey: "cmd.shell.desc" },
-  { name: "audit", args: "[today | export]", icon: "🛡️", descKey: "cmd.audit.desc" },
-  { name: "export", args: "[id]", icon: "📤", descKey: "cmd.export.desc" },
+  { name: "new", icon: "✨", descKey: "cmd.new.desc" },
   { name: "report", icon: "📋", descKey: "cmd.report.desc" },
   { name: "compact", icon: "🗜", descKey: "cmd.compact.desc" },
   { name: "git", icon: "🔀", descKey: "cmd.git.desc" },
-  { name: "help", icon: "❓", descKey: "cmd.help.desc" },
+  { name: "stop", icon: "⏹️", descKey: "cmd.stop.desc" },
 ];
 
 const BUDGET_LABEL_KEYS: Record<ContextBudgetPreset, I18nKey> = {
@@ -900,11 +881,7 @@ const slashQuery = computed(() => {
 
 const filteredCommands = computed<SlashCommandItem[]>(() => {
   const q = slashQuery.value;
-  const localAllowed = !store.activeBot?.api;
   return SLASH_COMMANDS.filter((cmd) => {
-    if (!localAllowed && cmd.name !== "report" && cmd.name !== "compact" && cmd.name !== "git") {
-      return false;
-    }
     if (cmd.groupOnly && !isGroupChat.value) return false;
     if (!q) return true;
     return cmd.name.toLowerCase().includes(q) || t(cmd.descKey).toLowerCase().includes(q);
@@ -1318,11 +1295,29 @@ async function submit(forceLockOverride = false): Promise<void> {
   const chatId = store.activeChatId;
   const text = inputText.value.trim();
 
+  if (text === "/new" || text.startsWith("/new ")) {
+    inputText.value = "";
+    manualCmdMenuOpen.value = false;
+    slashDismissed.value = true;
+    if (chatId) {
+      await store.insertContextDivider(chatId);
+    }
+    return;
+  }
+  if (text === "/stop") {
+    inputText.value = "";
+    manualCmdMenuOpen.value = false;
+    slashDismissed.value = true;
+    await store.cancelActiveExecution();
+    return;
+  }
   if (text === "/report" || text === "/compact") {
     inputText.value = "";
     manualCmdMenuOpen.value = false;
     slashDismissed.value = true;
-    store.openMeetingReportModal({ chatId });
+    if (chatId) {
+      store.openMeetingReportModal({ chatId });
+    }
     return;
   }
   if (text === "/git") {

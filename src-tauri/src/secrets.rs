@@ -457,7 +457,7 @@ mod platform {
     pub fn load_secret(data_dir: &Path, secret_id: &str) -> Result<String, String> {
         let path = secret_path(data_dir, secret_id);
         let cipher =
-            std::fs::read(&path).map_err(|_| native_text!("Saved API key missing. Save it in bot settings.", "未找到已保存的 API 密钥，请在 Bot 设置中输入密钥"))?;
+            std::fs::read(&path).map_err(|_| native_text!("Saved API key missing. Save it in Settings -> Engines -> API.", "未找到已保存的 API 密钥，请在「设置 → 引擎 → API」中输入密钥"))?;
         let mut plain = dpapi_unprotect(&cipher, secret_id)?;
         let out = String::from_utf8(plain.clone())
             .map_err(|_| native_text!("Invalid saved API key encoding. Save it again.", "已保存的 API 密钥编码无效，请重新保存").to_string());
@@ -598,7 +598,7 @@ mod platform {
             |id| find_password(SERVICE, id),
             |legacy_id| find_password(LEGACY_SERVICE, legacy_id),
             |id, val| save_secret(data_dir, id, val),
-            native_text!("Key not found in macOS Keychain", "未在 macOS Keychain 找到已保存的 API 密钥，请在 Bot 设置中输入密钥"),
+            native_text!("Key not found in macOS Keychain. Save it in Settings -> Engines -> API.", "未在 macOS Keychain 找到已保存的 API 密钥，请在「设置 → 引擎 → API」中输入密钥"),
         )
     }
 
