@@ -76,6 +76,20 @@ import {
   type SingleUseSnapshotApproval,
   type SnapshotDriftReason,
 } from "@/services/contextPreview";
+import {
+  detectSupersededMemoriesInReport,
+  inspectMemorySourceLink,
+  normalizeMemoryCategory,
+  normalizeMemoryInjectionMode,
+  normalizeMemoryStatus,
+  parseExtractedMemoryCandidates,
+  prepareMemoryExtractionPlan,
+  resolveProjectMemorySelection,
+  searchProjectMemoriesForTargets,
+  supersedeProjectMemory,
+  type MemoryExtractionPlan,
+  type MemorySourceLinkStatus,
+} from "@/services/projectMemory";
 import { buildJudgeVerdictPrompt } from "@/services/compare";
 import {
   acknowledgeSyncOutbox,
@@ -198,6 +212,12 @@ import type {
   PersistedWorkbenchState,
   ProjectFileEntry,
   ProjectItem,
+  ProjectMemoryCandidate,
+  ProjectMemoryCategory,
+  ProjectMemoryInjectionMode,
+  ProjectMemoryItem,
+  ProjectMemorySourceRef,
+  ProjectMemoryStatus,
   ProjectWriteLock,
   QuarantinedSyncEvent,
   QuickSnippet,
@@ -385,6 +405,7 @@ export interface PendingExternalSend {
   stagedFiles: File[];
   stagedProjectFiles?: ProjectFileEntry[];
   activeSkillNames?: string[];
+  selectedMemoryIds?: string[];
   turnExclusionsByBotId?: Record<string, TurnBotExclusionState>;
   forceLockOverride: boolean;
   explicitTargetBotIds?: string[];
@@ -439,6 +460,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const groupFoldedById = reactive<Record<string, boolean>>({ default: true });
   const projects = ref<ProjectItem[]>([]);
   const requirements = ref<RequirementItem[]>([]);
+  const projectMemories = ref<ProjectMemoryItem[]>([]);
+  const projectMemoryModalProjectId = ref<string | null>(null);
   const unreadByChat = reactive<Record<string, number>>({});
   const activeTarget = ref<ActiveChatTarget | null>(null);
 
@@ -474,7 +497,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.2.5");
+  const appVersion = ref<string>("1.3.0");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -545,6 +568,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const deletedProjectTombstones = reactive<Record<string, string>>({});
   const deletedRequirementTombstones = reactive<Record<string, string>>({});
   const deletedMessageTombstones = reactive<Record<string, string>>({});
+  const deletedMemoryTombstones = reactive<Record<string, string>>({});
   const turnAdoptionsByChat = reactive<Record<string, Record<string, TurnAdoptionRecord>>>({});
   const viewingVersionByMsgId = reactive<Record<string, string>>({});
   const syncStatus = ref<"idle" | "syncing" | "synced" | "warning" | "error">("idle");
@@ -989,7 +1013,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       deletedProjectTombstones: { ...deletedProjectTombstones },
       deletedRequirementTombstones: { ...deletedRequirementTombstones },
       deletedMessageTombstones: { ...deletedMessageTombstones },
+      deletedMemoryTombstones: { ...deletedMemoryTombstones },
       turnAdoptionsByChat: JSON.parse(JSON.stringify(turnAdoptionsByChat)),
+      projectMemories: projectMemories.value.map((m) => ({ ...m })),
       engineProviders: JSON.parse(JSON.stringify(engineProviders.value)),
       bots: JSON.parse(JSON.stringify(bots.value)),
       group: groups.value[0] || group.value,
@@ -1137,6 +1163,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     if (loaded.deletedMessageTombstones) {
       Object.assign(deletedMessageTombstones, loaded.deletedMessageTombstones);
+    }
+    if (loaded.deletedMemoryTombstones) {
+      Object.assign(deletedMemoryTombstones, loaded.deletedMemoryTombstones);
+    }
+    if (Array.isArray(loaded.projectMemories)) {
+      projectMemories.value = loaded.projectMemories
+        .filter((m): m is ProjectMemoryItem => Boolean(m && m.id && m.projectId && !m.deletedAt && !deletedMemoryTombstones[m.id]))
+        .map((m) => ({
+          ...m,
+          category: normalizeMemoryCategory(m.category),
+          status: normalizeMemoryStatus(m.status),
+          injectionMode: normalizeMemoryInjectionMode(m.injectionMode),
+        }));
     }
     if (loaded.turnAdoptionsByChat) {
       for (const [cid, byTurn] of Object.entries(loaded.turnAdoptionsByChat)) {
@@ -1441,7 +1480,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void refreshSyncPassphraseStatus();
     }
     rescheduleSyncPollTimer();
-    void getAppVersionNative("1.2.5").then((ver) => {
+    void getAppVersionNative("1.3.0").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     if (typeof window !== "undefined") {
@@ -2462,6 +2501,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   function getContextPlanPreview(opts?: {
     draftMessage?: DraftComposerContextInput;
     targetBotIds?: string[];
+    selectedMemoryIds?: string[];
     overridePeerPolicy?: PeerReplyContextPolicy;
   }): ContextPlanResult | null {
     const cid = activeChatId.value;
@@ -2483,8 +2523,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       "";
     const req = requirements.value.find((r) => r.chatId === cid);
     const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
+    const includeBg = isChatProjectBackgroundEnabled(cid);
     const projectBackground =
-      isChatProjectBackgroundEnabled(cid) && proj?.background?.trim() ? proj.background.trim() : "";
+      includeBg && proj?.background?.trim() ? proj.background.trim() : "";
 
     const enabledSkills = skills.value.filter((s) => s.enabled);
     const skillSystemSection = buildSkillSystemSection({
@@ -2495,10 +2536,25 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       activeSkills: [],
     });
     const combinedSystemPrompt = [chatPrompt, skillSystemSection].filter(Boolean).join("\n\n");
+    const memSel = proj
+      ? resolveProjectMemorySelection({
+          items: projectMemories.value,
+          projectId: proj.id,
+          botId: pickedBot.id,
+          isPrivate: cid.startsWith("dm:"),
+          isTopicChat: Boolean(req),
+          shareGroupContext: isGroupContextShared(cid),
+          explicitMemoryIds: opts?.selectedMemoryIds,
+          includeProjectBg: includeBg,
+          projectBackground: proj.background || "",
+          deletedTombstones: deletedMemoryTombstones,
+        })
+      : null;
 
     return buildContextPlan(getContextSourceMessagesSync(cid), pickedBot.id, cid, {
       systemPrompt: combinedSystemPrompt || undefined,
       projectBackground: projectBackground || undefined,
+      projectMemorySection: memSel?.formattedSection || undefined,
       shareGroupContext: isGroupContextShared(cid),
       isPrivate: cid.startsWith("dm:"),
       peerPolicy: opts?.overridePeerPolicy ?? getEffectivePeerReplyPolicy(cid),
@@ -2534,8 +2590,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       "";
     const req = requirements.value.find((r) => r.chatId === cid);
     const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
+    const includeBg = isChatProjectBackgroundEnabled(cid);
     const projectBackground =
-      isChatProjectBackgroundEnabled(cid) && proj?.background?.trim() ? proj.background.trim() : "";
+      includeBg && proj?.background?.trim() ? proj.background.trim() : "";
     const enabledSkills = skills.value.filter((s) => s.enabled);
     const skillSystemSection = buildSkillSystemSection({
       autoIndexSkills:
@@ -2545,9 +2602,23 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       activeSkills: [],
     });
     const combinedSystemPrompt = [chatPrompt, skillSystemSection].filter(Boolean).join("\n\n");
+    const memSel = proj
+      ? resolveProjectMemorySelection({
+          items: projectMemories.value,
+          projectId: proj.id,
+          botId: pickedBot.id,
+          isPrivate: cid.startsWith("dm:"),
+          isTopicChat: Boolean(req),
+          shareGroupContext: isGroupContextShared(cid),
+          includeProjectBg: includeBg,
+          projectBackground: proj.background || "",
+          deletedTombstones: deletedMemoryTombstones,
+        })
+      : null;
     return buildContextPlan(authoritativeContextCache[cid] || messagesByChat[cid] || [], pickedBot.id, cid, {
       systemPrompt: combinedSystemPrompt || undefined,
       projectBackground: projectBackground || undefined,
+      projectMemorySection: memSel?.formattedSection || undefined,
       shareGroupContext: isGroupContextShared(cid),
       isPrivate: cid.startsWith("dm:"),
       peerPolicy: opts?.overridePeerPolicy ?? getEffectivePeerReplyPolicy(cid),
@@ -2670,6 +2741,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       attachment_changed: msgText("driftReasonAttachment"),
       project_file_changed: msgText("driftReasonProjectFile"),
       skill_changed: msgText("driftReasonSkill"),
+      memory_changed: msgText("driftReasonMemory"),
       git_summary_changed: msgText("driftReasonGitSummary"),
       target_or_config_changed: msgText("driftReasonTargetConfig"),
       payload_changed: msgText("driftReasonPayload"),
@@ -2783,7 +2855,22 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       if (set.has(t.skillName)) set.delete(t.skillName);
       else set.add(t.skillName);
       cur.excludedSkillNames = Array.from(set);
+    } else if (t.type === "memory") {
+      const set = new Set(cur.excludedMemoryIds ?? []);
+      if (set.has(t.memoryId)) set.delete(t.memoryId);
+      else set.add(t.memoryId);
+      cur.excludedMemoryIds = Array.from(set);
     }
+    updateTurnBotExclusions(chatId, botId, cur);
+  }
+
+  function excludeBothBgAndMemoryForBot(chatId: string, botId: string, memoryId: string): void {
+    if (!chatId || !botId || !memoryId) return;
+    const cur = getTurnBotExclusions(chatId, botId);
+    cur.excludeProjectBg = true;
+    const set = new Set(cur.excludedMemoryIds ?? []);
+    set.add(memoryId);
+    cur.excludedMemoryIds = Array.from(set);
     updateTurnBotExclusions(chatId, botId, cur);
   }
 
@@ -2822,6 +2909,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     stagedFiles?: File[];
     stagedProjectFiles?: ProjectFileEntry[];
     activeSkillNames?: string[];
+    selectedMemoryIds?: string[];
     explicitTargetBotIds?: string[];
     targetBotsOverride?: BotConfig[];
     dispatchMode?: MultiBotDispatchMode;
@@ -3017,9 +3105,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     const needsReadonlyGitHead =
       Boolean(workDir) &&
-      resolvedTargets.some(
-        (b) => b.api && isDirect(b.api.provider) && b.api.directMode !== "build",
-      );
+      resolvedTargets.some((b) => Boolean(b.api && isDirect(b.api.provider)));
     const [readonlyGitHeadSummary, gitBranch, agentsMdForPreview] = await Promise.all([
       workDir && needsReadonlyGitHead
         ? getReadonlyGitHeadSummaryNative(workDir)
@@ -3053,6 +3139,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       rawUserText: text,
       replyQuote: quote,
       project: proj,
+      projectMemories: proj ? projectMemories.value : [],
+      selectedMemoryIds: params.selectedMemoryIds,
+      deletedMemoryTombstones,
       projectBgEnabled: isChatProjectBackgroundEnabled(cid),
       shareGroupContext: isGroupContextShared(cid),
       peerPolicy: params.overridePeerPolicy ?? getEffectivePeerReplyPolicy(cid),
@@ -3133,6 +3222,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     stagedFiles?: File[];
     stagedProjectFiles?: ProjectFileEntry[];
     activeSkillNames?: string[];
+    selectedMemoryIds?: string[];
     explicitTargetBotIds?: string[];
     dispatchMode?: MultiBotDispatchMode;
     overridePeerPolicy?: PeerReplyContextPolicy;
@@ -3260,9 +3350,37 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       );
     };
 
+    const nonFrozenMemSel =
+      !frozenSnap && proj
+        ? resolveProjectMemorySelection({
+            items: projectMemories.value,
+            projectId: proj.id,
+            botId: bot.id,
+            isPrivate: chatId.startsWith("dm:"),
+            isTopicChat: Boolean(req),
+            shareGroupContext,
+            includeProjectBg: Boolean(effectiveProjBg),
+            projectBackground: proj.background || "",
+            deletedTombstones: deletedMemoryTombstones,
+          })
+        : null;
+    const nonFrozenAnchorConflicts =
+      !frozenSnap && proj
+        ? detectSupersededMemoriesInReport(
+            findActiveContextAnchor(history.filter((m) => m.chatId === chatId && !m.deletedAt))
+              .anchorMessage,
+            projectMemories.value,
+            proj.id,
+          )
+        : [];
+
     const planOpts = {
       systemPrompt: frozenSnap ? undefined : (combinedSystemPrompt || undefined),
       projectBackground: frozenSnap ? undefined : (effectiveProjBg || undefined),
+      projectMemorySection: frozenSnap ? undefined : (nonFrozenMemSel?.formattedSection || undefined),
+      anchorHasSupersededMemoryConflict: frozenSnap
+        ? undefined
+        : nonFrozenAnchorConflicts.length > 0,
       latestImages: effectiveImages,
       shareGroupContext,
       isPrivate: chatId.startsWith("dm:"),
@@ -3814,6 +3932,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       explicitTargetBotIds?: string[];
       stagedProjectFiles?: ProjectFileEntry[];
       activeSkillNames?: string[];
+      selectedMemoryIds?: string[];
       dispatchMode?: MultiBotDispatchMode;
       overridePeerPolicy?: PeerReplyContextPolicy;
     },
@@ -4181,6 +4300,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           stagedFiles,
           stagedProjectFiles: incomingProjectFiles,
           activeSkillNames: opts?.activeSkillNames,
+          selectedMemoryIds: opts?.selectedMemoryIds,
           targetBotsOverride: onlineBots,
           dispatchMode: effectiveDispatchMode,
           overridePeerPolicy: opts?.overridePeerPolicy,
@@ -4258,6 +4378,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             stagedFiles: [...stagedFiles],
             stagedProjectFiles: incomingProjectFiles.map((file) => ({ ...file })),
             activeSkillNames: opts?.activeSkillNames?.slice(),
+            selectedMemoryIds: opts?.selectedMemoryIds?.slice(),
             turnExclusionsByBotId: clonedExclusions,
             forceLockOverride,
             explicitTargetBotIds: opts?.explicitTargetBotIds?.slice(),
@@ -4954,6 +5075,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         explicitTargetBotIds: pending.explicitTargetBotIds,
         stagedProjectFiles: pending.stagedProjectFiles,
         activeSkillNames: pending.activeSkillNames,
+        selectedMemoryIds: pending.selectedMemoryIds,
         dispatchMode: pending.dispatchMode,
         overridePeerPolicy: pending.overridePeerPolicy,
       },
@@ -6949,6 +7071,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         const { handleByBotId } = buildBotHandleLookup(bots.value, botRuntime);
         const bundle = buildProjectExportV2({
           project: projectSnapshot,
+          projectMemories: projectMemories.value.filter(
+            (m) => m.projectId === projectSnapshot.id && !m.deletedAt,
+          ),
           topics: projReqs,
           messagesByChat: recon.messagesByChat,
           handleByBotId,
@@ -7217,11 +7342,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const matchedHandleSet = new Set<string>();
     const createdReqIds: string[] = [];
     const seenTopicTitles: string[] = [];
+    const importedChatIdRemap = new Map<string, string>();
+    const importedMsgIdRemap = new Map<string, string>();
     let totalImportedMessages = 0;
 
     for (const entry of parsed.topics) {
       const reqId = createId("req");
       const chatId = requirementChatId(targetScope, projId, reqId);
+      if (entry.topic.chatId) {
+        importedChatIdRemap.set(entry.topic.chatId, chatId);
+      }
       const title = dedupeTitle(entry.topic.title, seenTopicTitles);
       seenTopicTitles.push(title);
 
@@ -7264,6 +7394,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         bots: bots.value,
         runtime: botRuntime,
       });
+      for (let i = 0; i < entry.messages.length && i < materialized.length; i += 1) {
+        const oldMid = entry.messages[i]?.id;
+        if (oldMid) importedMsgIdRemap.set(oldMid, materialized[i].id);
+      }
       for (const h of matchedHandles) matchedHandleSet.add(h);
       for (const msg of materialized) {
         await persistMessage(msg);
@@ -7274,6 +7408,35 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     if (!targetScope.startsWith("dm:")) {
       groupFoldedById[targetScope] = false;
+    }
+    if (Array.isArray(parsed.projectMemories) && parsed.projectMemories.length > 0) {
+      const memIdRemap = new Map<string, string>();
+      for (const m of parsed.projectMemories) {
+        memIdRemap.set(m.id, createId("mem"));
+      }
+      for (const m of parsed.projectMemories) {
+        const newId = memIdRemap.get(m.id)!;
+        const remappedSource: ProjectMemorySourceRef | null = m.source
+          ? {
+              ...m.source,
+              ...(m.source.chatId
+                ? { chatId: importedChatIdRemap.get(m.source.chatId) ?? m.source.chatId }
+                : {}),
+              ...(m.source.messageId
+                ? { messageId: importedMsgIdRemap.get(m.source.messageId) ?? m.source.messageId }
+                : {}),
+              originBotIds: undefined,
+            }
+          : null;
+        projectMemories.value.push({
+          ...m,
+          id: newId,
+          projectId: projId,
+          supersedesId: m.supersedesId ? (memIdRemap.get(m.supersedesId) ?? null) : null,
+          supersededById: m.supersededById ? (memIdRemap.get(m.supersededById) ?? null) : null,
+          source: remappedSource,
+        });
+      }
     }
     await saveState();
 
@@ -7970,9 +8133,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const mergedState = mergeSyncStates({
         localProjects: projects.value,
         localRequirements: requirements.value,
+        localProjectMemories: projectMemories.value,
         localProjectPaths,
         deletedProjects: deletedProjectTombstones,
         deletedRequirements: deletedRequirementTombstones,
+        deletedProjectMemories: deletedMemoryTombstones,
         chatSystemPrompts,
         includeProjectBgByChat,
         shareGroupContextByChat,
@@ -7984,9 +8149,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       if (mergedState.changed) {
         projects.value = mergedState.projects;
         requirements.value = mergedState.requirements;
+        projectMemories.value = mergedState.projectMemories;
         Object.assign(localProjectPaths, mergedState.localProjectPaths);
         Object.assign(deletedProjectTombstones, mergedState.deletedProjects);
         Object.assign(deletedRequirementTombstones, mergedState.deletedRequirements);
+        Object.assign(deletedMemoryTombstones, mergedState.deletedProjectMemories);
         Object.assign(chatSystemPrompts, mergedState.chatSystemPrompts);
         Object.assign(includeProjectBgByChat, mergedState.includeProjectBgByChat);
         Object.assign(shareGroupContextByChat, mergedState.shareGroupContextByChat);
@@ -8262,6 +8429,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         projectModelOverrides,
         topicModelOverrides,
         peerReplyPolicyByChat,
+        turnAdoptionsByChat,
+        projectMemories: projectMemories.value,
+        deletedProjectMemories: deletedMemoryTombstones,
       });
       const stateJson = JSON.stringify(localSnapshot);
       const statePayload = await encodeSyncPayloadForWrite(stateJson, {
@@ -8415,6 +8585,15 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       deletedRequirementTombstones[req.id] = now;
     }
     delete projectModelOverrides[projectId];
+    for (const mem of projectMemories.value) {
+      if (mem.projectId === projectId) {
+        deletedMemoryTombstones[mem.id] = now;
+      }
+    }
+    projectMemories.value = projectMemories.value.filter((m) => m.projectId !== projectId);
+    if (projectMemoryModalProjectId.value === projectId) {
+      projectMemoryModalProjectId.value = null;
+    }
 
     if (
       activeTarget.value?.kind === "requirement" &&
@@ -9040,6 +9219,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     clearReactiveRecord(deletedProjectTombstones);
     clearReactiveRecord(deletedRequirementTombstones);
     clearReactiveRecord(deletedMessageTombstones);
+    clearReactiveRecord(deletedMemoryTombstones);
+    projectMemories.value = [];
     clearReactiveRecord(chatDraftsByChat);
     clearReactiveRecord(unreadByChat);
     clearReactiveRecord(botRuntime);
@@ -9117,6 +9298,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         Object.assign(deletedRequirementTombstones, loaded.deletedRequirementTombstones);
       }
       if (loaded.deletedMessageTombstones) Object.assign(deletedMessageTombstones, loaded.deletedMessageTombstones);
+      if (loaded.deletedMemoryTombstones) Object.assign(deletedMemoryTombstones, loaded.deletedMemoryTombstones);
       await restoreSyncOutboxes(loaded.syncOutboxes);
     } else {
       syncConfig.value = {
@@ -9166,6 +9348,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       ...r,
       icon: r.icon || "💬",
     }));
+    if (Array.isArray(loaded.projectMemories)) {
+      projectMemories.value = loaded.projectMemories
+        .filter((m): m is ProjectMemoryItem => Boolean(m && m.id && m.projectId && !m.deletedAt && !deletedMemoryTombstones[m.id]))
+        .map((m) => ({
+          ...m,
+          category: normalizeMemoryCategory(m.category),
+          status: normalizeMemoryStatus(m.status),
+          injectionMode: normalizeMemoryInjectionMode(m.injectionMode),
+        }));
+    }
     Object.assign(unreadByChat, loaded.unreadByChat || {});
     const loadedTarget = loaded.activeTarget;
     if (loadedTarget?.kind === "dm" && !bots.value.some((b) => b.id === loadedTarget.botId)) {
@@ -9248,6 +9440,379 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     return info;
   }
 
+  // ============================================================================
+  // MEM-01..03: Structured Project Memory Management, Extraction & Search
+  // ============================================================================
+
+  function openProjectMemoryModal(projectId?: string): void {
+    const pid = projectId || activeProject.value?.id || null;
+    if (!pid) return;
+    projectMemoryModalProjectId.value = pid;
+  }
+
+  function closeProjectMemoryModal(): void {
+    projectMemoryModalProjectId.value = null;
+  }
+
+  function getMemoriesForProject(projectId: string): ProjectMemoryItem[] {
+    if (!projectId) return [];
+    return projectMemories.value
+      .filter((m) => m.projectId === projectId && !m.deletedAt && !deletedMemoryTombstones[m.id])
+      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+  }
+
+  async function saveProjectMemoryItem(input: {
+    id?: string;
+    projectId: string;
+    category: ProjectMemoryCategory;
+    title: string;
+    content: string;
+    status?: ProjectMemoryStatus;
+    injectionMode?: ProjectMemoryInjectionMode;
+    allowedBotIds?: string[];
+    source?: ProjectMemorySourceRef | null;
+  }): Promise<ProjectMemoryItem> {
+    const now = new Date().toISOString();
+    const cleanTitle = input.title.trim();
+    const cleanContent = input.content.trim();
+    if (!input.projectId || !cleanTitle || !cleanContent) {
+      throw new Error("Project ID, title, and content are required.");
+    }
+    const cleanAllowed =
+      input.allowedBotIds && input.allowedBotIds.length > 0
+        ? Array.from(new Set(input.allowedBotIds.filter(Boolean)))
+        : undefined;
+
+    if (input.id) {
+      const idx = projectMemories.value.findIndex((m) => m.id === input.id && !m.deletedAt);
+      if (idx >= 0) {
+        const prev = projectMemories.value[idx];
+        const updated: ProjectMemoryItem = {
+          ...prev,
+          category: normalizeMemoryCategory(input.category),
+          title: cleanTitle,
+          content: cleanContent,
+          status: input.status ? normalizeMemoryStatus(input.status) : prev.status,
+          injectionMode: input.injectionMode
+            ? normalizeMemoryInjectionMode(input.injectionMode)
+            : prev.injectionMode,
+          allowedBotIds: cleanAllowed,
+          source: input.source !== undefined ? input.source : prev.source,
+          updatedAt: now,
+        };
+        projectMemories.value.splice(idx, 1, updated);
+        await saveState();
+        scheduleSyncPush();
+        return updated;
+      }
+    }
+
+    const created: ProjectMemoryItem = {
+      id: createId("mem"),
+      projectId: input.projectId,
+      category: normalizeMemoryCategory(input.category),
+      title: cleanTitle,
+      content: cleanContent,
+      status: input.status ? normalizeMemoryStatus(input.status) : "active",
+      injectionMode: input.injectionMode
+        ? normalizeMemoryInjectionMode(input.injectionMode)
+        : "on_demand",
+      allowedBotIds: cleanAllowed,
+      supersedesId: null,
+      supersededById: null,
+      source: input.source ?? null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    projectMemories.value = [created, ...projectMemories.value];
+    await saveState();
+    scheduleSyncPush();
+    return created;
+  }
+
+  async function supersedeProjectMemoryItem(
+    targetOldId: string,
+    newDraft: {
+      projectId: string;
+      category: ProjectMemoryCategory;
+      title: string;
+      content: string;
+      injectionMode?: ProjectMemoryInjectionMode;
+      allowedBotIds?: string[];
+      source?: ProjectMemorySourceRef | null;
+    },
+  ): Promise<ProjectMemoryItem> {
+    const newId = createId("mem");
+    const nextList = supersedeProjectMemory(
+      projectMemories.value,
+      targetOldId,
+      {
+        id: newId,
+        ...newDraft,
+      },
+      new Date().toISOString(),
+    );
+    projectMemories.value = nextList;
+    await saveState();
+    scheduleSyncPush();
+    return nextList.find((m) => m.id === newId)!;
+  }
+
+  async function deleteProjectMemoryItem(memoryId: string): Promise<void> {
+    if (!memoryId) return;
+    const now = new Date().toISOString();
+    deletedMemoryTombstones[memoryId] = now;
+    projectMemories.value = projectMemories.value.filter((m) => m.id !== memoryId);
+    await saveState();
+    scheduleSyncPush();
+  }
+
+  function searchActiveProjectMemories(params: {
+    query?: string;
+    targetBotIds?: string[];
+    limit?: number;
+  }): ProjectMemoryItem[] {
+    const target = activeTarget.value;
+    if (!target || target.kind !== "requirement") return [];
+    const botIds =
+      params.targetBotIds && params.targetBotIds.length > 0
+        ? params.targetBotIds
+        : chatBots.value.map((b) => b.id);
+    return searchProjectMemoriesForTargets(projectMemories.value, {
+      projectId: target.projectId,
+      targetBotIds: botIds,
+      query: params.query,
+      isPrivate: target.chatId.startsWith("dm:"),
+      isTopicChat: true,
+      shareGroupContext: isGroupContextShared(target.chatId),
+      deletedTombstones: deletedMemoryTombstones,
+      limit: params.limit,
+    });
+  }
+
+  async function listExtractableProjectSources(projectId: string): Promise<ChatMessage[]> {
+    const projReqs = requirements.value.filter((r) => r.projectId === projectId && !r.deletedAt);
+    const out: ChatMessage[] = [];
+    for (const req of projReqs) {
+      const msgs = await getAuthoritativeChatMessages(req.chatId);
+      for (const m of msgs) {
+        if (m.deletedAt || m.excludeFromContext || m.manualExcludeFromContext) continue;
+        const isReport = m.kind === "context_divider" && Boolean((m.summary || "").trim());
+        const isPinned = Boolean(m.pinned);
+        if (isReport || isPinned) {
+          out.push(m);
+        }
+      }
+    }
+    return out.sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
+  }
+
+  async function preloadProjectMemorySourceChats(projectId: string): Promise<void> {
+    if (!projectId) return;
+    const mems = getMemoriesForProject(projectId);
+    const liveChatIds = new Set(
+      requirements.value.filter((r) => r.projectId === projectId && !r.deletedAt).map((r) => r.chatId),
+    );
+    const neededChatIds = Array.from(
+      new Set(
+        mems
+          .map((m) => m.source?.chatId || "")
+          .filter((cid) => Boolean(cid) && liveChatIds.has(cid)),
+      ),
+    );
+    for (const cid of neededChatIds) {
+      if (!messagesByChat[cid] || messagesByChat[cid].length === 0) {
+        await getAuthoritativeChatMessages(cid);
+      }
+    }
+  }
+
+  function inspectProjectMemoryLink(item: ProjectMemoryItem): MemorySourceLinkStatus {
+    const existingChatIds = new Set(
+      requirements.value.filter((r) => !r.deletedAt).map((r) => r.chatId),
+    );
+    const srcChatId = item.source?.chatId;
+    let messagesById: Map<string, ChatMessage> | undefined;
+    if (srcChatId && existingChatIds.has(srcChatId)) {
+      const cached = authoritativeContextCache[srcChatId] || messagesByChat[srcChatId];
+      if (cached) {
+        messagesById = new Map();
+        for (const m of cached) {
+          if (!deletedMessageTombstones[m.id]) {
+            messagesById.set(m.id, m);
+          }
+        }
+      }
+    }
+    return inspectMemorySourceLink(item, {
+      existingChatIds,
+      messagesById,
+    });
+  }
+
+  async function jumpToMemorySource(item: ProjectMemoryItem): Promise<boolean> {
+    const src = item.source;
+    if (!src?.chatId) return false;
+    const req = requirements.value.find((r) => r.chatId === src.chatId && !r.deletedAt);
+    if (!req) return false;
+    closeProjectMemoryModal();
+    await selectRequirement(req.id);
+    if (src.messageId) {
+      if (src.versionId) {
+        viewingVersionByMsgId[src.messageId] = src.versionId;
+      }
+      await locateMessageInChat(src.chatId, src.messageId);
+    }
+    return true;
+  }
+
+  async function previewMemoryExtractionPlan(params: {
+    projectId: string;
+    extractorBotId: string;
+    selectedMessages: ChatMessage[];
+  }): Promise<{
+    plan: MemoryExtractionPlan;
+    isFirstTimeExternalModel: boolean;
+    extractorBot: BotConfig | null;
+  }> {
+    const bot = bots.value.find((b) => b.id === params.extractorBotId && b.api) || null;
+    const projReqs = requirements.value.filter((r) => r.projectId === params.projectId && !r.deletedAt);
+    const topicTitlesByChatId: Record<string, string> = {};
+    const allMsgsMap = new Map<string, ChatMessage>();
+    for (const req of projReqs) {
+      topicTitlesByChatId[req.chatId] = req.title;
+      const msgs = await getAuthoritativeChatMessages(req.chatId);
+      for (const m of msgs) allMsgsMap.set(m.id, m);
+    }
+    const plan = prepareMemoryExtractionPlan({
+      projectId: params.projectId,
+      extractorBotId: params.extractorBotId,
+      selectedMessages: params.selectedMessages,
+      allProjectMessagesById: allMsgsMap,
+      topicTitlesByChatId,
+      shareGroupContextByChat,
+    });
+    return {
+      plan,
+      isFirstTimeExternalModel: Boolean(bot && !externalSendAckBotIds.value.includes(bot.id)),
+      extractorBot: bot,
+    };
+  }
+
+  async function extractProjectMemoryCandidates(params: {
+    projectId: string;
+    extractorBotId: string;
+    selectedMessages: ChatMessage[];
+    rememberExternalBot?: boolean;
+  }): Promise<ProjectMemoryCandidate[]> {
+    const bot = bots.value.find((b) => b.id === params.extractorBotId && b.api);
+    if (!bot?.api) throw new Error(msgText("modelUnavailable"));
+
+    if (params.rememberExternalBot && !externalSendAckBotIds.value.includes(bot.id)) {
+      externalSendAckBotIds.value = [...externalSendAckBotIds.value, bot.id];
+      await saveState();
+    }
+
+    const projReqs = requirements.value.filter((r) => r.projectId === params.projectId && !r.deletedAt);
+    const topicTitlesByChatId: Record<string, string> = {};
+    const allMsgsMap = new Map<string, ChatMessage>();
+    for (const req of projReqs) {
+      topicTitlesByChatId[req.chatId] = req.title;
+      const msgs = await getAuthoritativeChatMessages(req.chatId);
+      for (const m of msgs) allMsgsMap.set(m.id, m);
+    }
+
+    const plan = prepareMemoryExtractionPlan({
+      projectId: params.projectId,
+      extractorBotId: bot.id,
+      selectedMessages: params.selectedMessages,
+      allProjectMessagesById: allMsgsMap,
+      topicTitlesByChatId,
+      shareGroupContextByChat,
+    });
+    if (plan.eligibleSources.length === 0 || !plan.promptForExtractorModel) {
+      return [];
+    }
+
+    const resolvedModel = resolveBotModelForChat(bot, undefined, params.projectId);
+    const profile: ApiProfile = resolvedModel
+      ? { ...bot.api, model: resolvedModel.model, directMode: "plan" }
+      : { ...bot.api, directMode: "plan" };
+    const reqId = createId("mem_ext");
+    const response = await requestApiChat(
+      profile,
+      [{ role: "user", content: plan.promptForExtractorModel }],
+      reqId,
+    );
+
+    const firstSrc = plan.eligibleSources[0];
+    const primarySource: ProjectMemorySourceRef = {
+      chatId: firstSrc.chatId,
+      topicTitle: firstSrc.topicTitle,
+      messageId: firstSrc.messageId,
+      versionId: firstSrc.versionId,
+      sourceKind: firstSrc.sourceKind,
+      originBotIds: Array.from(new Set(plan.eligibleSources.flatMap((s) => s.originBotIds))),
+    };
+
+    const existingActive = getMemoriesForProject(params.projectId).filter(
+      (m) => m.status === "active" && !m.supersededById,
+    );
+
+    return parseExtractedMemoryCandidates({
+      projectId: params.projectId,
+      rawOutput: response.content,
+      primarySource,
+      existingActiveMemories: existingActive,
+      idFactory: () => createId("cand"),
+    });
+  }
+
+  async function confirmMemoryCandidate(
+    candidate: ProjectMemoryCandidate,
+    action: "create" | "supersede" | "merge",
+  ): Promise<ProjectMemoryItem | null> {
+    if (action === "supersede" && candidate.conflictWithId) {
+      return supersedeProjectMemoryItem(candidate.conflictWithId, {
+        projectId: candidate.projectId,
+        category: candidate.category,
+        title: candidate.title,
+        content: candidate.content,
+        injectionMode: candidate.injectionMode,
+        allowedBotIds: candidate.allowedBotIds,
+        source: candidate.source,
+      });
+    }
+    if (action === "merge" && candidate.conflictWithId) {
+      const existing = projectMemories.value.find(
+        (m) => m.id === candidate.conflictWithId && !m.deletedAt,
+      );
+      if (existing) {
+        return saveProjectMemoryItem({
+          id: existing.id,
+          projectId: existing.projectId,
+          category: candidate.category,
+          title: candidate.title,
+          content: candidate.content,
+          status: existing.status,
+          injectionMode: candidate.injectionMode || existing.injectionMode,
+          allowedBotIds:
+            candidate.allowedBotIds.length > 0 ? candidate.allowedBotIds : existing.allowedBotIds,
+          source: candidate.source,
+        });
+      }
+    }
+    return saveProjectMemoryItem({
+      projectId: candidate.projectId,
+      category: candidate.category,
+      title: candidate.title,
+      content: candidate.content,
+      injectionMode: candidate.injectionMode || "on_demand",
+      allowedBotIds: candidate.allowedBotIds,
+      source: candidate.source,
+    });
+  }
+
   return {
     themeMode,
     colorPalette,
@@ -9274,6 +9839,24 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     aiTimeoutMinutes,
     projects,
     requirements,
+    projectMemories,
+    deletedMemoryTombstones,
+    projectMemoryModalProjectId,
+    openProjectMemoryModal,
+    closeProjectMemoryModal,
+    getMemoriesForProject,
+    saveProjectMemoryItem,
+    supersedeProjectMemoryItem,
+    deleteProjectMemoryItem,
+    searchActiveProjectMemories,
+    preloadProjectMemorySourceChats,
+    inspectProjectMemoryLink,
+    jumpToMemorySource,
+    listExtractableProjectSources,
+    previewMemoryExtractionPlan,
+    extractProjectMemoryCandidates,
+    confirmMemoryCandidate,
+    excludeBothBgAndMemoryForBot,
     unreadByChat,
     activeTarget,
     activeChatId,

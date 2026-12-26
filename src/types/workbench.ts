@@ -108,6 +108,8 @@ export interface SyncDeviceState {
   peerReplyPolicyByChat?: Record<string, PeerReplyContextPolicy>;
   promptPresets?: SystemPromptPreset[];
   turnAdoptionsByChat?: Record<string, Record<string, TurnAdoptionRecord>>;
+  projectMemories?: ProjectMemoryItem[];
+  deletedProjectMemories?: Record<string, string>;
 }
 
 export interface SyncRemoteOpEntry {
@@ -481,6 +483,48 @@ export interface RequirementItem {
   deletedAt?: string | null;
 }
 
+export type ProjectMemoryCategory = "decision" | "convention" | "pitfall";
+export type ProjectMemoryStatus = "active" | "superseded" | "archived";
+export type ProjectMemoryInjectionMode = "on_demand" | "always" | "archive_only";
+
+export interface ProjectMemorySourceRef {
+  chatId?: string;
+  topicTitle?: string;
+  messageId?: string;
+  versionId?: string;
+  sourceKind?: "manual" | "meeting_report" | "pinned_message" | "reply_version";
+  originBotIds?: string[];
+}
+
+export interface ProjectMemoryItem {
+  id: string;
+  projectId: string;
+  category: ProjectMemoryCategory;
+  title: string;
+  content: string;
+  status: ProjectMemoryStatus;
+  injectionMode: ProjectMemoryInjectionMode;
+  allowedBotIds?: string[];
+  supersedesId?: string | null;
+  supersededById?: string | null;
+  source?: ProjectMemorySourceRef | null;
+  createdAt: string;
+  updatedAt: string;
+  deletedAt?: string | null;
+}
+
+export interface ProjectMemoryCandidate {
+  candidateId: string;
+  projectId: string;
+  category: ProjectMemoryCategory;
+  title: string;
+  content: string;
+  injectionMode: ProjectMemoryInjectionMode;
+  allowedBotIds: string[];
+  source: ProjectMemorySourceRef;
+  conflictWithId?: string | null;
+}
+
 export interface ProjectFileRef {
   project_id: string;
   rel_path: string;
@@ -763,6 +807,7 @@ export interface TurnBotExclusionState {
   excludedMessageIds?: string[];
   excludedAttachmentIds?: string[];
   excludedSkillNames?: string[];
+  excludedMemoryIds?: string[];
   presetMode?: "default" | "only_current" | "exclude_peers";
 }
 
@@ -820,6 +865,7 @@ export interface PersistedChatDraft {
   text: string;
   projectFiles: ProjectFileEntry[];
   skillNames: string[];
+  selectedMemoryIds?: string[];
   transientLocalFileNames: string[];
   replyTo?: ReplyQuote | null;
   overridePeerPolicy?: PeerReplyContextPolicy | null;
@@ -869,7 +915,9 @@ export interface PersistedWorkbenchState {
   deletedProjectTombstones?: Record<string, string>;
   deletedRequirementTombstones?: Record<string, string>;
   deletedMessageTombstones?: Record<string, string>;
+  deletedMemoryTombstones?: Record<string, string>;
   turnAdoptionsByChat?: Record<string, Record<string, TurnAdoptionRecord>>;
+  projectMemories?: ProjectMemoryItem[];
   engineProviders?: EngineProviderConfig[];
   bots: BotConfig[];
   group: DefaultGroupConfig;
@@ -913,6 +961,7 @@ export interface ProjectExportBundleV2 {
   exportStatus?: "complete" | "partial";
   exportIntegrity?: ExportIntegritySummary;
   project: ProjectItem;
+  projectMemories?: ProjectMemoryItem[];
   settings: ProjectExportSettings;
   topicCount: number;
   totalMessages: number;

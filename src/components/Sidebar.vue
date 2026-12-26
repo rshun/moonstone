@@ -654,6 +654,18 @@ function statusBadgeLabel(status: RequirementStatus): string {
               @click="
                 openProjectMenuId = null;
                 confirmingDeleteProjId = null;
+                store.openProjectMemoryModal(proj.id);
+              "
+            >
+              <span>🧠</span>
+              <span>{{ t("sidebar.projActionMemory") }}</span>
+            </button>
+            <button
+              type="button"
+              class="mf-proj-menu-item"
+              @click="
+                openProjectMenuId = null;
+                confirmingDeleteProjId = null;
                 openInScope(scope, 'new', proj);
               "
             >
@@ -976,6 +988,19 @@ function statusBadgeLabel(status: RequirementStatus): string {
             <span>{{ t("sidebar.menu.topicPeerPolicy") }}</span>
             <span class="mf-context-menu-state">
               {{ peerPolicyShortLabel(store.getEffectivePeerReplyPolicy(contextMenu.req.chatId)) }}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              store.openProjectMemoryModal(contextMenu.req.projectId);
+              closeContextMenu();
+            "
+          >
+            <span>🧠 {{ t("sidebar.projActionMemory") }}</span>
+            <span class="mf-context-menu-state">
+              {{ store.getMemoriesForProject(contextMenu.req.projectId).filter((m) => m.status === "active").length }}
             </span>
           </button>
           <button

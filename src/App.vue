@@ -21,6 +21,7 @@ import SettingsModal from "@/components/SettingsModal.vue";
 import PromptPresetModal, { type PresetModalTarget } from "@/components/PromptPresetModal.vue";
 import AppContextMenu from "@/components/AppContextMenu.vue";
 import MeetingReportModal from "@/components/MeetingReportModal.vue";
+import ProjectMemoryModal from "@/components/ProjectMemoryModal.vue";
 import JudgeModal from "@/components/JudgeModal.vue";
 import AiOnboardingModal from "@/components/AiOnboardingModal.vue";
 
@@ -340,6 +341,7 @@ onBeforeUnmount(() => {
       @close="presetModalTarget = null"
     />
     <MeetingReportModal />
+    <ProjectMemoryModal />
     <JudgeModal />
     <AiOnboardingModal />
     <ExternalSendConfirmModal />

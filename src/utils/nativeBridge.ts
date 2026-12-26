@@ -1389,7 +1389,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "1.2.5"): Promise<string> {
+export async function getAppVersionNative(fallback = "1.3.0"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -1401,7 +1401,7 @@ export async function getAppVersionNative(fallback = "1.2.5"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "1.2.5"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "1.3.0"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }
@@ -1831,6 +1831,7 @@ function sanitizeBaseUrlFallback(raw?: string): string {
 function buildScopeManifestFallback(includeUsageLedger: boolean): BackupScopeManifest {
   const included = [
     "projects_and_topics",
+    "project_memory",
     "groups_and_portable_models",
     "messages_reports_and_pins",
     "reply_versions_and_turn_adoptions",
@@ -1847,7 +1848,7 @@ function buildScopeManifestFallback(includeUsageLedger: boolean): BackupScopeMan
   if (!includeUsageLedger) excluded.push("usage_ledger_optional");
   return {
     included,
-    notApplicable: ["project_memory_v1_3", "workflows_v1_4"],
+    notApplicable: ["workflows_v1_4"],
     excluded,
   };
 }
@@ -2033,6 +2034,33 @@ function projectPortableWorkbenchFallback(rawJson: string | null): {
         updatedAt: r.updatedAt,
       };
     });
+
+  if (Array.isArray(parsed.projectMemories)) {
+    dst.projectMemories = parsed.projectMemories
+      .filter((m) => {
+        if (!m || typeof m !== "object") return false;
+        const mo = m as Record<string, unknown>;
+        return !mo.deletedAt && projectIds.has(String(mo.projectId || ""));
+      })
+      .map((rawMem) => {
+        const m = rawMem as Record<string, unknown>;
+        return {
+          id: m.id,
+          projectId: m.projectId,
+          category: m.category,
+          title: m.title,
+          content: m.content,
+          status: m.status,
+          injectionMode: m.injectionMode,
+          ...(Array.isArray(m.allowedBotIds) ? { allowedBotIds: [...m.allowedBotIds] } : {}),
+          supersedesId: m.supersedesId ?? null,
+          supersededById: m.supersededById ?? null,
+          source: m.source ? JSON.parse(JSON.stringify(m.source)) : null,
+          createdAt: m.createdAt,
+          updatedAt: m.updatedAt,
+        };
+      });
+  }
 
   return { sanitized: dst, validChatIds };
 }
@@ -2424,7 +2452,7 @@ export async function createWorkbenchBackupNative(
   const manifest: BackupManifestV1 = {
     formatVersion: "moonstone.backup.v1",
     minReaderVersion: "1.2.5",
-    appVersion: "1.2.5",
+    appVersion: "1.3.0",
     createdAt: new Date().toISOString(),
     backupStatus: degradedMessageCount > 0 ? "partial" : "complete",
     contentSha256,

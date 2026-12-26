@@ -7,6 +7,7 @@ import {
 } from "./apiChat.ts";
 import {
   buildContextPlan,
+  CONTEXT_BUDGET_PRESETS,
   estimateTextTokens,
   findActiveContextAnchor,
   HARD_REQUEST_BODY_BYTES,
@@ -14,6 +15,12 @@ import {
   type ContextBreakdown,
   type ContextCandidateTrace,
 } from "./contextPipeline.ts";
+import {
+  detectSupersededMemoriesInReport,
+  resolveProjectMemorySelection,
+  type ProjectMemorySelectionResult,
+  type SupersededReportConflict,
+} from "./projectMemory.ts";
 import { describeChannelPermission } from "./channelPermissions.ts";
 import type {
   ApiImageInput,
@@ -24,6 +31,7 @@ import type {
   MultiBotDispatchMode,
   PeerReplyContextPolicy,
   ProjectItem,
+  ProjectMemoryItem,
   ReasoningEffort,
   ReplyQuote,
   SkillSummary,
@@ -82,6 +90,7 @@ export interface SharedPreviewMaterials {
   readonly chatId: string;
   readonly isPrivate: boolean;
   readonly isTopicChat: boolean;
+  readonly projectId: string;
   readonly rawUserText: string;
   readonly rawUserDigest: string;
   readonly replyQuote?: Readonly<ReplyQuote>;
@@ -91,6 +100,10 @@ export interface SharedPreviewMaterials {
   readonly projectBackground: string;
   readonly projectBgEnabled: boolean;
   readonly projectBgDigest: string;
+  readonly projectMemories: readonly ProjectMemoryItem[];
+  readonly selectedMemoryIds: readonly string[];
+  readonly deletedMemoryTombstones: Readonly<Record<string, string>>;
+  readonly projectMemoriesDigest: string;
   readonly shareGroupContext: boolean;
   readonly peerPolicy: PeerReplyContextPolicy;
   readonly budgetPreset: ContextBudgetPreset;
@@ -134,6 +147,9 @@ export function createSharedPreviewMaterials(input: {
   rawUserText: string;
   replyQuote?: ReplyQuote;
   project?: ProjectItem | null;
+  projectMemories?: readonly ProjectMemoryItem[];
+  selectedMemoryIds?: readonly string[];
+  deletedMemoryTombstones?: Readonly<Record<string, string>>;
   projectBgEnabled: boolean;
   shareGroupContext: boolean;
   peerPolicy: PeerReplyContextPolicy;
@@ -201,11 +217,37 @@ export function createSharedPreviewMaterials(input: {
 
   const autoSkills = Object.freeze((input.autoIndexSkills ?? []).map((s) => Object.freeze({ ...s })));
   const frozenHistory = Object.freeze([...input.history]);
+  const projectId = input.project?.id?.trim() || "";
+  const frozenMemories = Object.freeze(
+    (input.projectMemories ?? [])
+      .filter((m) => m.projectId === projectId && !m.deletedAt)
+      .map((m) => Object.freeze({ ...m })),
+  );
+  const frozenSelectedMemoryIds = Object.freeze(
+    Array.from(new Set((input.selectedMemoryIds ?? []).filter(Boolean))),
+  );
+  const frozenDeletedMemTombstones = Object.freeze({ ...(input.deletedMemoryTombstones ?? {}) });
+  const projectMemoriesDigest = computeContentDigest(
+    [
+      frozenSelectedMemoryIds.join(","),
+      ...frozenMemories.map((m) =>
+        [
+          m.id,
+          m.status,
+          m.injectionMode,
+          m.updatedAt,
+          (m.allowedBotIds ?? []).join(","),
+          computeContentDigest(`${m.title}\n${m.content}`),
+        ].join("|"),
+      ),
+    ].join("\n"),
+  );
 
   return Object.freeze({
     chatId: input.chatId,
     isPrivate: input.isPrivate,
     isTopicChat: input.isTopicChat,
+    projectId,
     rawUserText: cleanText,
     rawUserDigest: computeContentDigest(cleanText),
     replyQuote: quoteClone,
@@ -215,6 +257,10 @@ export function createSharedPreviewMaterials(input: {
     projectBackground: bg,
     projectBgEnabled: input.projectBgEnabled,
     projectBgDigest: computeContentDigest(input.projectBgEnabled ? bg : ""),
+    projectMemories: frozenMemories,
+    selectedMemoryIds: frozenSelectedMemoryIds,
+    deletedMemoryTombstones: frozenDeletedMemTombstones,
+    projectMemoriesDigest,
     shareGroupContext: input.shareGroupContext,
     peerPolicy: input.peerPolicy,
     budgetPreset: input.budgetPreset,
@@ -263,16 +309,19 @@ export function buildDirectHostPromptPreview(params: {
   );
   const cleanDir = (boundWorkDir || "").trim();
   const isWritableBuild = isDirect(provider) && directMode === "build" && Boolean(cleanDir);
+  const isAcceptEditsOnly = provider === "antigravity" || provider === "grok";
   const providerLabel = directProviderLabel(provider);
 
   const dirNotice = cleanDir
     ? isWritableBuild
-      ? msgText("directHostDirBuild", cleanDir, providerLabel)
+      ? msgText("directHostDirBuild", cleanDir, providerLabel, readonlyGitHeadSummary || "")
       : msgText("directHostDirPlan", cleanDir, readonlyGitHeadSummary || "")
     : msgText("directHostDirUnlinked");
 
   const baseGuard = isWritableBuild
-    ? msgText("directHostGuardBuild", providerLabel)
+    ? isAcceptEditsOnly
+      ? msgText("directHostGuardBuildAcceptEdits", providerLabel)
+      : msgText("directHostGuardBuild", providerLabel)
     : msgText("directHostGuardPlan");
 
   const promptText = systemPrompt
@@ -298,6 +347,7 @@ export type PreviewSectionKind =
   | "skill_index"
   | "active_skill"
   | "project_bg"
+  | "project_memory"
   | "anchor_report"
   | "history_turn"
   | "pending_sequential"
@@ -316,10 +366,12 @@ export interface PreviewSourceItem {
   readonly estimatedTokens: number;
   readonly rawBytes: number;
   readonly snippet: string;
+  readonly dualSourceWithProjectBg?: boolean;
   /** On-demand lazy reader referencing SharedPreviewMaterials without duplicating large strings per Bot. */
   readonly getFullContent: () => string;
   readonly toggleTarget?:
     | { type: "project_bg" }
+    | { type: "memory"; memoryId: string }
     | { type: "anchor_report" }
     | { type: "reply_quote" }
     | { type: "message"; messageId: string }
@@ -381,6 +433,8 @@ export interface BotSendSnapshot {
   readonly byteMetrics: Readonly<BotByteMetrics>;
   readonly anchorStatus: AnchorResolutionStatus;
   readonly unverifiedReport?: Readonly<UnverifiedReportDisclosure>;
+  readonly memorySelection?: Readonly<ProjectMemorySelectionResult>;
+  readonly supersededReportConflicts?: ReadonlyArray<SupersededReportConflict>;
   readonly candidateTraces: readonly ContextCandidateTrace[];
   readonly sourceItems: readonly PreviewSourceItem[];
   readonly requiredRetainedLabels: readonly string[];
@@ -415,6 +469,7 @@ export function normalizeBotExclusions(raw?: TurnBotExclusionState): TurnBotExcl
       ? Array.from(new Set(raw.excludedAttachmentIds))
       : [],
     excludedSkillNames: raw?.excludedSkillNames ? Array.from(new Set(raw.excludedSkillNames)) : [],
+    excludedMemoryIds: raw?.excludedMemoryIds ? Array.from(new Set(raw.excludedMemoryIds)) : [],
     presetMode: raw?.presetMode ?? "default",
   };
 }
@@ -439,12 +494,17 @@ export function applyTurnExclusionPreset(
     const allHistoryIds = scoped
       .filter((m) => m.kind !== "context_divider" && m.id)
       .map((m) => m.id);
+    const explicitSelectedMemSet = new Set(shared.selectedMemoryIds);
+    const autoAlwaysMemoryIds = shared.projectMemories
+      .filter((m) => m.injectionMode === "always" && !explicitSelectedMemSet.has(m.id))
+      .map((m) => m.id);
     return normalizeBotExclusions({
       ...current,
       excludeProjectBg: true,
       excludeAnchorReport: true,
       confirmedRetainReportIds: [],
       excludedMessageIds: allHistoryIds,
+      excludedMemoryIds: autoAlwaysMemoryIds,
       presetMode: "only_current",
     });
   }
@@ -584,6 +644,7 @@ export function buildBotSendSnapshot(
     const emptyBreakdown: ContextBreakdown = {
       systemTokens: 0,
       projectBgTokens: 0,
+      projectMemoryTokens: 0,
       anchorSummaryTokens: 0,
       historyTokens: 0,
       currentInputTokens: estTokens,
@@ -639,10 +700,63 @@ export function buildBotSendSnapshot(
     });
   }
 
+  // Resolve MEM-01..03 Project Memory injection, R-03 exact-duplicate dedup, and R-12 superseded report conflicts
+  const excludedMemSet = new Set(exclusions.excludedMemoryIds ?? []);
+  const presetBudgetMax = CONTEXT_BUDGET_PRESETS[shared.budgetPreset || "standard"].maxTokens;
+  const reservedBaseTokens =
+    estimateTextTokens(combinedSystemPrompt) +
+    (effectiveProjectBg ? estimateTextTokens(msgText("projectBackground", effectiveProjectBg)) : 0) +
+    estimateTextTokens(combinedDraftUserText) +
+    12;
+  const availableMemoryBudgetTokens = Number.isFinite(presetBudgetMax)
+    ? Math.max(0, presetBudgetMax - reservedBaseTokens)
+    : Number.POSITIVE_INFINITY;
+
+  const memorySelection = resolveProjectMemorySelection({
+    items: shared.projectMemories,
+    projectId: shared.projectId,
+    botId: bot.id,
+    isPrivate: shared.isPrivate,
+    isTopicChat: shared.isTopicChat,
+    shareGroupContext: shared.shareGroupContext,
+    explicitMemoryIds: shared.selectedMemoryIds,
+    tempExcludedMemoryIds: excludedMemSet,
+    includeProjectBg: includeProjBg,
+    projectBackground: shared.projectBackground,
+    availableBudgetTokens: availableMemoryBudgetTokens,
+    deletedTombstones: shared.deletedMemoryTombstones,
+  });
+
+  const scopedForAnchorPre = shared.history.filter(
+    (m) => m.chatId === shared.chatId && !m.deletedAt,
+  );
+  const { anchorMessage: preAnchorMsg } = findActiveContextAnchor(scopedForAnchorPre);
+  const anchorSupersededConflicts = detectSupersededMemoriesInReport(
+    preAnchorMsg,
+    shared.projectMemories,
+    shared.projectId,
+  );
+  const quotedTargetMsg = effectiveQuote?.messageId
+    ? scopedForAnchorPre.find((m) => m.id === effectiveQuote.messageId)
+    : undefined;
+  const quotedSupersededConflicts = detectSupersededMemoriesInReport(
+    quotedTargetMsg,
+    shared.projectMemories,
+    shared.projectId,
+  );
+  const allSupersededConflicts = [
+    ...anchorSupersededConflicts,
+    ...quotedSupersededConflicts.filter(
+      (qc) => !anchorSupersededConflicts.some((ac) => ac.superseded.id === qc.superseded.id),
+    ),
+  ];
+
   // HTTP API or Direct CLI channel snapshot
   const plan = buildContextPlan(shared.history, bot.id, shared.chatId, {
     systemPrompt: combinedSystemPrompt || undefined,
     projectBackground: effectiveProjectBg || undefined,
+    projectMemorySection: memorySelection.formattedSection || undefined,
+    anchorHasSupersededMemoryConflict: anchorSupersededConflicts.length > 0,
     latestImages: includedImages.length > 0 ? includedImages : undefined,
     shareGroupContext: shared.shareGroupContext,
     isPrivate: shared.isPrivate,
@@ -664,7 +778,7 @@ export function buildBotSendSnapshot(
   const isDirectCli = isDirect(bot.api.provider);
   const directMode: "plan" | "build" = bot.api.directMode === "build" ? "build" : "plan";
   const pinnedGitSummary =
-    isDirectCli && directMode === "plan" && shared.projectWorkDir
+    isDirectCli && shared.projectWorkDir
       ? shared.readonlyGitHeadSummary
       : null;
 
@@ -778,6 +892,7 @@ export function buildBotSendSnapshot(
   }
 
   if (shared.projectBgEnabled && shared.projectBackground) {
+    const hasExactMemDup = memorySelection.entries.some((e) => e.dualSourceWithProjectBg);
     sourceItems.push({
       id: "project_bg",
       kind: "project_bg",
@@ -789,8 +904,32 @@ export function buildBotSendSnapshot(
       estimatedTokens: estimateTextTokens(shared.projectBackground),
       rawBytes: utf8Bytes(shared.projectBackground),
       snippet: makeSnippet(shared.projectBackground),
+      dualSourceWithProjectBg: hasExactMemDup,
       getFullContent: () => shared.projectBackground,
       toggleTarget: { type: "project_bg" },
+    });
+  }
+
+  for (const memEntry of memorySelection.entries) {
+    const memInc =
+      memEntry.status === "included_explicit" || memEntry.status === "included_always";
+    if (memEntry.isExplicit && memInc) {
+      requiredRetainedLabels.push(`Memory: ${memEntry.item.title}`);
+    }
+    sourceItems.push({
+      id: `mem:${memEntry.item.id}`,
+      kind: "project_memory",
+      label: memEntry.item.title,
+      required: false,
+      canToggle: memEntry.status !== "trimmed_budget_tokens",
+      included: memInc,
+      statusTag: memEntry.status,
+      estimatedTokens: memEntry.estimatedTokens,
+      rawBytes: utf8Bytes(memEntry.formattedLine),
+      snippet: makeSnippet(memEntry.item.content),
+      dualSourceWithProjectBg: memEntry.dualSourceWithProjectBg,
+      getFullContent: () => memEntry.formattedLine,
+      toggleTarget: { type: "memory", memoryId: memEntry.item.id },
     });
   }
 
@@ -995,6 +1134,8 @@ export function buildBotSendSnapshot(
     }),
     anchorStatus: plan.anchorStatus || "none",
     unverifiedReport: unverifiedDisclosure,
+    memorySelection: Object.freeze(memorySelection),
+    supersededReportConflicts: Object.freeze(allSupersededConflicts),
     candidateTraces: Object.freeze([...(plan.candidateTraces ?? [])]),
     sourceItems: Object.freeze(sourceItems),
     requiredRetainedLabels: Object.freeze(requiredRetainedLabels),
@@ -1041,6 +1182,7 @@ export type SnapshotDriftReason =
   | "attachment_changed"
   | "project_file_changed"
   | "skill_changed"
+  | "memory_changed"
   | "git_summary_changed"
   | "target_or_config_changed"
   | "payload_changed";
@@ -1068,6 +1210,8 @@ export function verifySnapshotBundleFreshness(
   const staleBots: StaleBotDriftDetail[] = [];
 
   const historyChanged = approved.shared.historyDigest !== live.shared.historyDigest;
+  const memoryChanged =
+    approved.shared.projectMemoriesDigest !== live.shared.projectMemoriesDigest;
   const gitSummaryChanged =
     approved.shared.readonlyGitHeadDigest !== live.shared.readonlyGitHeadDigest;
 
@@ -1095,6 +1239,9 @@ export function verifySnapshotBundleFreshness(
     const reasons: SnapshotDriftReason[] = [];
     if (historyChanged) {
       reasons.push("history_changed");
+    }
+    if (memoryChanged && prevSnap.approvalFingerprint !== nextSnap.approvalFingerprint) {
+      reasons.push("memory_changed");
     }
 
     // Check included attachments & project files for this Bot

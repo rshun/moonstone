@@ -1,4 +1,5 @@
 import { msgText } from "../i18n/messages.ts";
+import { mergeProjectMemoriesForSync } from "./projectMemory.ts";
 import { mergeReplyVersionsUnion, mergeTurnAdoptionRecord } from "./replyVersions.ts";
 import type {
   BotConfig,
@@ -6,6 +7,7 @@ import type {
   LocalProjectPathBinding,
   PeerReplyContextPolicy,
   ProjectItem,
+  ProjectMemoryItem,
   QuarantinedSyncEvent,
   RequirementItem,
   SyncConfig,
@@ -1149,6 +1151,8 @@ export function buildSyncStateSnapshot(input: {
   peerReplyPolicyByChat?: Record<string, PeerReplyContextPolicy>;
   promptPresets?: SystemPromptPreset[];
   turnAdoptionsByChat?: Record<string, Record<string, TurnAdoptionRecord>>;
+  projectMemories?: ProjectMemoryItem[];
+  deletedProjectMemories?: Record<string, string>;
 }): SyncDeviceState {
   const sanitizedProjects: ProjectItem[] = input.projects.map((p) => {
     const repoHint = inferRepoHintFromWorkDir(p.workDir, p.repoHint);
@@ -1177,6 +1181,12 @@ export function buildSyncStateSnapshot(input: {
     promptPresets: input.promptPresets ? input.promptPresets.map((p) => ({ ...p })) : [],
     ...(input.turnAdoptionsByChat
       ? { turnAdoptionsByChat: JSON.parse(JSON.stringify(input.turnAdoptionsByChat)) }
+      : {}),
+    ...(input.projectMemories
+      ? { projectMemories: input.projectMemories.map((m) => ({ ...m })) }
+      : {}),
+    ...(input.deletedProjectMemories
+      ? { deletedProjectMemories: { ...input.deletedProjectMemories } }
       : {}),
   };
 }
@@ -1218,9 +1228,11 @@ function isoNewerOrEqual(a?: string | null, b?: string | null): boolean {
 export interface MergedSyncStateResult {
   projects: ProjectItem[];
   requirements: RequirementItem[];
+  projectMemories: ProjectMemoryItem[];
   localProjectPaths: Record<string, LocalProjectPathBinding>;
   deletedProjects: Record<string, string>;
   deletedRequirements: Record<string, string>;
+  deletedProjectMemories: Record<string, string>;
   chatSystemPrompts: Record<string, string>;
   includeProjectBgByChat: Record<string, boolean>;
   shareGroupContextByChat: Record<string, boolean>;
@@ -1231,9 +1243,11 @@ export interface MergedSyncStateResult {
 export function mergeSyncStates(input: {
   localProjects: ProjectItem[];
   localRequirements: RequirementItem[];
+  localProjectMemories?: ProjectMemoryItem[];
   localProjectPaths: Record<string, LocalProjectPathBinding>;
   deletedProjects: Record<string, string>;
   deletedRequirements: Record<string, string>;
+  deletedProjectMemories?: Record<string, string>;
   chatSystemPrompts: Record<string, string>;
   includeProjectBgByChat: Record<string, boolean>;
   shareGroupContextByChat: Record<string, boolean>;
@@ -1378,12 +1392,24 @@ export function mergeSyncStates(input: {
     }
   }
 
+  const mergedMemories = mergeProjectMemoriesForSync({
+    localMemories: input.localProjectMemories ?? [],
+    localDeletedMemories: input.deletedProjectMemories ?? {},
+    remoteStates: input.remoteStates,
+    deletedProjects: nextDeletedProj,
+  });
+  if (mergedMemories.changed) {
+    changed = true;
+  }
+
   return {
     projects: Array.from(projectMap.values()),
     requirements: Array.from(reqMap.values()),
+    projectMemories: mergedMemories.memories,
     localProjectPaths: nextLocalPaths,
     deletedProjects: nextDeletedProj,
     deletedRequirements: nextDeletedReq,
+    deletedProjectMemories: mergedMemories.deletedMemories,
     chatSystemPrompts: nextPrompts,
     includeProjectBgByChat: nextIncludeBg,
     shareGroupContextByChat: nextShareCtx,

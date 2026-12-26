@@ -47,6 +47,7 @@ export interface DraftComposerContextInput {
 export interface ContextBreakdown {
   systemTokens: number;
   projectBgTokens: number;
+  projectMemoryTokens: number;
   anchorSummaryTokens: number;
   historyTokens: number;
   currentInputTokens: number;
@@ -71,6 +72,7 @@ export type AnchorResolutionStatus =
   | "excluded_manual"
   | "excluded_tainted_source"
   | "blocked_unverified_report"
+  | "blocked_superseded_conflict"
   | "retained_unverified_report";
 
 export type CandidateInclusionStatus =
@@ -354,6 +356,8 @@ export function buildContextPlan(
   opts?: {
     systemPrompt?: string;
     projectBackground?: string;
+    projectMemorySection?: string;
+    anchorHasSupersededMemoryConflict?: boolean;
     latestImages?: ApiImageInput[];
     shareGroupContext?: boolean;
     isPrivate?: boolean;
@@ -443,15 +447,25 @@ export function buildContextPlan(
       if (tainted) {
         anchorStatus = "excluded_tainted_source";
         anchorSummary = "";
+      } else if (opts?.anchorHasSupersededMemoryConflict) {
+        unverifiedReportMessage = anchorMessage;
+        if (confirmedRetainSet.has(anchorMessage.id)) {
+          anchorStatus = "retained_unverified_report";
+        } else {
+          anchorStatus = "blocked_superseded_conflict";
+          anchorSummary = "";
+        }
       } else {
         anchorStatus = "included";
       }
-    } else if (excludedIdsUpToAnchor.size > 0) {
+    } else if (excludedIdsUpToAnchor.size > 0 || opts?.anchorHasSupersededMemoryConflict) {
       unverifiedReportMessage = anchorMessage;
       if (confirmedRetainSet.has(anchorMessage.id)) {
         anchorStatus = "retained_unverified_report";
       } else {
-        anchorStatus = "blocked_unverified_report";
+        anchorStatus = opts?.anchorHasSupersededMemoryConflict
+          ? "blocked_superseded_conflict"
+          : "blocked_unverified_report";
         anchorSummary = "";
       }
     } else {
@@ -562,9 +576,11 @@ export function buildContextPlan(
 
   const cleanSysPrompt = opts?.systemPrompt?.trim() || "";
   const cleanProjectBg = opts?.projectBackground?.trim() || "";
+  const cleanProjectMem = opts?.projectMemorySection?.trim() || "";
   const combinedSystemContent = [
     cleanSysPrompt,
     cleanProjectBg ? msgText("projectBackground", cleanProjectBg) : "",
+    cleanProjectMem,
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -573,6 +589,7 @@ export function buildContextPlan(
   const projectBgTokens = cleanProjectBg
     ? estimateTextTokens(msgText("projectBackground", cleanProjectBg))
     : 0;
+  const projectMemoryTokens = cleanProjectMem ? estimateTextTokens(cleanProjectMem) : 0;
 
   if (cutoffMissing || cutoffTargetMismatch) {
     const budgetTokens = presetSpec.maxTokens;
@@ -585,6 +602,7 @@ export function buildContextPlan(
       breakdown: {
         systemTokens,
         projectBgTokens,
+        projectMemoryTokens,
         anchorSummaryTokens: 0,
         historyTokens: 0,
         currentInputTokens: 0,
@@ -650,7 +668,7 @@ export function buildContextPlan(
     turns.push(finalUserTurn);
     const bytes = hasImages ? 0 : utf8ByteLength(JSON.stringify(turns));
     const currentInputTokens = estimateTextTokens(userContent) + 4;
-    const totalTokens = systemTokens + projectBgTokens + currentInputTokens;
+    const totalTokens = systemTokens + projectBgTokens + projectMemoryTokens + currentInputTokens;
     const budgetTokens = presetSpec.maxTokens;
     const overHardLimit = !hasImages && bytes > HARD_REQUEST_BODY_BYTES;
     return {
@@ -671,6 +689,7 @@ export function buildContextPlan(
       breakdown: {
         systemTokens,
         projectBgTokens,
+        projectMemoryTokens,
         anchorSummaryTokens: 0,
         historyTokens: 0,
         currentInputTokens,
@@ -812,7 +831,7 @@ export function buildContextPlan(
     : "";
   const anchorSummaryTokens = anchorTurnText ? estimateTextTokens(anchorTurnText) + 4 : 0;
 
-  const fixedTokensBase = systemTokens + projectBgTokens + anchorSummaryTokens;
+  const fixedTokensBase = systemTokens + projectBgTokens + projectMemoryTokens + anchorSummaryTokens;
   const fixedJsonOverhead = utf8ByteLength(
     JSON.stringify([
       ...(combinedSystemContent ? [{ role: "system", content: combinedSystemContent }] : []),
@@ -958,7 +977,12 @@ export function buildContextPlan(
 
   const estimatedBytes = hasImages ? 0 : utf8ByteLength(JSON.stringify(mergedTurns));
   const totalTokens =
-    systemTokens + projectBgTokens + anchorSummaryTokens + historyTokens + currentInputTokens;
+    systemTokens +
+    projectBgTokens +
+    projectMemoryTokens +
+    anchorSummaryTokens +
+    historyTokens +
+    currentInputTokens;
   const budgetTokens = presetSpec.maxTokens;
   const usageRatio = Number.isFinite(budgetTokens)
     ? totalTokens / budgetTokens
@@ -983,6 +1007,7 @@ export function buildContextPlan(
     breakdown: {
       systemTokens,
       projectBgTokens,
+      projectMemoryTokens,
       anchorSummaryTokens,
       historyTokens,
       currentInputTokens,
