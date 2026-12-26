@@ -1053,3 +1053,153 @@ export interface McpProbeResult {
   latencyMs: number;
   error?: string | null;
 }
+
+// SAFE-01: Manual Backup, Storage Capacity Footprint & Isolated Restored Copies
+export interface PhysicalStorageFiles {
+  dbMainBytes: number | null;
+  dbWalBytes: number | null;
+  dbShmBytes: number | null;
+  dbTotalBytes: number | null;
+  usageLedgerBytes: number | null;
+  restoredCopiesBytes: number | null;
+  restoredCopiesCount: number;
+  totalPhysicalBytes: number | null;
+}
+
+export interface LogicalStorageBreakdown {
+  workbenchConfigBytes: number;
+  chatMessagesBytes: number;
+  replyVersionsBytes: number;
+  attachmentsBytes: number;
+  gitSummariesBytes: number;
+  syncJournalBytes: number;
+  totalLogicalBytes: number;
+  projectCount: number;
+  topicCount: number;
+  messageCount: number;
+  versionCount: number;
+  attachmentCount: number;
+  inlineAttachmentCount: number;
+  metadataOnlyAttachmentCount: number;
+  reportCount: number;
+  pinnedCount: number;
+  syncPendingOpCount: number;
+}
+
+export interface StorageFootprintSummary {
+  isIsolatedCopy: boolean;
+  activeCopyId: string | null;
+  physical: PhysicalStorageFiles;
+  logical: LogicalStorageBreakdown;
+  inspectedAt: string;
+}
+
+export interface BackupScopeManifest {
+  included: string[];
+  notApplicable: string[];
+  excluded: string[];
+}
+
+export interface BackupAttachmentStats {
+  totalCount: number;
+  inlineDataCount: number;
+  metadataOnlyCount: number;
+  strippedExternalUrlCount: number;
+}
+
+export interface BackupManifestV1 {
+  formatVersion: string;
+  minReaderVersion: string;
+  appVersion: string;
+  createdAt: string;
+  backupStatus: "complete" | "partial" | string;
+  contentSha256: string;
+  includesUsageLedger: boolean;
+  projectCount: number;
+  groupCount: number;
+  topicCount: number;
+  messageCount: number;
+  replyVersionCount: number;
+  reportCount: number;
+  pinnedCount: number;
+  modelCount: number;
+  degradedMessageCount: number;
+  usageLedgerRecordCount: number;
+  attachments: BackupAttachmentStats;
+  scope: BackupScopeManifest;
+}
+
+export interface BackupCreateResult {
+  filePath: string;
+  fileSizeBytes: number;
+  manifest: BackupManifestV1;
+}
+
+export interface BackupDiffMetric {
+  current: number;
+  backup: number;
+  delta: number;
+  commonCount?: number;
+  onlyInBackupCount?: number;
+  onlyInCurrentCount?: number;
+}
+
+export interface BackupWorkspaceDiff {
+  projects: BackupDiffMetric;
+  topics: BackupDiffMetric;
+  messages: BackupDiffMetric;
+  replyVersions: BackupDiffMetric;
+  reports: BackupDiffMetric;
+  pinnedMessages: BackupDiffMetric;
+  models: BackupDiffMetric;
+}
+
+export interface BackupInspectionResult {
+  filePath: string;
+  fileName: string;
+  fileSizeBytes: number;
+  canRestore: boolean;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  sqliteQuickCheckOk: boolean;
+  formatCompatible: boolean;
+  checksumVerified: boolean;
+  brokenLinkCount: number;
+  brokenLinks: string[];
+  manifest: BackupManifestV1 | null;
+  diff: BackupWorkspaceDiff | null;
+}
+
+export interface RestoredCopySummary {
+  copyId: string;
+  label: string;
+  sourceBackupFileName: string;
+  sourceBackupCreatedAt: string;
+  restoredAt: string;
+  backupStatus: "complete" | "partial" | string;
+  projectCount: number;
+  topicCount: number;
+  messageCount: number;
+  includesUsageLedger: boolean;
+  contentSha256: string;
+  diskBytes: number;
+}
+
+export interface ActiveWorkspaceCopyInfo {
+  isIsolatedCopy: boolean;
+  copy: RestoredCopySummary | null;
+}
+
+export interface SyncRebindConflictSummary {
+  targetSyncDir: string;
+  pendingPatch: Partial<SyncConfig>;
+  isIsolatedCopy: boolean;
+  localProjectCount: number;
+  localTopicCount: number;
+  remoteDeviceCount: number;
+  remoteProjectCount: number;
+  remoteTopicCount: number;
+  remoteOpCount: number;
+  e2eeRequired?: boolean;
+  hasUnreadableRemote?: boolean;
+}

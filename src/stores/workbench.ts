@@ -160,6 +160,7 @@ import {
 } from "@/utils/nativeBridge";
 import type {
   ActiveChatTarget,
+  ActiveWorkspaceCopyInfo,
   AgentsMdBundle,
   ActiveProgress,
   ApiImageInput,
@@ -167,6 +168,8 @@ import type {
   AppUpdateCheckInfo,
   AppUpdateProgressPayload,
   AttachmentMeta,
+  BackupCreateResult,
+  BackupInspectionResult,
   BotConfig,
   BuildDiffSummary,
   BotRuntimeState,
@@ -204,10 +207,13 @@ import type {
   ReplyVersion,
   RequirementItem,
   RequirementStatus,
+  RestoredCopySummary,
   SkillSummary,
+  StorageFootprintSummary,
   SyncConfig,
   SyncDeviceState,
   SyncOpRecord,
+  SyncRebindConflictSummary,
   SyncStreamPosition,
   ThemeMode,
   TurnAdoptionRecord,
@@ -226,6 +232,7 @@ import {
   captureConsistentExportTopics,
   captureGitExecutionSnapshotNative,
   checkAppUpdateNative,
+  createWorkbenchBackupNative,
   defaultExtensionsConfig,
   deletePersistedMessagesByIds,
   deletePersistedMessagesForChat,
@@ -236,6 +243,7 @@ import {
   ensureNativeNotificationPermission,
   exportJsonDocument,
   exportMarkdownDocument,
+  getActiveWorkspaceCopyNative,
   getAppVersionNative,
   getExtensionsConfigNative,
   getGitBranchNative,
@@ -245,8 +253,11 @@ import {
   getReadonlyGitHeadSummaryNative,
   getWindowZoomMetrics,
   hasSyncPassphraseNative,
+  inspectStorageFootprintNative,
+  inspectWorkbenchBackupNative,
   isTauriRuntime,
   listMcpServersNative,
+  listRestoredCopiesNative,
   listSkillsNative,
   listenWindowMetricsChanged,
   loadChatOutline,
@@ -263,6 +274,8 @@ import {
   openProjectFileNative,
   persistMessage,
   pickAndReadJsonDocument,
+  pickBackupOpenPathNative,
+  pickBackupSavePathNative,
   pickLocalDirectory,
   probeMcpServerNative,
   queryChatMessagesPage,
@@ -270,6 +283,7 @@ import {
   readProjectFileNative,
   readSkillNative,
   releaseProjectWriteLock,
+  restoreWorkbenchBackupToCopyNative,
   saveExtensionsConfigNative,
   saveSyncPassphraseNative,
   saveWorkbenchState,
@@ -279,6 +293,7 @@ import {
   setGlobalShortcutNative,
   setWebviewZoomNative,
   setWindowTitleNative,
+  switchActiveWorkspaceCopyNative,
   syncAppendDeviceOpsNative,
   syncMatchLocalReposNative,
   syncPullRemoteChangesNative,
@@ -459,7 +474,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.2.4");
+  const appVersion = ref<string>("1.2.5");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -535,6 +550,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const syncStatus = ref<"idle" | "syncing" | "synced" | "warning" | "error">("idle");
   const syncStatusMessage = ref<string>("");
   const syncHasPassphrase = ref<boolean>(false);
+  const pendingSyncRebindConflict = ref<SyncRebindConflictSummary | null>(null);
+  const activeWorkspaceCopy = ref<RestoredCopySummary | null>(null);
+  const restoredCopies = ref<RestoredCopySummary[]>([]);
+  const storageFootprint = ref<StorageFootprintSummary | null>(null);
+  const loadingStorageFootprint = ref<boolean>(false);
   const syncOutboxes = new Map<string, SyncOpRecord[]>();
   // Only pre-journal operations depend on the workbench snapshot for recovery.
   const legacyOutboxes = new Map<string, SyncOpRecord[]>();
@@ -663,6 +683,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   function showToast(msg: string, durationMs = 3200): void {
     toastMessage.value = msg;
+    if (typeof window === "undefined") return;
     if (toastTimer !== null) window.clearTimeout(toastTimer);
     toastTimer = window.setTimeout(() => {
       toastMessage.value = null;
@@ -1377,50 +1398,67 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         void saveState();
       }
     };
-    window.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") {
+    if (typeof window !== "undefined") {
+      window.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") {
+          clearActiveUnreadIfVisible();
+          void syncAllConnections();
+          if (syncConfig.value.enabled && Date.now() - lastSyncPullAt > 10_000) {
+            void syncNow("auto");
+          }
+        }
+      });
+      window.addEventListener("focus", () => {
         clearActiveUnreadIfVisible();
-        void syncAllConnections();
         if (syncConfig.value.enabled && Date.now() - lastSyncPullAt > 10_000) {
           void syncNow("auto");
         }
-      }
-    });
-    window.addEventListener("focus", () => {
-      clearActiveUnreadIfVisible();
-      if (syncConfig.value.enabled && Date.now() - lastSyncPullAt > 10_000) {
-        void syncNow("auto");
-      }
-    });
-    window.addEventListener("online", () => {
-      void syncAllConnections();
-    });
+      });
+      window.addEventListener("online", () => {
+        void syncAllConnections();
+      });
+    }
+
+    void getActiveWorkspaceCopyNative()
+      .then((info) => {
+        activeWorkspaceCopy.value = info.isIsolatedCopy ? info.copy : null;
+      })
+      .catch(() => {});
+    void listRestoredCopiesNative()
+      .then((list) => {
+        restoredCopies.value = list;
+      })
+      .catch(() => {});
 
     // Resolve runtime app version & schedule silent startup + periodic update checks (if enabled)
     void refreshExtensions(activeProject.value?.workDir);
     if (syncConfig.value.enabled) {
       void refreshSyncPassphraseStatus();
-      window.setTimeout(() => void syncNow("boot"), 1500);
+      if (typeof window !== "undefined") {
+        window.setTimeout(() => void syncNow("boot"), 1500);
+      }
     } else {
       void refreshSyncPassphraseStatus();
     }
     rescheduleSyncPollTimer();
-    void getAppVersionNative("1.2.4").then((ver) => {
+    void getAppVersionNative("1.2.5").then((ver) => {
       if (ver) appVersion.value = ver;
     });
-    window.setTimeout(() => {
-      if (autoCheckUpdates.value) {
-        void checkAppUpdate({ silent: true });
-      }
-    }, 2500);
-    window.setInterval(
-      () => {
+    if (typeof window !== "undefined") {
+      window.setTimeout(() => {
         if (autoCheckUpdates.value) {
           void checkAppUpdate({ silent: true });
         }
-      },
-      6 * 60 * 60 * 1000,
-    );
+      }, 2500);
+      window.setInterval(
+        () => {
+          if (autoCheckUpdates.value) {
+            void checkAppUpdate({ silent: true });
+          }
+        },
+        6 * 60 * 60 * 1000,
+      );
+    }
   }
 
   async function checkApiBot(bot: BotConfig): Promise<void> {
@@ -7599,6 +7637,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   function scheduleSyncPush(): void {
+    if (typeof window === "undefined") return;
     if (!syncConfig.value.enabled || !syncConfig.value.syncDir.trim()) return;
     if (syncPushTimer !== null) window.clearTimeout(syncPushTimer);
     syncPushTimer = window.setTimeout(() => {
@@ -7629,10 +7668,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   function rescheduleSyncPollTimer(): void {
+    if (typeof window === "undefined") return;
     if (syncPollTimer !== null) {
       window.clearInterval(syncPollTimer);
       syncPollTimer = null;
     }
+    if (activeWorkspaceCopy.value && !syncConfig.value.enabled) return;
     if (!syncConfig.value.enabled || !syncConfig.value.syncDir.trim()) return;
     const rawMins = syncConfig.value.syncIntervalMinutes;
     const mins =
@@ -7646,7 +7687,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }, mins * 60 * 1000);
   }
 
-  async function configureSync(patch: Partial<SyncConfig>): Promise<void> {
+  async function configureSync(
+    patch: Partial<SyncConfig>,
+    opts?: { confirmRebindConflict?: boolean },
+  ): Promise<boolean> {
     const cleanPatch: Partial<SyncConfig> = { ...patch };
     if ("syncIntervalMinutes" in cleanPatch) {
       const raw = cleanPatch.syncIntervalMinutes;
@@ -7656,6 +7700,71 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           : undefined;
     }
     const { next, spaceChanged, securityChanged } = resolveSyncConfigUpdate(syncConfig.value, cleanPatch);
+    const targetDir = normalizeCloudSyncDir(next.syncDir || "");
+    const isBindingOrEnabling =
+      Boolean(targetDir) &&
+      (Boolean(activeWorkspaceCopy.value) ||
+        spaceChanged ||
+        (!syncConfig.value.enabled && next.enabled));
+    const hasLocalEntities =
+      Boolean(activeWorkspaceCopy.value) ||
+      projects.value.some((p) => !p.deletedAt) ||
+      requirements.value.some((r) => !r.deletedAt);
+
+    // R-11: Before binding/enabling Cloud Sync onto a folder that already holds remote sync history,
+    // require explicit user conflict confirmation so a restored copy or local workspace never silently overwrites newer remote data.
+    if (!opts?.confirmRebindConflict && isBindingOrEnabling && hasLocalEntities) {
+      try {
+        const probe = await syncPullRemoteChangesNative(
+          targetDir,
+          next.deviceId || "rebind_conflict_probe",
+          {},
+        );
+        const remoteOpCount = probe.remoteOpEntries?.length ?? probe.remoteOps.length;
+        const hasRemoteData =
+          probe.ready &&
+          (probe.peerStates.length > 0 ||
+            remoteOpCount > 0 ||
+            Boolean(probe.e2eeRequired) ||
+            Boolean(probe.hasUnreadableRemote));
+        if (hasRemoteData) {
+          const remoteProjIds = new Set<string>();
+          const remoteTopicIds = new Set<string>();
+          for (const peer of probe.peerStates) {
+            try {
+              const parsed = JSON.parse(peer.payload) as Partial<SyncDeviceState>;
+              for (const p of parsed.projects || []) {
+                if (p?.id && !p.deletedAt) remoteProjIds.add(p.id);
+              }
+              for (const r of parsed.requirements || []) {
+                if (r?.id && !r.deletedAt) remoteTopicIds.add(r.id);
+              }
+            } catch {
+              // Encrypted or unreadable peer state
+            }
+          }
+          pendingSyncRebindConflict.value = {
+            targetSyncDir: targetDir,
+            pendingPatch: cleanPatch,
+            isIsolatedCopy: Boolean(activeWorkspaceCopy.value),
+            localProjectCount: projects.value.filter((p) => !p.deletedAt).length,
+            localTopicCount: requirements.value.filter((r) => !r.deletedAt).length,
+            remoteDeviceCount: Math.max(probe.peerStates.length, probe.e2eeRequired ? 1 : 0),
+            remoteProjectCount: remoteProjIds.size,
+            remoteTopicCount: remoteTopicIds.size,
+            remoteOpCount,
+            e2eeRequired: probe.e2eeRequired,
+            hasUnreadableRemote: probe.hasUnreadableRemote,
+          };
+          showToast(msgText("syncRebindConflictBlockedToast"));
+          return false;
+        }
+      } catch {
+        // Proceed when sync folder does not exist yet
+      }
+    }
+
+    pendingSyncRebindConflict.value = null;
     const enabledTurnedOff = cleanPatch.enabled === false && syncConfig.value.enabled;
     if (spaceChanged || securityChanged || enabledTurnedOff || cleanPatch.watermarks !== undefined) {
       syncConfigEpoch += 1;
@@ -7672,6 +7781,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       syncStatus.value = "idle";
       syncStatusMessage.value = "";
     }
+    return true;
+  }
+
+  async function confirmSyncRebindConflict(): Promise<boolean> {
+    const pending = pendingSyncRebindConflict.value;
+    if (!pending) return false;
+    pendingSyncRebindConflict.value = null;
+    return configureSync(pending.pendingPatch, { confirmRebindConflict: true });
+  }
+
+  function cancelSyncRebindConflict(): void {
+    pendingSyncRebindConflict.value = null;
   }
 
   async function setSyncPassphrase(passphrase: string): Promise<void> {
@@ -8215,7 +8336,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     delete topicModelOverrides[req.chatId];
     delete topicReasoningOverrides[req.chatId];
     delete chatDraftsByChat[req.chatId];
-    writeEmergencyDraftsMirror(chatDraftsByChat);
+    if (!activeWorkspaceCopy.value) writeEmergencyDraftsMirror(chatDraftsByChat);
     writeLockCoordinator.discardRequirementState(req.projectId, req.id, req.chatId);
     if (projectLocks[req.projectId]?.requirement_id === req.id) {
       await releaseProjectWriteLock(req.projectId, req.id);
@@ -8731,7 +8852,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (!normalized) {
       if (cid in chatDraftsByChat) {
         delete chatDraftsByChat[cid];
-        writeEmergencyDraftsMirror(chatDraftsByChat);
+        if (!activeWorkspaceCopy.value) writeEmergencyDraftsMirror(chatDraftsByChat);
         if (immediateFlush) {
           void saveState();
         } else {
@@ -8741,7 +8862,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       return;
     }
     chatDraftsByChat[cid] = normalized;
-    writeEmergencyDraftsMirror(chatDraftsByChat);
+    if (!activeWorkspaceCopy.value) writeEmergencyDraftsMirror(chatDraftsByChat);
     if (immediateFlush) {
       if (draftSaveTimer !== null) {
         clearTimeout(draftSaveTimer);
@@ -8757,7 +8878,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const cid = (chatId || "").trim();
     if (!cid || !(cid in chatDraftsByChat)) return;
     delete chatDraftsByChat[cid];
-    writeEmergencyDraftsMirror(chatDraftsByChat);
+    if (!activeWorkspaceCopy.value) writeEmergencyDraftsMirror(chatDraftsByChat);
     if (immediateFlush) {
       if (draftSaveTimer !== null) {
         clearTimeout(draftSaveTimer);
@@ -8824,6 +8945,307 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     return validated;
+  }
+
+  // ============================================================================
+  // SAFE-01: Manual Backup, Storage Footprint & Isolated Restored Copy Switching
+  // ============================================================================
+
+  async function refreshStorageFootprint(): Promise<StorageFootprintSummary> {
+    loadingStorageFootprint.value = true;
+    try {
+      const fp = await inspectStorageFootprintNative();
+      storageFootprint.value = fp;
+      return fp;
+    } finally {
+      loadingStorageFootprint.value = false;
+    }
+  }
+
+  async function refreshRestoredCopies(): Promise<RestoredCopySummary[]> {
+    const list = await listRestoredCopiesNative();
+    restoredCopies.value = list;
+    return list;
+  }
+
+  function buildDefaultBackupFileName(): string {
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    return `moonstone-backup-${stamp}.mbkp`;
+  }
+
+  async function createWorkbenchBackup(opts?: {
+    filePath?: string;
+    includeUsageLedger?: boolean;
+    allowPartial?: boolean;
+  }): Promise<BackupCreateResult | null> {
+    const targetPath = opts?.filePath?.trim() || (await pickBackupSavePathNative(buildDefaultBackupFileName()));
+    if (!targetPath) return null;
+    const created = await createWorkbenchBackupNative(
+      targetPath,
+      Boolean(opts?.includeUsageLedger),
+      Boolean(opts?.allowPartial),
+    );
+    await refreshStorageFootprint().catch(() => {});
+    showToast(msgText("backupCreatedToast", created.filePath));
+    return created;
+  }
+
+  async function inspectWorkbenchBackup(filePath?: string): Promise<BackupInspectionResult | null> {
+    const targetPath = filePath?.trim() || (await pickBackupOpenPathNative());
+    if (!targetPath) return null;
+    return inspectWorkbenchBackupNative(targetPath);
+  }
+
+  async function restoreBackupToIsolatedCopy(
+    filePath: string,
+    label?: string,
+  ): Promise<RestoredCopySummary> {
+    const summary = await restoreWorkbenchBackupToCopyNative(filePath, label);
+    await Promise.all([
+      refreshRestoredCopies().catch(() => {}),
+      refreshStorageFootprint().catch(() => {}),
+    ]);
+    showToast(msgText("backupRestoredCopyToast", summary.label));
+    return summary;
+  }
+
+  function clearReactiveRecord(rec: Record<string, unknown>): void {
+    for (const k of Object.keys(rec)) {
+      delete rec[k];
+    }
+  }
+
+  async function reloadWorkspaceFromCurrentStore(isIsolatedCopy: boolean): Promise<void> {
+    clearReactiveRecord(messagesByChat);
+    clearReactiveRecord(chatWindowStates);
+    clearReactiveRecord(chatOutlineByChat);
+    clearReactiveRecord(readingReturnByChat);
+    clearReactiveRecord(authoritativeContextCache);
+    warmingAuthoritativeChats.clear();
+    clearReactiveRecord(progressByKey);
+    clearReactiveRecord(cancelPhaseByChat);
+    clearReactiveRecord(chatSystemPrompts);
+    clearReactiveRecord(includeProjectBgByChat);
+    clearReactiveRecord(shareGroupContextByChat);
+    clearReactiveRecord(compareViewByChat);
+    clearReactiveRecord(projectModelOverrides);
+    clearReactiveRecord(topicModelOverrides);
+    clearReactiveRecord(topicReasoningOverrides);
+    clearReactiveRecord(peerReplyPolicyByChat);
+    clearReactiveRecord(turnAdoptionsByChat);
+    clearReactiveRecord(viewingVersionByMsgId);
+    clearReactiveRecord(localProjectPaths);
+    clearReactiveRecord(deletedProjectTombstones);
+    clearReactiveRecord(deletedRequirementTombstones);
+    clearReactiveRecord(deletedMessageTombstones);
+    clearReactiveRecord(chatDraftsByChat);
+    clearReactiveRecord(unreadByChat);
+    clearReactiveRecord(botRuntime);
+    clearReactiveRecord(turnBotExclusionsByChat);
+    syncOutboxes.clear();
+    legacyOutboxes.clear();
+    deferredSyncPatches.clear();
+    quarantinedSyncEvents.clear();
+    unassignedOps = [];
+
+    const persisted = await loadWorkbenchState();
+    const loaded = persisted || createInitialState();
+
+    externalSendAckBotIds.value = isIsolatedCopy
+      ? []
+      : Array.isArray(loaded.externalSendAckBotIds)
+        ? loaded.externalSendAckBotIds.filter((id): id is string => typeof id === "string")
+        : [];
+    if (loaded.chatSystemPrompts) Object.assign(chatSystemPrompts, loaded.chatSystemPrompts);
+    if (loaded.includeProjectBgByChat) Object.assign(includeProjectBgByChat, loaded.includeProjectBgByChat);
+    if (loaded.shareGroupContextByChat) Object.assign(shareGroupContextByChat, loaded.shareGroupContextByChat);
+    if (loaded.compareViewByChat) Object.assign(compareViewByChat, loaded.compareViewByChat);
+    if (loaded.projectModelOverrides) {
+      for (const [pid, map] of Object.entries(loaded.projectModelOverrides)) {
+        if (map && typeof map === "object") projectModelOverrides[pid] = { ...map };
+      }
+    }
+    if (loaded.topicModelOverrides) {
+      for (const [cid, map] of Object.entries(loaded.topicModelOverrides)) {
+        if (map && typeof map === "object") topicModelOverrides[cid] = { ...map };
+      }
+    }
+    if (loaded.topicReasoningOverrides) {
+      for (const [cid, map] of Object.entries(loaded.topicReasoningOverrides)) {
+        if (map && typeof map === "object") topicReasoningOverrides[cid] = { ...map };
+      }
+    }
+    if (loaded.peerReplyPolicyByChat) {
+      Object.assign(peerReplyPolicyByChat, loaded.peerReplyPolicyByChat);
+    }
+    if (loaded.turnAdoptionsByChat) {
+      for (const [cid, byTurn] of Object.entries(loaded.turnAdoptionsByChat)) {
+        if (byTurn && typeof byTurn === "object") {
+          turnAdoptionsByChat[cid] = JSON.parse(JSON.stringify(byTurn));
+        }
+      }
+    }
+    customPromptPresets.value = Array.isArray(loaded.customPromptPresets)
+      ? loaded.customPromptPresets.map((p) => ({ ...p }))
+      : [];
+    quickSnippets.value = Array.isArray(loaded.quickSnippets)
+      ? loaded.quickSnippets.map((s) => ({ ...s }))
+      : [];
+
+    if (isIsolatedCopy) {
+      syncConfig.value = {
+        enabled: false,
+        syncDir: "",
+        deviceId: loaded.syncConfig?.deviceId || "restored_copy",
+        e2eeEnabled: false,
+        devRoots: [],
+        watermarks: {},
+      };
+    } else if (loaded.syncConfig) {
+      syncConfig.value = {
+        ...loaded.syncConfig,
+        enabled: Boolean(loaded.syncConfig.enabled),
+        syncDir: normalizeCloudSyncDir(loaded.syncConfig.syncDir || ""),
+        devRoots: Array.isArray(loaded.syncConfig.devRoots) ? [...loaded.syncConfig.devRoots] : [],
+        watermarks: { ...(loaded.syncConfig.watermarks || {}) },
+      };
+      if (loaded.localProjectPaths) Object.assign(localProjectPaths, loaded.localProjectPaths);
+      if (loaded.deletedProjectTombstones) Object.assign(deletedProjectTombstones, loaded.deletedProjectTombstones);
+      if (loaded.deletedRequirementTombstones) {
+        Object.assign(deletedRequirementTombstones, loaded.deletedRequirementTombstones);
+      }
+      if (loaded.deletedMessageTombstones) Object.assign(deletedMessageTombstones, loaded.deletedMessageTombstones);
+      await restoreSyncOutboxes(loaded.syncOutboxes);
+    } else {
+      syncConfig.value = {
+        enabled: false,
+        syncDir: "",
+        deviceId: "",
+        e2eeEnabled: false,
+        devRoots: [],
+        watermarks: {},
+      };
+    }
+
+    const engineMigration = ensureAndMigrateEngines(loaded.engineProviders, loaded.bots);
+    engineProviders.value = engineMigration.engines;
+    bots.value = engineMigration.bots;
+    const normProjects = (loaded.projects || []).map((p) => ({
+      ...p,
+      icon: p.icon || "📁",
+      workDir: isIsolatedCopy ? "" : p.workDir,
+      writeDirs: isIsolatedCopy ? [] : p.writeDirs || [],
+    }));
+    const legacyGroup = {
+      ...loaded.group,
+      name:
+        !loaded.group?.name || loaded.group.name === "默认群组"
+          ? msgText("groupChats")
+          : loaded.group.name,
+      mode: "mention" as const,
+    };
+    groups.value = pruneGroupBotIds(
+      normalizeGroupsState(legacyGroup, loaded.groups, normProjects),
+      new Set(bots.value.map((b) => b.id)),
+    );
+    clearReactiveRecord(groupFoldedById);
+    const primaryGroupId = groups.value[0]?.id ?? "default";
+    groupFoldedById[primaryGroupId] = loaded.groupFolded !== false;
+    if (loaded.groupFoldedById) {
+      for (const [gid, folded] of Object.entries(loaded.groupFoldedById)) {
+        if (typeof folded === "boolean") groupFoldedById[gid] = folded;
+      }
+    }
+    for (const g of groups.value) {
+      if (!(g.id in groupFoldedById)) groupFoldedById[g.id] = false;
+    }
+    projects.value = normProjects;
+    requirements.value = (loaded.requirements || []).map((r) => ({
+      ...r,
+      icon: r.icon || "💬",
+    }));
+    Object.assign(unreadByChat, loaded.unreadByChat || {});
+    const loadedTarget = loaded.activeTarget;
+    if (loadedTarget?.kind === "dm" && !bots.value.some((b) => b.id === loadedTarget.botId)) {
+      activeTarget.value = null;
+    } else {
+      activeTarget.value = loadedTarget;
+    }
+    if (activeTarget.value?.kind === "requirement" && activeTarget.value.groupId) {
+      activeGroupScope.value = activeTarget.value.groupId;
+    } else {
+      activeGroupScope.value = primaryGroupId;
+    }
+
+    if (!isIsolatedCopy) {
+      const validReqChats = new Set(requirements.value.map((r) => r.chatId));
+      const validBotDms = new Set(bots.value.map((b) => dmChatId(b.id)));
+      const mergedDrafts = mergePersistedAndEmergencyDrafts({
+        persisted: loaded.chatDraftsByChat,
+        emergency: readEmergencyDraftsMirror(),
+        isAliveChatId: (cid) => validReqChats.has(cid) || validBotDms.has(cid),
+      });
+      Object.assign(chatDraftsByChat, mergedDrafts);
+    }
+
+    for (const bot of bots.value) {
+      ensureRuntime(bot.id);
+    }
+    if (activeTarget.value) {
+      await loadChatHistory(activeTarget.value.chatId);
+    }
+
+    // P-15 & R-36: Opening an isolated restored copy must NEVER auto-dispatch network requests or enable sync polling
+    if (!isIsolatedCopy) {
+      for (const bot of bots.value) {
+        ensureBotConnection(bot);
+      }
+      rescheduleSyncPollTimer();
+    } else {
+      syncStatus.value = "idle";
+      syncStatusMessage.value = "";
+    }
+  }
+
+  async function switchWorkspaceCopy(copyId: string | null): Promise<ActiveWorkspaceCopyInfo> {
+    if (Object.keys(projectLocks).length > 0) {
+      throw new Error("Active project write lock held; stop or finish writable task before switching copies.");
+    }
+    if (Object.keys(progressByKey).length > 0) {
+      await cancelActiveExecution();
+    }
+    const timerHost = typeof window !== "undefined" ? window : globalThis;
+    syncConfigEpoch += 1;
+    if (syncPollTimer !== null) {
+      timerHost.clearInterval(syncPollTimer);
+      syncPollTimer = null;
+    }
+    if (syncPushTimer !== null) {
+      timerHost.clearTimeout(syncPushTimer);
+      syncPushTimer = null;
+    }
+    pendingExternalSend.value = null;
+    pendingPermissionBlock.value = null;
+    pendingSyncRebindConflict.value = null;
+    pendingLocateViewSwitch.value = null;
+    pendingPartialExport.value = null;
+    disposeSendPreviewSession();
+
+    const info = await switchActiveWorkspaceCopyNative(copyId);
+    activeWorkspaceCopy.value = info.isIsolatedCopy ? info.copy : null;
+    await reloadWorkspaceFromCurrentStore(info.isIsolatedCopy);
+    await Promise.all([
+      refreshRestoredCopies().catch(() => {}),
+      refreshStorageFootprint().catch(() => {}),
+    ]);
+    if (info.isIsolatedCopy && info.copy) {
+      showToast(msgText("switchedToIsolatedRestoredCopy", info.copy.label));
+    } else {
+      showToast(msgText("switchedBackToPrimaryWorkspace"));
+    }
+    return info;
   }
 
   return {
@@ -8946,6 +9368,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     syncStatus,
     syncStatusMessage,
     syncHasPassphrase,
+    pendingSyncRebindConflict,
+    confirmSyncRebindConflict,
+    cancelSyncRebindConflict,
+    activeWorkspaceCopy,
+    restoredCopies,
+    storageFootprint,
+    loadingStorageFootprint,
+    refreshStorageFootprint,
+    refreshRestoredCopies,
+    createWorkbenchBackup,
+    inspectWorkbenchBackup,
+    restoreBackupToIsolatedCopy,
+    switchWorkspaceCopy,
     activeSyncPausedStreams,
     configureSync,
     setSyncPassphrase,

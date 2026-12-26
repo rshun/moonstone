@@ -42,7 +42,7 @@ pub(super) fn sanitize_direct_mode(
             if supported(provider) {
                 Ok("build")
             } else {
-                Err(native_text!("Only direct CLI bots support build mode", "仅直连 CLI Bot 支持 build 可写模式").into())
+                Err(native_text!("Only direct CLI models support build mode", "仅直连 CLI 模型支持 build 可写模式").into())
             }
         }
         _ => Err(native_text!("Direct mode must be plan or build", "直连执行模式无效（仅允许 plan 或 build）").into()),

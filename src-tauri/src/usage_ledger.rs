@@ -562,7 +562,8 @@ pub fn record_bot_usage(
     state: State<'_, AppState>,
     input: BotUsageRecordInput,
 ) -> Result<bool, String> {
-    record_bot_usage_to_dir(&state.data_dir, input)
+    let dir = state.active_workspace_dir()?;
+    record_bot_usage_to_dir(&dir, input)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -755,7 +756,8 @@ pub fn get_usage_ledger_summary(
     state: State<'_, AppState>,
     range_days: Option<u32>,
 ) -> Result<UsageLedgerSummary, String> {
-    summarize_ledger_from_dir(&state.data_dir, range_days)
+    let dir = state.active_workspace_dir()?;
+    summarize_ledger_from_dir(&dir, range_days)
 }
 
 #[cfg(test)]

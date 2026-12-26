@@ -1,7 +1,7 @@
 [package]
 name = "moonstone"
-version = "1.2.4"
-description = "Cross-platform multi-bot desktop workbench for agent-bot"
+version = "1.2.5"
+description = "Cross-platform multi-AI desktop workbench"
 authors = ["moonstone"]
 edition = "2021"
 

@@ -126,7 +126,7 @@ test("GIT-01 & P-06: 4-category classification, same-size content rewrite, and d
     ["src/new_in_turn.ts", "src/same_size_rewrite.ts"],
   );
   assert.match(payload.fileListMarkdown, /mixed diff/);
-  assert.ok(payload.attributionNotes.some((n) => n.includes("not be attributed solely to the Bot")));
+  assert.ok(payload.attributionNotes.some((n) => n.includes("not be attributed solely to the AI")));
 });
 
 test("GIT-01: edit-then-revert produces explicit no_net_change and omitted card on interrupted turn", () => {

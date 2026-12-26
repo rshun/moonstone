@@ -36,7 +36,6 @@ import {
 import { formatBytes, formatTime } from "@/utils/id";
 
 const emit = defineEmits<{
-  (e: "open-bot-modal"): void;
   (e: "open-project-modal"): void;
   (e: "open-import-projects"): void;
 }>();
@@ -1520,9 +1519,6 @@ onBeforeUnmount(() => {
       <div class="mf-empty-actions">
         <button type="button" class="mf-btn primary" @click="store.openOnboardingWizard()">
           {{ t("onboard.openBtn") }}
-        </button>
-        <button type="button" class="mf-btn" @click="emit('open-bot-modal')">
-          {{ t("app.addBot") }}
         </button>
         <button type="button" class="mf-btn" @click="emit('open-project-modal')">
           {{ t("app.newProject") }}

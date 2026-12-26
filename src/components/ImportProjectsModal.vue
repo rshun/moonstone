@@ -273,7 +273,7 @@ watch(
     <div class="mf-modal mf-modal-ops">
       <div class="mf-modal-header">
         <div>
-          <h3>{{ t("importModal.title", { scope: store.isPrivate ? (store.activeBot?.name || "Bot") : displayGroupName(store.group) }) }}</h3>
+          <h3>{{ t("importModal.title", { scope: store.isPrivate ? (store.activeBot?.name || "AI") : displayGroupName(store.group) }) }}</h3>
           <div class="mf-ops-subtitle">{{ t("importModal.subtitle") }}</div>
         </div>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>

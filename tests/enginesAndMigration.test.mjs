@@ -21,6 +21,8 @@ import {
   buildDirectHostPromptPreview,
   createSharedPreviewMaterials,
 } from "../src/services/contextPreview.ts";
+import { I18N_DICTIONARIES } from "../src/i18n/core.ts";
+import { messages } from "../src/i18n/messages.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -337,4 +339,52 @@ test("v1.2.4 Direct CLI headless MCP bug fix: excludes autoIndexSkills (e.g. rag
   );
   assert.ok(directRustSrc.includes("rag-mcp__*"));
   assert.ok(directRustSrc.includes("SKILL.md"));
+});
+
+test("v1.2.5 UI cleanup guards: API Base URL two-column grid, welcome card removes Add Bot, and Composer slash palette keeps only local workbench commands", () => {
+  const cssSrc = fs.readFileSync(path.join(__dirname, "../src/styles/main.css"), "utf8");
+  const gridBlock = cssSrc.match(/\.mf-field-grid\s*\{[\s\S]*?\}/)?.[0] || "";
+  assert.ok(gridBlock.includes("minmax(0, 1fr)"));
+  assert.equal(gridBlock.includes("90px"), false);
+
+  const msgListSrc = fs.readFileSync(
+    path.join(__dirname, "../src/components/MessageList.vue"),
+    "utf8",
+  );
+  assert.equal(msgListSrc.includes('t("app.addBot")'), false);
+
+  const composerSrc = fs.readFileSync(
+    path.join(__dirname, "../src/components/Composer.vue"),
+    "utf8",
+  );
+  const slashBlock = composerSrc.match(/const SLASH_COMMANDS[\s\S]*?\];/)?.[0] || "";
+  for (const supported of ['"new"', '"report"', '"compact"', '"git"', '"stop"']) {
+    assert.ok(slashBlock.includes(supported), `expected ${supported} in SLASH_COMMANDS`);
+  }
+  for (const retired of ['"status"', '"bg"', '"task"', '"shell"', '"memory"', '"sessions"', '"audit"']) {
+    assert.equal(slashBlock.includes(retired), false, `retired agent-bot command ${retired} must be removed`);
+  }
+
+  // Zero user-facing "Bot" / "Bots" / "agent-bot" labels in UI dictionaries & window titles
+  assert.equal(I18N_DICTIONARIES["zh-CN"]["sidebar.privateChats"], "私聊");
+  assert.equal(I18N_DICTIONARIES["zh-CN"]["app.title"], "Moonstone — 多 AI 桌面工作台");
+  assert.equal(I18N_DICTIONARIES.en["app.title"], "Moonstone — Multi-AI Desktop Workbench");
+
+  for (const [key, val] of Object.entries(I18N_DICTIONARIES["zh-CN"])) {
+    const stripped = val.replace(/\{bot\}/g, "");
+    assert.equal(/Bot|agent-bot/i.test(stripped.replace(/bot\.log/g, "")), false, `zh-CN ${key}: ${val}`);
+  }
+  for (const [key, val] of Object.entries(I18N_DICTIONARIES.en)) {
+    const stripped = val.replace(/\{bot\}/g, "").replace(/bot\.log/g, "");
+    assert.equal(/\bbots?\b|agent-bot/i.test(stripped), false, `en ${key}: ${val}`);
+  }
+  for (const [key, [enVal, zhVal]] of Object.entries(messages)) {
+    assert.equal(/\bbots?\b|agent-bot/i.test(enVal), false, `messages.en ${key}: ${enVal}`);
+    assert.equal(/Bot|agent-bot/i.test(zhVal), false, `messages.zh ${key}: ${zhVal}`);
+  }
+
+  const indexHtml = fs.readFileSync(path.join(__dirname, "../index.html"), "utf8");
+  const tauriConf = fs.readFileSync(path.join(__dirname, "../src-tauri/tauri.conf.json"), "utf8");
+  assert.equal(/Bot/.test(indexHtml), false);
+  assert.equal(/Bot/.test(tauriConf), false);
 });

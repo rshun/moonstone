@@ -5,6 +5,8 @@ import { useI18n, type I18nKey } from "@/i18n";
 import { BUILT_IN_QUICK_SNIPPETS } from "@/services/workspace";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type {
+  BackupCreateResult,
+  BackupInspectionResult,
   BotConfig,
   CloudSyncCandidate,
   ColorPalette,
@@ -70,6 +72,7 @@ type SettingsTab =
   | "snippets"
   | "agentsMd"
   | "sync"
+  | "backup"
   | "usage"
   | "about";
 
@@ -156,7 +159,7 @@ watch(activeModelEngine, () => {
 watch(
   () => props.initialTab,
   (tab) => {
-    if (tab && ["general", "appearance", "shortcuts", "models", "api", "skills", "mcp", "snippets", "agentsMd", "sync", "usage", "about"].includes(tab)) {
+    if (tab && ["general", "appearance", "shortcuts", "models", "api", "skills", "mcp", "snippets", "agentsMd", "sync", "backup", "usage", "about"].includes(tab)) {
       activeTab.value = tab as SettingsTab;
     }
   },
@@ -782,6 +785,115 @@ const detectingCloudDirs = ref(false);
 const syncPassphraseDraft = ref("");
 const syncActionNotice = ref("");
 
+// SAFE-01 Backup & Restore tab state
+const backupIncludeLedger = ref(false);
+const creatingBackup = ref(false);
+const backupRequiresPartialConfirm = ref(false);
+const backupActionError = ref("");
+const lastCreatedBackup = ref<BackupCreateResult | null>(null);
+const inspectingBackup = ref(false);
+const inspectedBackup = ref<BackupInspectionResult | null>(null);
+const customRestoreLabel = ref("");
+const restoringBackupCopy = ref(false);
+const switchingCopyBusy = ref(false);
+
+function formatByteSize(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) {
+    return t("backup.sizeUnknown");
+  }
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatDiffDelta(delta: number): string {
+  return delta > 0 ? `+${delta}` : String(delta);
+}
+
+async function refreshBackupTabState(): Promise<void> {
+  await Promise.all([
+    store.refreshStorageFootprint().catch(() => {}),
+    store.refreshRestoredCopies().catch(() => {}),
+  ]);
+}
+
+async function handleCreateBackup(allowPartial = false): Promise<void> {
+  if (creatingBackup.value) return;
+  creatingBackup.value = true;
+  backupActionError.value = "";
+  try {
+    const res = await store.createWorkbenchBackup({
+      includeUsageLedger: backupIncludeLedger.value,
+      allowPartial,
+    });
+    backupRequiresPartialConfirm.value = false;
+    if (res) {
+      lastCreatedBackup.value = res;
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes("BACKUP_PARTIAL_CONFIRM_REQUIRED")) {
+      backupRequiresPartialConfirm.value = true;
+    } else {
+      backupActionError.value = msg;
+    }
+  } finally {
+    creatingBackup.value = false;
+  }
+}
+
+async function handlePickAndInspectBackup(): Promise<void> {
+  if (inspectingBackup.value) return;
+  inspectingBackup.value = true;
+  backupActionError.value = "";
+  try {
+    const res = await store.inspectWorkbenchBackup();
+    if (res) {
+      inspectedBackup.value = res;
+      customRestoreLabel.value = "";
+    }
+  } catch (err) {
+    backupActionError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    inspectingBackup.value = false;
+  }
+}
+
+async function handleRestoreInspectedBackup(): Promise<void> {
+  if (!inspectedBackup.value?.canRestore || restoringBackupCopy.value) return;
+  restoringBackupCopy.value = true;
+  backupActionError.value = "";
+  try {
+    await store.restoreBackupToIsolatedCopy(
+      inspectedBackup.value.filePath,
+      customRestoreLabel.value.trim() || undefined,
+    );
+    customRestoreLabel.value = "";
+  } catch (err) {
+    backupActionError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    restoringBackupCopy.value = false;
+  }
+}
+
+async function handleSwitchWorkspaceCopy(copyId: string | null): Promise<void> {
+  if (switchingCopyBusy.value) return;
+  switchingCopyBusy.value = true;
+  backupActionError.value = "";
+  try {
+    await store.switchWorkspaceCopy(copyId);
+    if (inspectedBackup.value) {
+      const refreshed = await store.inspectWorkbenchBackup(inspectedBackup.value.filePath);
+      if (refreshed) inspectedBackup.value = refreshed;
+    }
+  } catch (err) {
+    backupActionError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    switchingCopyBusy.value = false;
+  }
+}
+
 watch(
   () => [props.open, activeTab.value] as const,
   ([isOpen, tab]) => {
@@ -793,6 +905,8 @@ watch(
         ? String(store.syncConfig.syncIntervalMinutes)
         : "";
       syncActionNotice.value = "";
+    } else if (tab === "backup") {
+      void refreshBackupTabState();
     } else if (tab === "usage") {
       void refreshUsageSummary();
     } else if (tab === "models") {
@@ -1519,6 +1633,25 @@ onBeforeUnmount(() => {
                 </svg>
               </span>
               <span>{{ t("settings.tabSync") }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="mf-settings-nav-item"
+              :class="{ active: activeTab === 'backup' }"
+              :aria-selected="activeTab === 'backup'"
+              @click="activeTab = 'backup'"
+            >
+              <span class="mf-settings-nav-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z" />
+                  <path d="M9 12l2 2 4-4" />
+                </svg>
+              </span>
+              <span>{{ t("settings.tabBackup") }}</span>
+              <span v-if="store.restoredCopies.length > 0" class="mf-settings-nav-badge">
+                {{ store.restoredCopies.length }}
+              </span>
             </button>
             <button
               type="button"
@@ -2514,6 +2647,55 @@ onBeforeUnmount(() => {
 
           <!-- 7. Cloud Sync -->
           <template v-else-if="activeTab === 'sync'">
+            <section
+              v-if="store.pendingSyncRebindConflict"
+              class="mf-settings-section mf-danger-confirm-box"
+              data-testid="sync-rebind-conflict-box"
+            >
+              <div class="mf-settings-section-title">
+                {{ t("sync.rebindConflictTitle") }}
+              </div>
+              <div style="font-size: 12.5px; line-height: 1.55; margin-top: 6px">
+                {{
+                  t("sync.rebindConflictDesc", {
+                    dir: store.pendingSyncRebindConflict.targetSyncDir,
+                    devices: store.pendingSyncRebindConflict.remoteDeviceCount,
+                    remoteProjects: store.pendingSyncRebindConflict.remoteProjectCount,
+                    remoteTopics: store.pendingSyncRebindConflict.remoteTopicCount,
+                    remoteOps: store.pendingSyncRebindConflict.remoteOpCount,
+                    copyNote: store.pendingSyncRebindConflict.isIsolatedCopy
+                      ? t("sync.rebindConflictCopyNote")
+                      : "",
+                    localProjects: store.pendingSyncRebindConflict.localProjectCount,
+                    localTopics: store.pendingSyncRebindConflict.localTopicCount,
+                  })
+                }}
+              </div>
+              <div class="mf-inline-row" style="margin-top: 10px; justify-content: flex-end">
+                <button
+                  type="button"
+                  class="mf-mini-btn"
+                  @click="
+                    store.cancelSyncRebindConflict();
+                    syncDirDraft = store.syncConfig.syncDir || '';
+                  "
+                >
+                  {{ t("sync.rebindCancelBtn") }}
+                </button>
+                <button
+                  type="button"
+                  class="mf-mini-btn primary"
+                  @click="
+                    store.confirmSyncRebindConflict().then(() => {
+                      syncDirDraft = store.syncConfig.syncDir || '';
+                    })
+                  "
+                >
+                  {{ t("sync.rebindConfirmBtn") }}
+                </button>
+              </div>
+            </section>
+
             <section class="mf-settings-section mf-sync-card">
               <div class="mf-settings-row">
                 <div>
@@ -2729,6 +2911,475 @@ onBeforeUnmount(() => {
                   >
                     {{ t("sync.syncNowBtn") }}
                   </button>
+                </div>
+              </div>
+            </section>
+          </template>
+
+          <!-- 7b. Manual Backup, Capacity Inspection & Isolated Restored Copies (SAFE-01) -->
+          <template v-else-if="activeTab === 'backup'">
+            <!-- Active Workspace Status Card -->
+            <section class="mf-settings-section mf-backup-status-card">
+              <div class="mf-settings-row">
+                <div>
+                  <div class="mf-settings-section-title">
+                    {{
+                      store.activeWorkspaceCopy
+                        ? t("backup.isolatedStatusBadge")
+                        : t("backup.primaryStatusBadge")
+                    }}
+                  </div>
+                  <div v-if="store.activeWorkspaceCopy" class="mf-muted" style="margin-top: 4px">
+                    {{ t("backup.workspaceBannerTitle", { label: store.activeWorkspaceCopy.label }) }} —
+                    {{ t("backup.workspaceBannerDesc") }}
+                  </div>
+                </div>
+                <button
+                  v-if="store.activeWorkspaceCopy"
+                  type="button"
+                  class="mf-btn primary"
+                  :disabled="switchingCopyBusy"
+                  @click="handleSwitchWorkspaceCopy(null)"
+                >
+                  {{ t("backup.returnToPrimaryBtn") }}
+                </button>
+              </div>
+            </section>
+
+            <!-- P-08 Read-Only Storage Capacity & Logical Breakdown -->
+            <section class="mf-settings-section">
+              <div class="mf-settings-row">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("backup.footprintTitle") }}</div>
+                  <div class="mf-muted">{{ t("backup.footprintSubtitle") }}</div>
+                </div>
+                <button
+                  type="button"
+                  class="mf-mini-btn"
+                  :disabled="store.loadingStorageFootprint"
+                  @click="refreshBackupTabState"
+                >
+                  {{ t("backup.refreshFootprintBtn") }}
+                </button>
+              </div>
+
+              <div v-if="store.storageFootprint" class="mf-backup-footprint-grid">
+                <div class="mf-backup-footprint-box">
+                  <div class="mf-backup-footprint-head">
+                    <span>{{ t("backup.physicalCardTitle") }}</span>
+                    <strong>{{ formatByteSize(store.storageFootprint.physical.totalPhysicalBytes) }}</strong>
+                  </div>
+                  <div class="mf-backup-kv-row">
+                    <span>{{ t("backup.physicalDbLabel") }}</span>
+                    <code>{{ formatByteSize(store.storageFootprint.physical.dbTotalBytes) }}</code>
+                  </div>
+                  <div class="mf-backup-kv-row">
+                    <span>{{ t("backup.physicalLedgerLabel") }}</span>
+                    <code>{{ formatByteSize(store.storageFootprint.physical.usageLedgerBytes) }}</code>
+                  </div>
+                  <div v-if="!store.storageFootprint.isIsolatedCopy" class="mf-backup-kv-row">
+                    <span>
+                      {{
+                        t("backup.physicalCopiesLabel", {
+                          count: store.storageFootprint.physical.restoredCopiesCount,
+                        })
+                      }}
+                    </span>
+                    <code>{{ formatByteSize(store.storageFootprint.physical.restoredCopiesBytes) }}</code>
+                  </div>
+                  <div v-else class="mf-muted" style="font-size: 11.5px; margin-top: 4px">
+                    {{
+                      t("backup.physicalCopiesNoteInCopy", {
+                        size: formatByteSize(store.storageFootprint.physical.restoredCopiesBytes),
+                      })
+                    }}
+                  </div>
+                </div>
+
+                <div class="mf-backup-footprint-box">
+                  <div class="mf-backup-footprint-head">
+                    <span>{{ t("backup.logicalCardTitle") }}</span>
+                    <strong>{{ formatByteSize(store.storageFootprint.logical.totalLogicalBytes) }}</strong>
+                  </div>
+                  <div class="mf-backup-kv-row">
+                    <span>
+                      {{
+                        t("backup.logicalMessagesLabel", {
+                          count: store.storageFootprint.logical.messageCount,
+                          reports: store.storageFootprint.logical.reportCount,
+                          pins: store.storageFootprint.logical.pinnedCount,
+                        })
+                      }}
+                    </span>
+                    <code>{{ formatByteSize(store.storageFootprint.logical.chatMessagesBytes) }}</code>
+                  </div>
+                  <div class="mf-backup-kv-row">
+                    <span>
+                      {{
+                        t("backup.logicalVersionsLabel", {
+                          count: store.storageFootprint.logical.versionCount,
+                        })
+                      }}
+                    </span>
+                    <code>{{ formatByteSize(store.storageFootprint.logical.replyVersionsBytes) }}</code>
+                  </div>
+                  <div class="mf-backup-kv-row">
+                    <span>
+                      {{
+                        t("backup.logicalAttachmentsLabel", {
+                          inline: store.storageFootprint.logical.inlineAttachmentCount,
+                          meta: store.storageFootprint.logical.metadataOnlyAttachmentCount,
+                        })
+                      }}
+                    </span>
+                    <code>{{ formatByteSize(store.storageFootprint.logical.attachmentsBytes) }}</code>
+                  </div>
+                  <div class="mf-backup-kv-row">
+                    <span>{{ t("backup.logicalGitLabel") }}</span>
+                    <code>{{ formatByteSize(store.storageFootprint.logical.gitSummariesBytes) }}</code>
+                  </div>
+                  <div class="mf-backup-kv-row">
+                    <span>
+                      {{
+                        t("backup.logicalConfigLabel", {
+                          projects: store.storageFootprint.logical.projectCount,
+                          topics: store.storageFootprint.logical.topicCount,
+                        })
+                      }}
+                    </span>
+                    <code>{{ formatByteSize(store.storageFootprint.logical.workbenchConfigBytes) }}</code>
+                  </div>
+                  <div class="mf-backup-kv-row">
+                    <span>
+                      {{
+                        t("backup.logicalSyncLabel", {
+                          ops: store.storageFootprint.logical.syncPendingOpCount,
+                        })
+                      }}
+                    </span>
+                    <code>{{ formatByteSize(store.storageFootprint.logical.syncJournalBytes) }}</code>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- Create Portable Single-File Backup -->
+            <section class="mf-settings-section">
+              <div class="mf-settings-section-title">{{ t("backup.createTitle") }}</div>
+              <div class="mf-muted" style="margin-top: 3px">{{ t("backup.createSubtitle") }}</div>
+
+              <div class="mf-ops-hint-box" style="margin-top: 10px">
+                {{ t("backup.privacyNotice") }}
+              </div>
+
+              <div class="mf-backup-scope-grid">
+                <div class="mf-backup-scope-item">
+                  <strong>{{ t("backup.scopeIncludedTitle") }}</strong>
+                  <span>{{ t("backup.scopeIncludedDesc") }}</span>
+                </div>
+                <div class="mf-backup-scope-item">
+                  <strong>{{ t("backup.scopeNaTitle") }}</strong>
+                  <span>{{ t("backup.scopeNaDesc") }}</span>
+                </div>
+                <div class="mf-backup-scope-item">
+                  <strong>{{ t("backup.scopeExcludedTitle") }}</strong>
+                  <span>{{ t("backup.scopeExcludedDesc") }}</span>
+                </div>
+              </div>
+
+              <div class="mf-settings-row" style="margin-top: 10px">
+                <label class="mf-checkbox-line" style="font-size: 12.5px">
+                  <input v-model="backupIncludeLedger" type="checkbox" />
+                  <span>{{ t("backup.includeLedgerCheck") }}</span>
+                </label>
+                <button
+                  type="button"
+                  class="mf-btn primary"
+                  :disabled="creatingBackup"
+                  @click="handleCreateBackup(false)"
+                >
+                  {{ creatingBackup ? t("backup.creatingBtn") : t("backup.createBtn") }}
+                </button>
+              </div>
+
+              <div
+                v-if="backupRequiresPartialConfirm"
+                class="mf-danger-confirm-box"
+                style="margin-top: 10px"
+              >
+                <div style="font-weight: 600; font-size: 12.5px">
+                  {{ t("backup.partialConfirmTitle") }}
+                </div>
+                <div style="font-size: 12px; margin-top: 4px">
+                  {{ t("backup.partialConfirmDesc") }}
+                </div>
+                <div class="mf-inline-row" style="margin-top: 8px; justify-content: flex-end">
+                  <button
+                    type="button"
+                    class="mf-mini-btn"
+                    @click="backupRequiresPartialConfirm = false"
+                  >
+                    {{ t("common.cancel") }}
+                  </button>
+                  <button
+                    type="button"
+                    class="mf-mini-btn primary"
+                    :disabled="creatingBackup"
+                    @click="handleCreateBackup(true)"
+                  >
+                    {{ t("backup.partialConfirmBtn") }}
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="lastCreatedBackup" class="mf-ops-hint-box" style="margin-top: 10px">
+                {{
+                  t("backup.lastCreatedBanner", {
+                    path: lastCreatedBackup.filePath,
+                    size: formatByteSize(lastCreatedBackup.fileSizeBytes),
+                    status: lastCreatedBackup.manifest.backupStatus,
+                    hash: lastCreatedBackup.manifest.contentSha256.slice(0, 16) + "…",
+                  })
+                }}
+              </div>
+            </section>
+
+            <!-- Pre-Restore Verification, Workspace Diff & Restore to Isolated Copy -->
+            <section class="mf-settings-section">
+              <div class="mf-settings-row">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("backup.restoreTitle") }}</div>
+                  <div class="mf-muted">{{ t("backup.restoreSubtitle") }}</div>
+                </div>
+                <button
+                  type="button"
+                  class="mf-btn"
+                  :disabled="inspectingBackup"
+                  @click="handlePickAndInspectBackup"
+                >
+                  {{ inspectingBackup ? t("backup.inspectingBtn") : t("backup.pickInspectBtn") }}
+                </button>
+              </div>
+
+              <div v-if="backupActionError" class="mf-model-popover-err" style="margin-top: 8px">
+                {{ diagnostic(backupActionError) }}
+              </div>
+
+              <div v-if="inspectedBackup" class="mf-backup-inspect-card">
+                <div class="mf-settings-row">
+                  <strong>{{ inspectedBackup.fileName }}</strong>
+                  <span
+                    class="mf-ext-scope-badge"
+                    :class="inspectedBackup.canRestore ? 'project' : 'warn'"
+                  >
+                    {{
+                      inspectedBackup.canRestore
+                        ? t("backup.inspectValidBadge")
+                        : t("backup.inspectInvalidBadge")
+                    }}
+                  </span>
+                </div>
+
+                <div
+                  v-if="inspectedBackup.errorMessage"
+                  class="mf-model-popover-err"
+                  style="margin-top: 6px"
+                >
+                  {{ diagnostic(inspectedBackup.errorMessage) }}
+                </div>
+
+                <div v-if="inspectedBackup.manifest" class="mf-muted" style="font-size: 12px; margin-top: 6px">
+                  <div>
+                    {{
+                      t("backup.inspectMetaLine", {
+                        format: inspectedBackup.manifest.formatVersion,
+                        status: inspectedBackup.manifest.backupStatus,
+                        createdAt: inspectedBackup.manifest.createdAt,
+                        size: formatByteSize(inspectedBackup.fileSizeBytes),
+                      })
+                    }}
+                  </div>
+                  <div style="margin-top: 2px">
+                    {{
+                      t("backup.inspectChecksLine", {
+                        sqlite: inspectedBackup.sqliteQuickCheckOk ? "OK" : "FAIL",
+                        compat: inspectedBackup.formatCompatible ? "OK" : "FAIL",
+                        hash: inspectedBackup.checksumVerified ? "OK" : "FAIL",
+                        broken: inspectedBackup.brokenLinkCount,
+                      })
+                    }}
+                  </div>
+                  <div style="margin-top: 2px">
+                    {{
+                      t("backup.inspectAttLine", {
+                        inline: inspectedBackup.manifest.attachments.inlineDataCount,
+                        meta: inspectedBackup.manifest.attachments.metadataOnlyCount,
+                        stripped: inspectedBackup.manifest.attachments.strippedExternalUrlCount,
+                        ledger: inspectedBackup.manifest.includesUsageLedger
+                          ? `${inspectedBackup.manifest.usageLedgerRecordCount}`
+                          : t("common.disabled"),
+                      })
+                    }}
+                  </div>
+                </div>
+
+                <div v-if="inspectedBackup.diff" style="margin-top: 10px">
+                  <div style="font-size: 12px; font-weight: 600; margin-bottom: 6px">
+                    {{ t("backup.diffTableTitle") }}
+                  </div>
+                  <div class="mf-usage-table-wrap">
+                    <table class="mf-usage-table">
+                      <thead>
+                        <tr>
+                          <th>{{ t("backup.diffColMetric") }}</th>
+                          <th>{{ t("backup.diffColCurrent") }}</th>
+                          <th>{{ t("backup.diffColBackup") }}</th>
+                          <th>{{ t("backup.diffColDelta") }}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr>
+                          <td>
+                            {{
+                              t("backup.diffRowProjects", {
+                                common: inspectedBackup.diff.projects.commonCount ?? 0,
+                                onlyBackup: inspectedBackup.diff.projects.onlyInBackupCount ?? 0,
+                                onlyCurrent: inspectedBackup.diff.projects.onlyInCurrentCount ?? 0,
+                              })
+                            }}
+                          </td>
+                          <td>{{ inspectedBackup.diff.projects.current }}</td>
+                          <td>{{ inspectedBackup.diff.projects.backup }}</td>
+                          <td>{{ formatDiffDelta(inspectedBackup.diff.projects.delta) }}</td>
+                        </tr>
+                        <tr>
+                          <td>
+                            {{
+                              t("backup.diffRowTopics", {
+                                common: inspectedBackup.diff.topics.commonCount ?? 0,
+                                onlyBackup: inspectedBackup.diff.topics.onlyInBackupCount ?? 0,
+                                onlyCurrent: inspectedBackup.diff.topics.onlyInCurrentCount ?? 0,
+                              })
+                            }}
+                          </td>
+                          <td>{{ inspectedBackup.diff.topics.current }}</td>
+                          <td>{{ inspectedBackup.diff.topics.backup }}</td>
+                          <td>{{ formatDiffDelta(inspectedBackup.diff.topics.delta) }}</td>
+                        </tr>
+                        <tr>
+                          <td>{{ t("backup.diffRowMessages") }}</td>
+                          <td>{{ inspectedBackup.diff.messages.current }}</td>
+                          <td>{{ inspectedBackup.diff.messages.backup }}</td>
+                          <td>{{ formatDiffDelta(inspectedBackup.diff.messages.delta) }}</td>
+                        </tr>
+                        <tr>
+                          <td>{{ t("backup.diffRowVersions") }}</td>
+                          <td>{{ inspectedBackup.diff.replyVersions.current }}</td>
+                          <td>{{ inspectedBackup.diff.replyVersions.backup }}</td>
+                          <td>{{ formatDiffDelta(inspectedBackup.diff.replyVersions.delta) }}</td>
+                        </tr>
+                        <tr>
+                          <td>{{ t("backup.diffRowReports") }}</td>
+                          <td>{{ inspectedBackup.diff.reports.current }}</td>
+                          <td>{{ inspectedBackup.diff.reports.backup }}</td>
+                          <td>{{ formatDiffDelta(inspectedBackup.diff.reports.delta) }}</td>
+                        </tr>
+                        <tr>
+                          <td>{{ t("backup.diffRowPins") }}</td>
+                          <td>{{ inspectedBackup.diff.pinnedMessages.current }}</td>
+                          <td>{{ inspectedBackup.diff.pinnedMessages.backup }}</td>
+                          <td>{{ formatDiffDelta(inspectedBackup.diff.pinnedMessages.delta) }}</td>
+                        </tr>
+                        <tr>
+                          <td>{{ t("backup.diffRowModels") }}</td>
+                          <td>{{ inspectedBackup.diff.models.current }}</td>
+                          <td>{{ inspectedBackup.diff.models.backup }}</td>
+                          <td>{{ formatDiffDelta(inspectedBackup.diff.models.delta) }}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div v-if="inspectedBackup.canRestore" class="mf-inline-row" style="margin-top: 10px">
+                  <input
+                    v-model="customRestoreLabel"
+                    type="text"
+                    class="mf-input"
+                    :placeholder="t('backup.copyLabelPlaceholder')"
+                    @keydown.enter.prevent="handleRestoreInspectedBackup"
+                  />
+                  <button
+                    type="button"
+                    class="mf-btn primary"
+                    :disabled="restoringBackupCopy"
+                    @click="handleRestoreInspectedBackup"
+                  >
+                    {{ restoringBackupCopy ? t("backup.restoringBtn") : t("backup.restoreToCopyBtn") }}
+                  </button>
+                </div>
+              </div>
+
+              <!-- Restored Isolated Copies List -->
+              <div style="margin-top: 14px">
+                <div style="font-size: 12.5px; font-weight: 600; margin-bottom: 8px">
+                  {{ t("backup.copiesListTitle", { count: store.restoredCopies.length }) }}
+                </div>
+                <div v-if="store.restoredCopies.length === 0" class="mf-muted" style="font-size: 12px">
+                  {{ t("backup.copiesEmpty") }}
+                </div>
+                <div v-else class="mf-backup-copies-list">
+                  <div
+                    v-for="cp in store.restoredCopies"
+                    :key="cp.copyId"
+                    class="mf-backup-copy-row"
+                    :class="{ active: store.activeWorkspaceCopy?.copyId === cp.copyId }"
+                  >
+                    <div class="mf-backup-copy-info">
+                      <div style="font-weight: 600; font-size: 12.5px">
+                        {{ cp.label }}
+                        <span
+                          v-if="store.activeWorkspaceCopy?.copyId === cp.copyId"
+                          class="mf-ext-scope-badge project"
+                          style="margin-left: 6px"
+                        >
+                          {{ t("backup.currentCopyTag") }}
+                        </span>
+                      </div>
+                      <div class="mf-muted" style="font-size: 11.5px; margin-top: 2px">
+                        {{
+                          t("backup.copyItemMeta", {
+                            source: cp.sourceBackupFileName,
+                            restoredAt: cp.restoredAt.slice(0, 19).replace("T", " "),
+                            projects: cp.projectCount,
+                            topics: cp.topicCount,
+                            messages: cp.messageCount,
+                            size: formatByteSize(cp.diskBytes),
+                          })
+                        }}
+                      </div>
+                    </div>
+                    <div class="mf-settings-actions-inline">
+                      <button
+                        v-if="store.activeWorkspaceCopy?.copyId === cp.copyId"
+                        type="button"
+                        class="mf-mini-btn primary"
+                        :disabled="switchingCopyBusy"
+                        @click="handleSwitchWorkspaceCopy(null)"
+                      >
+                        {{ t("backup.returnToPrimaryBtn") }}
+                      </button>
+                      <button
+                        v-else
+                        type="button"
+                        class="mf-mini-btn"
+                        :disabled="switchingCopyBusy"
+                        @click="handleSwitchWorkspaceCopy(cp.copyId)"
+                      >
+                        {{ t("backup.openCopyBtn") }}
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
             </section>
