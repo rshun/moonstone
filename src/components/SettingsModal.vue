@@ -4,9 +4,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue"
 import { useI18n, type I18nKey } from "@/i18n";
 import {
   BUILTIN_CHAT_FONT_PRESETS,
-  filterSystemFonts,
   formatSystemFontDisplayLabel,
-  resolveChatFontCssStack,
 } from "@/services/chatFonts";
 import { BUILT_IN_QUICK_SNIPPETS } from "@/services/workspace";
 import { useWorkbenchStore } from "@/stores/workbench";
@@ -606,6 +604,12 @@ const shortcutRows = computed<ShortcutRow[]>(() => [
     isGlobal: true,
   },
   {
+    id: "openSettings",
+    labelKey: "settings.shortcutCmdOpenSettings",
+    current: store.customShortcuts.openSettings || store.DEFAULT_APP_SHORTCUTS.openSettings,
+    defaultBinding: store.DEFAULT_APP_SHORTCUTS.openSettings,
+  },
+  {
     id: "quickSwitch",
     labelKey: "settings.shortcutCmdQuickSwitch",
     current: store.customShortcuts.quickSwitch || store.DEFAULT_APP_SHORTCUTS.quickSwitch,
@@ -660,6 +664,8 @@ function formatCapturedShortcut(ev: KeyboardEvent): string | null {
   if (parts.length === 0) return null;
   let keyLabel = ev.key;
   if (keyLabel === " ") keyLabel = "Space";
+  else if (keyLabel === "，" || (ev.code === "Comma" && !ev.shiftKey)) keyLabel = ",";
+  else if (keyLabel === "、" || (ev.code === "Backslash" && !ev.shiftKey)) keyLabel = "\\";
   else if (keyLabel.length === 1) keyLabel = keyLabel.toUpperCase();
   parts.push(keyLabel);
   return parts.join("+");
@@ -1179,7 +1185,6 @@ watch(
       fontSizeDraft.value = String(store.messageFontSize);
       aiTimeoutDraft.value = store.aiTimeoutMinutes ? String(store.aiTimeoutMinutes) : "";
       agentsMdPathDraft.value = store.extensionsConfig.agentsMdPath || "";
-      fontSearchQuery.value = "";
       cancelEditShortcut();
       void store.loadSystemFonts(false);
       void store.refreshExtensions(store.activeProject?.workDir);
@@ -1231,12 +1236,6 @@ async function commitFontSizeInput(): Promise<void> {
   fontSizeDraft.value = String(store.messageFontSize);
 }
 
-const fontSearchQuery = ref("");
-
-const filteredInstalledFonts = computed(() =>
-  filterSystemFonts(store.systemFonts, fontSearchQuery.value),
-);
-
 function presetLabelKey(presetId: string): I18nKey {
   if (presetId === "modern-sans") return "settings.fontPresetModernSans";
   if (presetId === "serif") return "settings.fontPresetSerif";
@@ -1244,10 +1243,6 @@ function presetLabelKey(presetId: string): I18nKey {
   if (presetId === "mono") return "settings.fontPresetMono";
   return "settings.fontPresetDefault";
 }
-
-const previewChatFontCss = computed(() =>
-  resolveChatFontCssStack(store.messageFontFamily, store.systemFonts),
-);
 
 async function handleManualUpdateCheck(): Promise<void> {
   await store.checkAppUpdate({ silent: false });
@@ -1836,110 +1831,69 @@ onBeforeUnmount(() => {
               </div>
 
               <!-- Message Font Family (Curated Presets + Installed System Fonts, Code Blocks Fixed Monospace) -->
-              <div class="mf-settings-row mf-settings-row-sub mf-font-family-section">
-                <div class="mf-font-family-head">
-                  <div>
-                    <div class="mf-settings-section-title">{{ t("settings.fontFamily") }}</div>
-                    <div class="mf-muted">{{ t("settings.fontFamilyDesc") }}</div>
-                  </div>
-                  <div class="mf-font-family-controls">
-                    <input
-                      v-if="store.systemFonts.length > 0"
-                      v-model="fontSearchQuery"
-                      type="text"
-                      class="mf-input mf-font-search-input"
-                      :placeholder="t('settings.fontSearchPlaceholder')"
-                    />
-                    <select
-                      class="mf-input mf-font-select"
-                      data-testid="chat-font-select"
-                      :aria-label="t('settings.fontFamily')"
-                      :value="store.messageFontFamily"
-                      @change="store.setMessageFontFamily(($event.target as HTMLSelectElement).value)"
-                    >
-                      <optgroup :label="t('settings.fontPresetGroup')">
-                        <option
-                          v-for="preset in BUILTIN_CHAT_FONT_PRESETS"
-                          :key="preset.selectionValue"
-                          :value="preset.selectionValue"
-                        >
-                          {{ t(presetLabelKey(preset.id)) }}
-                        </option>
-                      </optgroup>
-                      <optgroup
-                        v-if="filteredInstalledFonts.length > 0 || store.messageFontFamily.startsWith('system:')"
-                        :label="t('settings.fontSystemGroup', { count: filteredInstalledFonts.length })"
+              <div class="mf-settings-row mf-settings-row-sub">
+                <div style="flex: 1; min-width: 200px">
+                  <div class="mf-settings-section-title">{{ t("settings.fontFamily") }}</div>
+                  <div class="mf-muted">{{ t("settings.fontFamilyDesc") }}</div>
+                </div>
+                <div class="mf-font-family-controls">
+                  <select
+                    class="mf-input mf-font-select"
+                    data-testid="chat-font-select"
+                    :aria-label="t('settings.fontFamily')"
+                    :value="store.messageFontFamily"
+                    @change="store.setMessageFontFamily(($event.target as HTMLSelectElement).value)"
+                  >
+                    <optgroup :label="t('settings.fontPresetGroup')">
+                      <option
+                        v-for="preset in BUILTIN_CHAT_FONT_PRESETS"
+                        :key="preset.selectionValue"
+                        :value="preset.selectionValue"
                       >
-                        <option
-                          v-if="
-                            store.messageFontFamily.startsWith('system:') &&
-                            !filteredInstalledFonts.some(
-                              (f) => `system:${f.family}` === store.messageFontFamily,
-                            )
-                          "
-                          :value="store.messageFontFamily"
-                        >
-                          {{ store.messageFontFamily.slice(7) }}
-                        </option>
-                        <option
-                          v-for="sysFont in filteredInstalledFonts"
-                          :key="sysFont.family"
-                          :value="`system:${sysFont.family}`"
-                        >
-                          {{ formatSystemFontDisplayLabel(sysFont) }}
-                        </option>
-                      </optgroup>
-                    </select>
-                    <button
-                      type="button"
-                      class="mf-mini-btn"
-                      :disabled="store.loadingSystemFonts"
-                      :title="t('settings.fontRescanTitle')"
-                      @click="void store.loadSystemFonts(true)"
+                        {{ t(presetLabelKey(preset.id)) }}
+                      </option>
+                    </optgroup>
+                    <optgroup
+                      v-if="store.systemFonts.length > 0 || store.messageFontFamily.startsWith('system:')"
+                      :label="t('settings.fontSystemGroup', { count: store.systemFonts.length })"
                     >
-                      {{ store.loadingSystemFonts ? "…" : "↻" }}
-                    </button>
-                    <button
-                      type="button"
-                      class="mf-mini-btn"
-                      :class="{ primary: store.messageFontFamily === 'default' }"
-                      @click="void store.setMessageFontFamily('default')"
-                    >
-                      {{ t("settings.fontResetDefault") }}
-                    </button>
-                  </div>
-                </div>
-                <div
-                  v-if="store.loadingSystemFonts"
-                  class="mf-muted"
-                  style="font-size: 11.5px; margin-top: 4px"
-                >
-                  {{ t("settings.fontLoadingHint") }}
-                </div>
-                <div
-                  v-else-if="fontSearchQuery.trim() && filteredInstalledFonts.length === 0"
-                  class="mf-muted"
-                  style="font-size: 11.5px; margin-top: 4px"
-                >
-                  {{ t("settings.fontNoSystemMatch") }}
-                </div>
-                <div
-                  class="mf-font-preview-card"
-                  data-testid="chat-font-preview"
-                  :style="{
-                    '--mf-msg-font-family': previewChatFontCss,
-                    fontFamily: previewChatFontCss,
-                    fontSize: `${store.messageFontSize}px`,
-                  }"
-                >
-                  <div class="mf-markdown">
-                    <p>
-                      {{ t("settings.fontPreviewProse") }}<code>const mono = true;</code>{{ t("settings.fontPreviewProseTail") }}
-                    </p>
-                    <div class="mf-code-block" style="margin: 6px 0 0">
-                      <pre><code>fn verify_code_font() -&gt; &amp;'static str { "Fixed Monospace" }</code></pre>
-                    </div>
-                  </div>
+                      <option
+                        v-if="
+                          store.messageFontFamily.startsWith('system:') &&
+                          !store.systemFonts.some(
+                            (f) => `system:${f.family}` === store.messageFontFamily,
+                          )
+                        "
+                        :value="store.messageFontFamily"
+                      >
+                        {{ store.messageFontFamily.slice(7) }}
+                      </option>
+                      <option
+                        v-for="sysFont in store.systemFonts"
+                        :key="sysFont.family"
+                        :value="`system:${sysFont.family}`"
+                      >
+                        {{ formatSystemFontDisplayLabel(sysFont) }}
+                      </option>
+                    </optgroup>
+                  </select>
+                  <button
+                    type="button"
+                    class="mf-mini-btn"
+                    :disabled="store.loadingSystemFonts"
+                    :title="t('settings.fontRescanTitle')"
+                    @click="void store.loadSystemFonts(true)"
+                  >
+                    {{ store.loadingSystemFonts ? "…" : "↻" }}
+                  </button>
+                  <button
+                    type="button"
+                    class="mf-mini-btn"
+                    :class="{ primary: store.messageFontFamily === 'default' }"
+                    @click="void store.setMessageFontFamily('default')"
+                  >
+                    {{ t("settings.fontResetDefault") }}
+                  </button>
                 </div>
               </div>
 

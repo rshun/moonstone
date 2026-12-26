@@ -48,6 +48,7 @@ import {
   computeUndoAdoptionPreview,
   evaluateTurnAdoption,
   getActiveVersion,
+  getMessageVersions,
   resolveTurnKeyForReply,
   setActiveReplyVersion,
   type TurnAdoptionResolution,
@@ -95,6 +96,26 @@ import {
   resolveChatFontCssStack,
 } from "@/services/chatFonts";
 import { buildJudgeVerdictPrompt } from "@/services/compare";
+import {
+  budgetLimitForPreset,
+  buildIsolatedReviewApiProfile,
+  buildPeerReviewDispatchPlan,
+  buildStage2JudgePlan,
+  checkReviewerChannelIsolation,
+  createScopedPeerReviewApproval,
+  extractPeerReviewCandidates,
+  formatPeerReviewCardMarkdown,
+  formatPlanTitle,
+  freezeAnonymousSolutions,
+  isPeerReviewTimeoutError,
+  parseRecommendedPlanLabel,
+  rehydrateFrozenSolutionsFromChat,
+  resolvePeerReviewSolutionLink,
+  type FrozenAnonymousSolution,
+  type PeerReviewDispatchPlan,
+  type ScopedPeerReviewApproval,
+  type Stage2JudgeDispatchPlan,
+} from "@/services/peerReview";
 import {
   acknowledgeSyncOutbox,
   applySyncPatch,
@@ -246,6 +267,9 @@ import type {
   UiLocale,
   UiZoomMode,
   UsageUnitPrice,
+  PeerReviewCriteriaKind,
+  PeerReviewCritiqueRecord,
+  PeerReviewSessionRecord,
 } from "@/types/workbench";
 import {
   createId,
@@ -504,7 +528,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.3.1");
+  const appVersion = ref<string>("1.3.2");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -577,6 +601,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const deletedMessageTombstones = reactive<Record<string, string>>({});
   const deletedMemoryTombstones = reactive<Record<string, string>>({});
   const turnAdoptionsByChat = reactive<Record<string, Record<string, TurnAdoptionRecord>>>({});
+  const peerReviewsByMessageId = reactive<Record<string, PeerReviewSessionRecord>>({});
   const viewingVersionByMsgId = reactive<Record<string, string>>({});
   const syncStatus = ref<"idle" | "syncing" | "synced" | "warning" | "error">("idle");
   const syncStatusMessage = ref<string>("");
@@ -605,6 +630,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   let syncPollTimer: number | null = null;
   const DEFAULT_SYNC_INTERVAL_MINUTES = 5;
   const DEFAULT_APP_SHORTCUTS: Record<string, string> = {
+    openSettings: "Ctrl+,",
     quickSwitch: "Ctrl+K",
     toggleSidebar: "Ctrl+\\",
     zoomIn: "Ctrl+=",
@@ -1056,6 +1082,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       deletedMemoryTombstones: { ...deletedMemoryTombstones },
       turnAdoptionsByChat: JSON.parse(JSON.stringify(turnAdoptionsByChat)),
       projectMemories: projectMemories.value.map((m) => ({ ...m })),
+      peerReviewsByMessageId: JSON.parse(JSON.stringify(peerReviewsByMessageId)),
       engineProviders: JSON.parse(JSON.stringify(engineProviders.value)),
       bots: JSON.parse(JSON.stringify(bots.value)),
       group: groups.value[0] || group.value,
@@ -1221,6 +1248,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       for (const [cid, byTurn] of Object.entries(loaded.turnAdoptionsByChat)) {
         if (byTurn && typeof byTurn === "object") {
           turnAdoptionsByChat[cid] = JSON.parse(JSON.stringify(byTurn));
+        }
+      }
+    }
+    if (loaded.peerReviewsByMessageId) {
+      for (const [mid, rec] of Object.entries(loaded.peerReviewsByMessageId)) {
+        if (rec && typeof rec === "object" && !deletedMessageTombstones[mid]) {
+          peerReviewsByMessageId[mid] = JSON.parse(JSON.stringify(rec));
         }
       }
     }
@@ -1524,7 +1558,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void refreshSyncPassphraseStatus();
     }
     rescheduleSyncPollTimer();
-    void getAppVersionNative("1.3.1").then((ver) => {
+    void getAppVersionNative("1.3.2").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     if (typeof window !== "undefined") {
@@ -2096,7 +2130,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     cancelQueuedBotsIfTriggerDeleted(chatId, idSet);
 
-    for (const id of cleanIds) deletedMessageTombstones[id] = deletedAt;
+    for (const id of cleanIds) {
+      deletedMessageTombstones[id] = deletedAt;
+      if (peerReviewsByMessageId[id]) {
+        delete peerReviewsByMessageId[id];
+      }
+    }
     for (const op of ops) enqueueSyncOp(spaceKey, op);
     // P-02: If any deleted message was an adopted reply, clear adoption and restore non-manual peer exclusions.
     const chatAdoptions = turnAdoptionsByChat[chatId];
@@ -7643,6 +7682,838 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     judgeModalState.value = null;
   }
 
+  // --- REV-01 & REV-02: Anonymous Cross-Review & Synthesis Verdict ---
+  const peerReviewModalState = ref<{
+    open: boolean;
+    chatId: string;
+    triggerMessageId?: string;
+    triggerUserText?: string;
+    replies: ChatMessage[];
+  } | null>(null);
+  const runningPeerReview = ref<boolean>(false);
+  const runningPeerReviewJudgeMsgId = ref<string | null>(null);
+
+  interface PeerReviewSelectionInputDTO {
+    messageId: string;
+    selectedVersionId?: string;
+    excerptLimitChars?: number | null;
+    allowExcludedForSingleReview?: boolean;
+  }
+
+  interface PeerReviewStage1RequestDTO {
+    chatId: string;
+    triggerMessageId?: string;
+    triggerUserText?: string;
+    includeTriggerPrompt?: boolean;
+    selections: PeerReviewSelectionInputDTO[];
+    reviewerBotIds: string[];
+    judgeBotId: string;
+    criteria: PeerReviewCriteriaKind;
+    customCriteriaText?: string;
+    shuffleOrder?: boolean;
+    rng?: () => number;
+  }
+
+  const pendingPeerReviewStage1 = shallowRef<{
+    request: PeerReviewStage1RequestDTO;
+    plan: PeerReviewDispatchPlan;
+    approval: ScopedPeerReviewApproval;
+  } | null>(null);
+
+  const pendingPeerReviewStage2 = shallowRef<{
+    reviewMessageId: string;
+    frozenSolutions: FrozenAnonymousSolution[];
+    plan: Stage2JudgeDispatchPlan;
+    approval: ScopedPeerReviewApproval;
+  } | null>(null);
+
+  function openPeerReviewModal(payload: {
+    chatId: string;
+    triggerMessageId?: string;
+    triggerUserText?: string;
+    replies: ChatMessage[];
+  }): void {
+    const validReplies = (payload.replies || []).filter(
+      (r) => r && !r.deletedAt && r.kind !== "context_divider" && r.senderType === "bot",
+    );
+    if (validReplies.length < 2) {
+      showToast(msgText("atLeastTwoBotRepliesAreRequired"));
+      return;
+    }
+    pendingPeerReviewStage1.value?.approval.cancel();
+    pendingPeerReviewStage1.value = null;
+    peerReviewModalState.value = {
+      open: true,
+      chatId: payload.chatId,
+      triggerMessageId: payload.triggerMessageId,
+      triggerUserText: payload.triggerUserText,
+      replies: validReplies,
+    };
+  }
+
+  function closePeerReviewModal(): void {
+    pendingPeerReviewStage1.value?.approval.cancel();
+    pendingPeerReviewStage1.value = null;
+    pendingPeerReviewStage2.value?.approval.cancel();
+    pendingPeerReviewStage2.value = null;
+    peerReviewModalState.value = null;
+  }
+
+  function cancelPendingPeerReviewStage1(): void {
+    pendingPeerReviewStage1.value?.approval.cancel();
+    pendingPeerReviewStage1.value = null;
+  }
+
+  function cancelPendingPeerReviewStage2(): void {
+    pendingPeerReviewStage2.value?.approval.cancel();
+    pendingPeerReviewStage2.value = null;
+  }
+
+  function resolveEffectiveReviewModelLabel(bot: BotConfig, chatId: string): string {
+    const req = requirements.value.find((r) => r.chatId === chatId);
+    const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
+    const resolved = resolveBotModelForChat(bot, chatId, proj?.id);
+    return (resolved?.model || bot.api?.model || bot.api?.provider || "").trim();
+  }
+
+  function isReviewTargetAllowedInChat(bot: BotConfig, chatId: string): boolean {
+    const isolation = checkReviewerChannelIsolation(bot, {
+      isOnline: (id) => ensureRuntime(id).status === "online",
+    });
+    if (!isolation.ok) return false;
+    const check = validateChatDispatchTarget({
+      botId: bot.id,
+      chatId,
+      bots: bots.value,
+      groups: groups.value,
+      requirements: requirements.value,
+      projects: projects.value,
+      isOnline: (id) => ensureRuntime(id).status === "online",
+      requireApiBot: true,
+    });
+    return check.ok;
+  }
+
+  function computeLivePeerReviewStage1Plan(
+    request: PeerReviewStage1RequestDTO,
+    lockedOrderByMessageId?: ReadonlyMap<string, number>,
+  ): PeerReviewDispatchPlan {
+    const chatList = messagesByChat[request.chatId] || [];
+    const fallbackList = peerReviewModalState.value?.replies || [];
+    const msgById = new Map<string, ChatMessage>();
+    for (const m of fallbackList) {
+      if (m && !m.deletedAt) msgById.set(m.id, m);
+    }
+    for (const m of chatList) {
+      if (m && !m.deletedAt) msgById.set(m.id, m);
+      else if (m?.deletedAt) msgById.delete(m.id);
+    }
+    const botsById = new Map(bots.value.map((b) => [b.id, b]));
+
+    const rawSelectionInputs = request.selections
+      .map((sel) => {
+        const message = msgById.get(sel.messageId);
+        if (!message) return null;
+        const verList = getMessageVersions(message);
+        const activeVer = getActiveVersion(message);
+        const chosenVer =
+          (sel.selectedVersionId && verList.find((v) => v.versionId === sel.selectedVersionId)) ||
+          activeVer;
+        const authorId = chosenVer.botId || message.botId || "";
+        const bot = authorId ? botsById.get(authorId) || null : null;
+        const effectiveModelLabel = bot
+          ? resolveEffectiveReviewModelLabel(bot, request.chatId)
+          : chosenVer.modelName || message.modelName || "";
+        return {
+          message,
+          selectedVersionId: sel.selectedVersionId,
+          excerptLimitChars: sel.excerptLimitChars ?? null,
+          allowExcludedForSingleReview: Boolean(sel.allowExcludedForSingleReview),
+          bot,
+          effectiveModelLabel,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    let orderedInputs = rawSelectionInputs;
+    let shouldShuffle = Boolean(request.shuffleOrder);
+    if (lockedOrderByMessageId && lockedOrderByMessageId.size > 0) {
+      orderedInputs = [...rawSelectionInputs].sort(
+        (a, b) =>
+          (lockedOrderByMessageId.get(a.message.id) ?? 9999) -
+          (lockedOrderByMessageId.get(b.message.id) ?? 9999),
+      );
+      shouldShuffle = false;
+    }
+
+    const frozenSolutions = freezeAnonymousSolutions(orderedInputs, {
+      shuffle: shouldShuffle,
+      rng: request.rng,
+      locale: uiLocale.value,
+    });
+
+    const reviewerBots = request.reviewerBotIds
+      .map((id) => botsById.get(id))
+      .filter((b): b is BotConfig => Boolean(b));
+    const judgeBot = botsById.get(request.judgeBotId) || null;
+
+    return buildPeerReviewDispatchPlan({
+      chatId: request.chatId,
+      triggerUserText: request.triggerUserText,
+      includeTriggerPrompt: request.includeTriggerPrompt !== false,
+      frozenSolutions,
+      reviewerBots,
+      judgeBot,
+      criteria: request.criteria,
+      customCriteriaText: request.customCriteriaText,
+      shareGroupContext: isGroupContextShared(request.chatId),
+      budgetLimitTokens: budgetLimitForPreset(contextBudgetPreset.value),
+      locale: uiLocale.value,
+      resolveModel: (bot) => resolveEffectiveReviewModelLabel(bot, request.chatId),
+      isOnline: (botId) => {
+        const b = botsById.get(botId);
+        return Boolean(b && isReviewTargetAllowedInChat(b, request.chatId));
+      },
+    });
+  }
+
+  function preparePeerReviewStage1(request: PeerReviewStage1RequestDTO): {
+    ok: boolean;
+    plan: PeerReviewDispatchPlan;
+    approvalTokenId?: string;
+    reason?: string;
+  } {
+    pendingPeerReviewStage1.value?.approval.cancel();
+    pendingPeerReviewStage1.value = null;
+
+    const plan = computeLivePeerReviewStage1Plan(request);
+    if (!plan.canRunCrossReview) {
+      return {
+        ok: false,
+        plan,
+        reason: plan.invalidCode || "cannot_run_cross_review",
+      };
+    }
+
+    // P-04 / R-04 / R-17: Always issue a fresh single-use cross-model review approval token;
+    // remembered normal first-time acknowledgements (`externalSendAckBotIds`) NEVER skip this step.
+    const approval = createScopedPeerReviewApproval({
+      stage: "review",
+      chatId: request.chatId,
+      fingerprint: plan.fingerprint,
+    });
+    pendingPeerReviewStage1.value = {
+      request: {
+        ...request,
+        selections: request.selections.map((s) => ({ ...s })),
+        reviewerBotIds: [...request.reviewerBotIds],
+      },
+      plan,
+      approval,
+    };
+    return {
+      ok: true,
+      plan,
+      approvalTokenId: approval.tokenId,
+    };
+  }
+
+  function preparePeerReviewStage2Judge(
+    reviewMessageId: string,
+    overrideJudgeBotId?: string,
+  ): {
+    ok: boolean;
+    plan: Stage2JudgeDispatchPlan | null;
+    approvalTokenId?: string;
+    reason?: string;
+  } {
+    pendingPeerReviewStage2.value?.approval.cancel();
+    pendingPeerReviewStage2.value = null;
+
+    const session = peerReviewsByMessageId[reviewMessageId];
+    if (!session) {
+      return { ok: false, plan: null, reason: "review_not_found" };
+    }
+    const chatList = messagesByChat[session.chatId] || [];
+    const { solutions: frozenSolutions } = rehydrateFrozenSolutionsFromChat(
+      session.solutions,
+      chatList,
+      uiLocale.value,
+    );
+    const targetJudgeId = overrideJudgeBotId || session.verdict?.judgeBotId || "";
+    const botsById = new Map(bots.value.map((b) => [b.id, b]));
+    const judgeBot = botsById.get(targetJudgeId) || null;
+
+    const plan = buildStage2JudgePlan({
+      chatId: session.chatId,
+      triggerUserText: session.triggerQuestionExcerpt,
+      includeTriggerPrompt: Boolean(session.triggerQuestionExcerpt),
+      frozenSolutions,
+      critiques: session.critiques,
+      judgeBot,
+      criteria: session.criteria,
+      customCriteriaText: session.customCriteriaText,
+      shareGroupContext: isGroupContextShared(session.chatId),
+      locale: uiLocale.value,
+      resolveModel: (bot) => resolveEffectiveReviewModelLabel(bot, session.chatId),
+      isOnline: (botId) => {
+        const b = botsById.get(botId);
+        return Boolean(b && isReviewTargetAllowedInChat(b, session.chatId));
+      },
+    });
+
+    if (!plan.canRunJudge) {
+      return {
+        ok: false,
+        plan,
+        reason: plan.invalidCode || "cannot_run_judge",
+      };
+    }
+
+    const approval = createScopedPeerReviewApproval({
+      stage: "judge",
+      chatId: session.chatId,
+      fingerprint: plan.fingerprint,
+    });
+    pendingPeerReviewStage2.value = {
+      reviewMessageId,
+      frozenSolutions,
+      plan,
+      approval,
+    };
+    return {
+      ok: true,
+      plan,
+      approvalTokenId: approval.tokenId,
+    };
+  }
+
+  async function confirmPeerReviewStage1(): Promise<{
+    ok: boolean;
+    reason?: string;
+    reviewMessageId?: string;
+    stage2Ready?: boolean;
+  }> {
+    const pending = pendingPeerReviewStage1.value;
+    if (!pending) {
+      return { ok: false, reason: "no_pending_approval" };
+    }
+
+    // Lock frozen presentation order by messageId so re-computing live plan checks content/model drift
+    // deterministically without re-randomizing the shuffled labels.
+    const lockedOrder = new Map<string, number>();
+    pending.plan.frozenSolutions.forEach((sol, idx) => {
+      lockedOrder.set(sol.ref.messageId, idx);
+    });
+    const livePlan = computeLivePeerReviewStage1Plan(pending.request, lockedOrder);
+    const activeCid = activeChatId.value || pending.request.chatId;
+
+    // Atomic synchronous consumption BEFORE any `await` so concurrent double-clicks dispatch at most once (R-17).
+    const consumed = pending.approval.consume(activeCid, livePlan.fingerprint);
+    pendingPeerReviewStage1.value = null;
+    if (!consumed.ok) {
+      if (consumed.reason === "chat_mismatch") {
+        showToast(msgText("chatChangedSendingCanceled"));
+      } else if (consumed.reason === "fingerprint_drift") {
+        showToast(t("peerReview.toastConfirmDrift"), 4200);
+      }
+      return { ok: false, reason: consumed.reason };
+    }
+    if (!livePlan.canRunCrossReview) {
+      return { ok: false, reason: livePlan.invalidCode || "invalid_plan" };
+    }
+
+    const req = requirements.value.find((r) => r.chatId === pending.request.chatId);
+    const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
+
+    runningPeerReview.value = true;
+    try {
+      const critiqueResults = await Promise.all(
+        livePlan.assignments.map(async (assignment): Promise<PeerReviewCritiqueRecord> => {
+          const revBot = assignment.reviewer;
+          const revApi = revBot.api;
+          if (!revApi) {
+            return {
+              slotLabel: assignment.slotLabel,
+              reviewerBotId: revBot.id,
+              reviewerName: revBot.name,
+              reviewerAvatar: revBot.avatar,
+              modelLabel: assignment.effectiveModelLabel,
+              assignedLabels: [...assignment.assignedLabels],
+              excludedOwnLabels: [...assignment.excludedOwnLabels],
+              status: "failed",
+              text: "",
+              error: "Missing API profile",
+            };
+          }
+          const resolvedModel = resolveBotModelForChat(revBot, pending.request.chatId, proj?.id);
+          const resolvedEffort = resolveBotReasoningForChat(revBot, pending.request.chatId);
+          // PRD §4.2: Strictly force read-only `plan`, disconnected from project `workDir` and MCP tools!
+          const isolatedProfile = buildIsolatedReviewApiProfile(
+            revApi,
+            resolvedModel?.model,
+            resolvedEffort.effort,
+          );
+          const reqId = createId("prv");
+          const progKey = `peer_rev:${pending.request.chatId}:${assignment.slotLabel}`;
+          progressByKey[progKey] = {
+            progressId: reqId,
+            chatId: pending.request.chatId,
+            botId: revBot.id,
+            displayName: `${revBot.name} (${t("peerReview.reviewerSlotBadge", { slot: assignment.slotLabel })})`,
+            text: t("peerReview.progressReviewing"),
+            streamingText: "",
+            streamingReasoning: "",
+            startedAt: Date.now(),
+            updatedAt: Date.now(),
+            cancelPhase: "idle",
+            source: "api",
+          };
+          try {
+            const res = await requestApiChat(
+              isolatedProfile,
+              [{ role: "user", content: assignment.prompt }],
+              reqId,
+              (chunk) => {
+                const cur = progressByKey[progKey];
+                if (!cur) return;
+                if (chunk.delta) {
+                  cur.streamingText = (cur.streamingText || "") + chunk.delta;
+                  cur.updatedAt = Date.now();
+                }
+              },
+              undefined, // workDir MUST be undefined so Direct CLIs execute in empty isolated sandbox
+              false, // enableMcp MUST be false
+              undefined,
+              undefined, // authorizedWriteDirs MUST be undefined
+              undefined, // pinnedGitSummary MUST be undefined
+              aiTimeoutMinutes.value,
+            );
+            const cleanText = res.content.trim();
+            if (!cleanText) {
+              return {
+                slotLabel: assignment.slotLabel,
+                reviewerBotId: revBot.id,
+                reviewerName: revBot.name,
+                reviewerAvatar: revBot.avatar,
+                modelLabel: isolatedProfile.model || assignment.effectiveModelLabel,
+                assignedLabels: [...assignment.assignedLabels],
+                excludedOwnLabels: [...assignment.excludedOwnLabels],
+                status: "failed",
+                text: "",
+                error: "Empty critique response",
+                durationMs: res.durationMs,
+                usage: res.usage ?? undefined,
+              };
+            }
+            return {
+              slotLabel: assignment.slotLabel,
+              reviewerBotId: revBot.id,
+              reviewerName: revBot.name,
+              reviewerAvatar: revBot.avatar,
+              modelLabel: isolatedProfile.model || assignment.effectiveModelLabel,
+              assignedLabels: [...assignment.assignedLabels],
+              excludedOwnLabels: [...assignment.excludedOwnLabels],
+              status: "completed",
+              text: cleanText,
+              reasoning: res.reasoning ?? undefined,
+              durationMs: res.durationMs,
+              usage: res.usage ?? undefined,
+              completedAt: new Date().toISOString(),
+            };
+          } catch (err) {
+            const errMsg =
+              err instanceof Error
+                ? err.message
+                : typeof err === "string"
+                  ? err
+                  : msgText("requestError");
+            const isTimeout = isPeerReviewTimeoutError(errMsg);
+            return {
+              slotLabel: assignment.slotLabel,
+              reviewerBotId: revBot.id,
+              reviewerName: revBot.name,
+              reviewerAvatar: revBot.avatar,
+              modelLabel: isolatedProfile.model || assignment.effectiveModelLabel,
+              assignedLabels: [...assignment.assignedLabels],
+              excludedOwnLabels: [...assignment.excludedOwnLabels],
+              status: isTimeout ? "timeout" : "failed",
+              text: "",
+              error: errMsg,
+            };
+          } finally {
+            delete progressByKey[progKey];
+          }
+        }),
+      );
+
+      const now = new Date().toISOString();
+      const reviewMessageId = createId("msg");
+      const completedCount = critiqueResults.filter((c) => c.status === "completed").length;
+      const absentSlots = critiqueResults
+        .filter((c) => c.status !== "completed")
+        .map((c) => c.slotLabel);
+
+      const session: PeerReviewSessionRecord = {
+        reviewId: createId("prev"),
+        reviewMessageId,
+        chatId: pending.request.chatId,
+        triggerMessageId: pending.request.triggerMessageId,
+        triggerQuestionExcerpt:
+          pending.request.includeTriggerPrompt !== false && pending.request.triggerUserText?.trim()
+            ? pending.request.triggerUserText.trim().slice(0, 4000)
+            : undefined,
+        criteria: pending.request.criteria,
+        customCriteriaText: pending.request.customCriteriaText?.trim() || undefined,
+        shuffled: Boolean(pending.request.shuffleOrder),
+        shareGroupContextWasOff: livePlan.shareGroupContextIsOff,
+        hadScopedExcludedInput: livePlan.hadScopedExcludedInput,
+        solutions: livePlan.frozenSolutions.map((s) => ({ ...s.ref })),
+        critiques: critiqueResults,
+        verdict: livePlan.judgeBot
+          ? {
+              judgeBotId: livePlan.judgeBot.id,
+              judgeName: livePlan.judgeBot.name,
+              judgeAvatar: livePlan.judgeBot.avatar,
+              modelLabel: livePlan.judgeEffectiveModelLabel,
+              status: completedCount > 0 ? "pending_confirm" : "skipped",
+              text: "",
+              recommendedLabel: null,
+              absentSlots,
+            }
+          : null,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      peerReviewsByMessageId[reviewMessageId] = session;
+      const judgeOrLead = livePlan.judgeBot || livePlan.assignments[0].reviewer;
+      // P-14 / R-02 / R-04: When group sharing was OFF or an excluded reply was scoped-included
+      // solely for this review, mark the review card excluded from automatic future context by default.
+      const autoExcludeReviewCard =
+        livePlan.shareGroupContextIsOff || livePlan.hadScopedExcludedInput;
+
+      const reviewMsg: ChatMessage = {
+        id: reviewMessageId,
+        chatId: pending.request.chatId,
+        botId: judgeOrLead.id,
+        botHandle: judgeOrLead.api?.handle,
+        seqId: 0,
+        senderType: "bot",
+        senderName: `${t("peerReview.cardSenderBadge")} · ${judgeOrLead.name}`,
+        senderAvatar: "🎭",
+        senderColor: judgeOrLead.color,
+        text: formatPeerReviewCardMarkdown(session, uiLocale.value),
+        ...(autoExcludeReviewCard
+          ? { excludeFromContext: true, manualExcludeFromContext: false }
+          : {}),
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      await appendAndPersistMessage(reviewMsg);
+      await saveState();
+
+      if (completedCount === 0) {
+        peerReviewModalState.value = null;
+        showToast(t("peerReview.toastAllReviewersFailed"), 4800);
+        return { ok: false, reason: "all_reviewers_failed", reviewMessageId };
+      }
+
+      if (livePlan.judgeBot) {
+        const s2 = preparePeerReviewStage2Judge(reviewMessageId, livePlan.judgeBot.id);
+        return {
+          ok: true,
+          reviewMessageId,
+          stage2Ready: s2.ok,
+        };
+      }
+
+      peerReviewModalState.value = null;
+      return { ok: true, reviewMessageId, stage2Ready: false };
+    } finally {
+      runningPeerReview.value = false;
+    }
+  }
+
+  async function confirmPeerReviewStage2Judge(): Promise<{
+    ok: boolean;
+    reason?: string;
+    reviewMessageId?: string;
+    recommendedLabel?: string | null;
+  }> {
+    const pending2 = pendingPeerReviewStage2.value;
+    if (!pending2) {
+      return { ok: false, reason: "no_pending_judge_approval" };
+    }
+    const session = peerReviewsByMessageId[pending2.reviewMessageId];
+    if (!session) {
+      pendingPeerReviewStage2.value = null;
+      return { ok: false, reason: "review_not_found" };
+    }
+
+    const chatList = messagesByChat[session.chatId] || [];
+    const { solutions: liveFrozen } = rehydrateFrozenSolutionsFromChat(
+      session.solutions,
+      chatList,
+      uiLocale.value,
+    );
+    const botsById = new Map(bots.value.map((b) => [b.id, b]));
+    const judgeBot = pending2.plan.judgeBot
+      ? botsById.get(pending2.plan.judgeBot.id) || null
+      : null;
+
+    const liveStage2 = buildStage2JudgePlan({
+      chatId: session.chatId,
+      triggerUserText: session.triggerQuestionExcerpt,
+      includeTriggerPrompt: Boolean(session.triggerQuestionExcerpt),
+      frozenSolutions: liveFrozen,
+      critiques: session.critiques,
+      judgeBot,
+      criteria: session.criteria,
+      customCriteriaText: session.customCriteriaText,
+      shareGroupContext: isGroupContextShared(session.chatId),
+      locale: uiLocale.value,
+      resolveModel: (bot) => resolveEffectiveReviewModelLabel(bot, session.chatId),
+      isOnline: (botId) => {
+        const b = botsById.get(botId);
+        return Boolean(b && isReviewTargetAllowedInChat(b, session.chatId));
+      },
+    });
+
+    const activeCid = activeChatId.value || session.chatId;
+    const consumed = pending2.approval.consume(activeCid, liveStage2.fingerprint);
+    pendingPeerReviewStage2.value = null;
+    if (!consumed.ok) {
+      if (consumed.reason === "chat_mismatch") {
+        showToast(msgText("chatChangedSendingCanceled"));
+      } else if (consumed.reason === "fingerprint_drift") {
+        showToast(t("peerReview.toastConfirmDrift"), 4200);
+      }
+      return { ok: false, reason: consumed.reason };
+    }
+    if (!liveStage2.canRunJudge || !judgeBot || !judgeBot.api) {
+      return { ok: false, reason: liveStage2.invalidCode || "judge_unavailable" };
+    }
+
+    const req = requirements.value.find((r) => r.chatId === session.chatId);
+    const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
+    const resolvedModel = resolveBotModelForChat(judgeBot, session.chatId, proj?.id);
+    const resolvedEffort = resolveBotReasoningForChat(judgeBot, session.chatId);
+    const isolatedJudgeProfile = buildIsolatedReviewApiProfile(
+      judgeBot.api,
+      resolvedModel?.model,
+      resolvedEffort.effort,
+    );
+
+    const absentSlots = session.critiques
+      .filter((c) => c.status !== "completed")
+      .map((c) => c.slotLabel);
+
+    runningPeerReviewJudgeMsgId.value = session.reviewMessageId;
+    const reqId = createId("prjudge");
+    const progKey = `peer_judge:${session.chatId}:${session.reviewMessageId}`;
+    progressByKey[progKey] = {
+      progressId: reqId,
+      chatId: session.chatId,
+      botId: judgeBot.id,
+      displayName: `${judgeBot.name} ⚖️`,
+      text: t("peerReview.progressJudging"),
+      streamingText: "",
+      streamingReasoning: "",
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+      cancelPhase: "idle",
+      source: "api",
+    };
+
+    const persistUpdatedSessionAndCard = async (updatedSession: PeerReviewSessionRecord) => {
+      peerReviewsByMessageId[updatedSession.reviewMessageId] = updatedSession;
+      const list = messagesByChat[updatedSession.chatId] || [];
+      const cardMsg = list.find((m) => m.id === updatedSession.reviewMessageId);
+      const nextText = formatPeerReviewCardMarkdown(updatedSession, uiLocale.value);
+      if (cardMsg) {
+        cardMsg.text = nextText;
+        cardMsg.updatedAt = updatedSession.updatedAt;
+        cardMsg.botId = judgeBot.id;
+        cardMsg.botHandle = judgeBot.api?.handle;
+        cardMsg.senderName = `${t("peerReview.cardSenderBadge")} · ${judgeBot.name}`;
+        if (updatedSession.verdict?.usage) {
+          cardMsg.usage = updatedSession.verdict.usage;
+        }
+        if (updatedSession.verdict?.durationMs) {
+          cardMsg.durationMs = updatedSession.verdict.durationMs;
+        }
+        cardMsg.modelName = isolatedJudgeProfile.model || undefined;
+        await persistMessage(cardMsg);
+      }
+      await saveState();
+    };
+
+    try {
+      const result = await requestApiChat(
+        isolatedJudgeProfile,
+        [{ role: "user", content: liveStage2.prompt }],
+        reqId,
+        (chunk) => {
+          const cur = progressByKey[progKey];
+          if (!cur) return;
+          if (chunk.delta) {
+            cur.streamingText = (cur.streamingText || "") + chunk.delta;
+            cur.updatedAt = Date.now();
+          }
+        },
+        undefined, // workDir = undefined (isolated empty sandbox)
+        false, // enableMcp = false
+        undefined,
+        undefined, // authorizedWriteDirs = undefined
+        undefined, // pinnedGitSummary = undefined
+        aiTimeoutMinutes.value,
+      );
+      const verdictText = result.content.trim();
+      const validLabels = session.solutions.map((s) => s.label);
+      const recommendedLabel = parseRecommendedPlanLabel(verdictText, validLabels);
+      const now = new Date().toISOString();
+
+      const updated: PeerReviewSessionRecord = {
+        ...session,
+        verdict: {
+          judgeBotId: judgeBot.id,
+          judgeName: judgeBot.name,
+          judgeAvatar: judgeBot.avatar,
+          modelLabel: isolatedJudgeProfile.model || liveStage2.judgeEffectiveModelLabel,
+          status: "completed",
+          text: verdictText,
+          reasoning: result.reasoning ?? undefined,
+          recommendedLabel,
+          absentSlots,
+          durationMs: result.durationMs,
+          usage: result.usage ?? undefined,
+          completedAt: now,
+        },
+        updatedAt: now,
+      };
+      await persistUpdatedSessionAndCard(updated);
+      peerReviewModalState.value = null;
+      showToast(t("peerReview.toastCompleted", { judge: judgeBot.name }), 3600);
+      return {
+        ok: true,
+        reviewMessageId: session.reviewMessageId,
+        recommendedLabel,
+      };
+    } catch (err) {
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : typeof err === "string"
+            ? err
+            : msgText("requestError");
+      const now = new Date().toISOString();
+      // REV-02: Judge failure MUST preserve all Stage 1 anonymous critiques in full!
+      const failedSession: PeerReviewSessionRecord = {
+        ...session,
+        verdict: {
+          judgeBotId: judgeBot.id,
+          judgeName: judgeBot.name,
+          judgeAvatar: judgeBot.avatar,
+          modelLabel: isolatedJudgeProfile.model || liveStage2.judgeEffectiveModelLabel,
+          status: "failed",
+          text: "",
+          recommendedLabel: null,
+          absentSlots,
+          error: errMsg,
+          completedAt: now,
+        },
+        updatedAt: now,
+      };
+      await persistUpdatedSessionAndCard(failedSession);
+      peerReviewModalState.value = null;
+      showToast(t("peerReview.toastJudgeFailedCritiquesKept", { err: errMsg }), 5000);
+      return {
+        ok: false,
+        reason: "judge_failed",
+        reviewMessageId: session.reviewMessageId,
+      };
+    } finally {
+      delete progressByKey[progKey];
+      runningPeerReviewJudgeMsgId.value = null;
+    }
+  }
+
+  async function skipPeerReviewStage2Judge(reviewMessageId?: string): Promise<void> {
+    const targetMsgId =
+      reviewMessageId || pendingPeerReviewStage2.value?.reviewMessageId || "";
+    pendingPeerReviewStage2.value?.approval.cancel();
+    pendingPeerReviewStage2.value = null;
+    peerReviewModalState.value = null;
+    if (!targetMsgId) return;
+    const session = peerReviewsByMessageId[targetMsgId];
+    if (!session || !session.verdict || session.verdict.status === "completed") return;
+    const now = new Date().toISOString();
+    const nextSession: PeerReviewSessionRecord = {
+      ...session,
+      verdict: {
+        ...session.verdict,
+        status: "cancelled",
+      },
+      updatedAt: now,
+    };
+    peerReviewsByMessageId[targetMsgId] = nextSession;
+    const list = messagesByChat[session.chatId] || [];
+    const cardMsg = list.find((m) => m.id === targetMsgId);
+    if (cardMsg) {
+      cardMsg.text = formatPeerReviewCardMarkdown(nextSession, uiLocale.value);
+      cardMsg.updatedAt = now;
+      await persistMessage(cardMsg);
+    }
+    await saveState();
+  }
+
+  async function adoptPeerReviewPlan(
+    chatId: string,
+    reviewMessageId: string,
+    label: string,
+  ): Promise<{
+    ok: boolean;
+    reason?: string;
+    adoptedMessageId?: string;
+    adoptedVersionId?: string;
+  }> {
+    const session = peerReviewsByMessageId[reviewMessageId];
+    if (!session || session.chatId !== chatId) {
+      return { ok: false, reason: "review_not_found" };
+    }
+    const solRef = session.solutions.find((s) => s.label === label);
+    if (!solRef) {
+      return { ok: false, reason: "label_not_found" };
+    }
+    const authList = await getAuthoritativeChatMessages(chatId);
+    const link = resolvePeerReviewSolutionLink(solRef, authList);
+    if (link.status !== "ok" || !link.message || !link.version) {
+      showToast(
+        t("peerReview.toastAdoptSourceMissing", {
+          plan: formatPlanTitle(solRef.label, uiLocale.value),
+        }),
+        4200,
+      );
+      return { ok: false, reason: link.status };
+    }
+
+    // Activate the exact frozen version first so shuffled/historical versions adopt deterministically (PRD §4.2).
+    if (!link.isCurrentlyActiveVersion) {
+      await setActiveReplyVersionInChat(chatId, solRef.messageId, solRef.versionId);
+    }
+    const peerMsgIds = session.solutions
+      .map((s) => s.messageId)
+      .filter((id) => id && id !== solRef.messageId);
+    await adoptCompareReply(chatId, solRef.messageId, peerMsgIds);
+    return {
+      ok: true,
+      adoptedMessageId: solRef.messageId,
+      adoptedVersionId: solRef.versionId,
+    };
+  }
+
   async function runQuickJudge(params: {
     chatId: string;
     judgeBotId: string;
@@ -8178,6 +9049,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         localProjects: projects.value,
         localRequirements: requirements.value,
         localProjectMemories: projectMemories.value,
+        localPeerReviewsByMessageId: peerReviewsByMessageId,
+        deletedMessages: deletedMessageTombstones,
         localProjectPaths,
         deletedProjects: deletedProjectTombstones,
         deletedRequirements: deletedRequirementTombstones,
@@ -8194,6 +9067,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         projects.value = mergedState.projects;
         requirements.value = mergedState.requirements;
         projectMemories.value = mergedState.projectMemories;
+        clearReactiveRecord(peerReviewsByMessageId);
+        Object.assign(peerReviewsByMessageId, mergedState.peerReviewsByMessageId);
         Object.assign(localProjectPaths, mergedState.localProjectPaths);
         Object.assign(deletedProjectTombstones, mergedState.deletedProjects);
         Object.assign(deletedRequirementTombstones, mergedState.deletedRequirements);
@@ -8476,6 +9351,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         turnAdoptionsByChat,
         projectMemories: projectMemories.value,
         deletedProjectMemories: deletedMemoryTombstones,
+        peerReviewsByMessageId,
       });
       const stateJson = JSON.stringify(localSnapshot);
       const statePayload = await encodeSyncPayloadForWrite(stateJson, {
@@ -9265,7 +10141,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     clearReactiveRecord(topicModelOverrides);
     clearReactiveRecord(topicReasoningOverrides);
     clearReactiveRecord(peerReplyPolicyByChat);
+    pendingPeerReviewStage1.value?.approval.cancel();
+    pendingPeerReviewStage1.value = null;
+    pendingPeerReviewStage2.value?.approval.cancel();
+    pendingPeerReviewStage2.value = null;
+    peerReviewModalState.value = null;
     clearReactiveRecord(turnAdoptionsByChat);
+    clearReactiveRecord(peerReviewsByMessageId);
     clearReactiveRecord(viewingVersionByMsgId);
     clearReactiveRecord(localProjectPaths);
     clearReactiveRecord(deletedProjectTombstones);
@@ -9317,6 +10199,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       for (const [cid, byTurn] of Object.entries(loaded.turnAdoptionsByChat)) {
         if (byTurn && typeof byTurn === "object") {
           turnAdoptionsByChat[cid] = JSON.parse(JSON.stringify(byTurn));
+        }
+      }
+    }
+    if (loaded.peerReviewsByMessageId) {
+      for (const [mid, rec] of Object.entries(loaded.peerReviewsByMessageId)) {
+        if (rec && typeof rec === "object" && !deletedMessageTombstones[mid]) {
+          peerReviewsByMessageId[mid] = JSON.parse(JSON.stringify(rec));
         }
       }
     }
@@ -10001,6 +10890,23 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     openJudgeModal,
     closeJudgeModal,
     runQuickJudge,
+    peerReviewsByMessageId,
+    peerReviewModalState,
+    runningPeerReview,
+    runningPeerReviewJudgeMsgId,
+    pendingPeerReviewStage1,
+    pendingPeerReviewStage2,
+    openPeerReviewModal,
+    closePeerReviewModal,
+    cancelPendingPeerReviewStage1,
+    cancelPendingPeerReviewStage2,
+    preparePeerReviewStage1,
+    confirmPeerReviewStage1,
+    preparePeerReviewStage2Judge,
+    confirmPeerReviewStage2Judge,
+    skipPeerReviewStage2Judge,
+    adoptPeerReviewPlan,
+    extractPeerReviewCandidates,
     syncConfig,
     localProjectPaths,
     syncStatus,

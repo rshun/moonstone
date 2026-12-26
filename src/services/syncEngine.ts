@@ -1,4 +1,5 @@
 import { msgText } from "../i18n/messages.ts";
+import { mergePeerReviewsForSync } from "./peerReview.ts";
 import { mergeProjectMemoriesForSync } from "./projectMemory.ts";
 import { mergeReplyVersionsUnion, mergeTurnAdoptionRecord } from "./replyVersions.ts";
 import type {
@@ -6,6 +7,7 @@ import type {
   ChatMessage,
   LocalProjectPathBinding,
   PeerReplyContextPolicy,
+  PeerReviewSessionRecord,
   ProjectItem,
   ProjectMemoryItem,
   QuarantinedSyncEvent,
@@ -1153,6 +1155,7 @@ export function buildSyncStateSnapshot(input: {
   turnAdoptionsByChat?: Record<string, Record<string, TurnAdoptionRecord>>;
   projectMemories?: ProjectMemoryItem[];
   deletedProjectMemories?: Record<string, string>;
+  peerReviewsByMessageId?: Record<string, PeerReviewSessionRecord>;
 }): SyncDeviceState {
   const sanitizedProjects: ProjectItem[] = input.projects.map((p) => {
     const repoHint = inferRepoHintFromWorkDir(p.workDir, p.repoHint);
@@ -1187,6 +1190,9 @@ export function buildSyncStateSnapshot(input: {
       : {}),
     ...(input.deletedProjectMemories
       ? { deletedProjectMemories: { ...input.deletedProjectMemories } }
+      : {}),
+    ...(input.peerReviewsByMessageId && Object.keys(input.peerReviewsByMessageId).length > 0
+      ? { peerReviewsByMessageId: JSON.parse(JSON.stringify(input.peerReviewsByMessageId)) }
       : {}),
   };
 }
@@ -1229,6 +1235,7 @@ export interface MergedSyncStateResult {
   projects: ProjectItem[];
   requirements: RequirementItem[];
   projectMemories: ProjectMemoryItem[];
+  peerReviewsByMessageId: Record<string, PeerReviewSessionRecord>;
   localProjectPaths: Record<string, LocalProjectPathBinding>;
   deletedProjects: Record<string, string>;
   deletedRequirements: Record<string, string>;
@@ -1244,6 +1251,8 @@ export function mergeSyncStates(input: {
   localProjects: ProjectItem[];
   localRequirements: RequirementItem[];
   localProjectMemories?: ProjectMemoryItem[];
+  localPeerReviewsByMessageId?: Record<string, PeerReviewSessionRecord>;
+  deletedMessages?: Record<string, string>;
   localProjectPaths: Record<string, LocalProjectPathBinding>;
   deletedProjects: Record<string, string>;
   deletedRequirements: Record<string, string>;
@@ -1402,10 +1411,30 @@ export function mergeSyncStates(input: {
     changed = true;
   }
 
+  let mergedPeerReviews: Record<string, PeerReviewSessionRecord> = {
+    ...(input.localPeerReviewsByMessageId || {}),
+  };
+  for (const rs of input.remoteStates) {
+    if (rs.peerReviewsByMessageId && Object.keys(rs.peerReviewsByMessageId).length > 0) {
+      mergedPeerReviews = mergePeerReviewsForSync({
+        localReviews: mergedPeerReviews,
+        remoteReviews: rs.peerReviewsByMessageId,
+        deletedMessageTombstones: input.deletedMessages,
+      });
+    }
+  }
+  if (
+    JSON.stringify(mergedPeerReviews) !==
+    JSON.stringify(input.localPeerReviewsByMessageId || {})
+  ) {
+    changed = true;
+  }
+
   return {
     projects: Array.from(projectMap.values()),
     requirements: Array.from(reqMap.values()),
     projectMemories: mergedMemories.memories,
+    peerReviewsByMessageId: mergedPeerReviews,
     localProjectPaths: nextLocalPaths,
     deletedProjects: nextDeletedProj,
     deletedRequirements: nextDeletedReq,

@@ -112,6 +112,23 @@ export async function deleteApiSecret(secretId: string): Promise<void> {
   return tauriInvoke("delete_api_secret", { secretId });
 }
 
+type ApiChatTestMockFn = (params: {
+  profile: ApiProfile;
+  messages: { role: "system" | "user" | "assistant"; content: string; images?: ApiImageInput[] }[];
+  requestId: string;
+  workDir?: string;
+  enableMcp?: boolean;
+  authorizedWriteDirs?: string[];
+  pinnedGitSummary?: string | null;
+  timeoutMinutes?: number | null;
+}) => Promise<ApiChatResult> | ApiChatResult;
+
+let mockApiChatForTests: ApiChatTestMockFn | null = null;
+
+export function setApiChatMockForTests(fn: ApiChatTestMockFn | null): void {
+  mockApiChatForTests = fn;
+}
+
 export async function requestApiChat(
   profile: ApiProfile,
   messages: { role: "system" | "user" | "assistant"; content: string; images?: ApiImageInput[] }[],
@@ -132,6 +149,19 @@ export async function requestApiChat(
           profile.timeoutMinutes > 0
         ? Math.round(profile.timeoutMinutes)
         : null;
+  if (mockApiChatForTests) {
+    if (isCurrent && !isCurrent()) throw new Error(msgText("requestCanceled"));
+    return await mockApiChatForTests({
+      profile,
+      messages,
+      requestId,
+      workDir,
+      enableMcp,
+      authorizedWriteDirs,
+      pinnedGitSummary,
+      timeoutMinutes: effectiveTimeoutMinutes,
+    });
+  }
   if (!isTauriRuntime() || !onChunk) {
     return tauriInvoke<ApiChatResult>("api_chat", {
       profile,
@@ -1414,7 +1444,7 @@ export async function listSystemFontsNative(refresh = false): Promise<SystemFont
   return [];
 }
 
-export async function getAppVersionNative(fallback = "1.3.1"): Promise<string> {
+export async function getAppVersionNative(fallback = "1.3.2"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -1426,7 +1456,7 @@ export async function getAppVersionNative(fallback = "1.3.1"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "1.3.1"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "1.3.2"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }
@@ -1904,6 +1934,7 @@ function projectPortableWorkbenchFallback(rawJson: string | null): {
     "groupFolded",
     "groupFoldedById",
     "messageFontSize",
+    "messageFontFamily",
     "closeToTray",
     "globalShortcut",
     "customShortcuts",
@@ -1919,6 +1950,7 @@ function projectPortableWorkbenchFallback(rawJson: string | null): {
     "contextBudgetPreset",
     "usageUnitPrices",
     "turnAdoptionsByChat",
+    "peerReviewsByMessageId",
     "unreadByChat",
     "activeTarget",
   ]) {
@@ -2477,7 +2509,7 @@ export async function createWorkbenchBackupNative(
   const manifest: BackupManifestV1 = {
     formatVersion: "moonstone.backup.v1",
     minReaderVersion: "1.2.5",
-    appVersion: "1.3.1",
+    appVersion: "1.3.2",
     createdAt: new Date().toISOString(),
     backupStatus: degradedMessageCount > 0 ? "partial" : "complete",
     contentSha256,

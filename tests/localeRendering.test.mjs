@@ -80,9 +80,35 @@ test("workbench components render in both languages with the same store", async 
       },
     );
     store.projectMemoryModalProjectId = "proj_demo";
+    store.peerReviewModalState = {
+      open: true,
+      chatId: "grp:proj_demo:req_1",
+      triggerUserText: "Compare plans",
+      replies: [
+        {
+          id: "m_pr_1",
+          chatId: "grp:proj_demo:req_1",
+          botId: "b1",
+          senderType: "bot",
+          senderName: "Model One",
+          text: "Plan one approach",
+          createdAt: "2026-12-26T00:00:00Z",
+        },
+        {
+          id: "m_pr_2",
+          chatId: "grp:proj_demo:req_1",
+          botId: "b2",
+          senderType: "bot",
+          senderName: "Model Two",
+          text: "Plan two approach",
+          createdAt: "2026-12-26T00:01:00Z",
+        },
+      ],
+    };
     const renderCases = [
       { name: "PromptPresetModal", props: { open: true, target: { scope: "topic", chatId: "test", title: "Demo" } } },
       { name: "ProjectMemoryModal", props: {} },
+      { name: "PeerReviewModal", props: {} },
       { name: "AppUpdateModal", props: {} },
       { name: "SafetyGateModal", props: {} },
       { name: "TopicOutlinePopover", props: { open: true } },

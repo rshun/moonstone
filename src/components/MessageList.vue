@@ -4,6 +4,10 @@ import { msgText, diagnostic, botReplyText, inlineLabel, quoteSender } from "@/i
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n } from "@/i18n";
 import { groupMessagesForDisplay, type CompareDisplayItem } from "@/services/compare";
+import {
+  formatPlanTitle,
+  resolvePeerReviewSolutionLink,
+} from "@/services/peerReview";
 import { buildReviewPayloadFromSummary } from "@/services/gitSnapshot";
 import { getMessageVersions, getViewingVersion } from "@/services/replyVersions";
 import { useWorkbenchStore } from "@/stores/workbench";
@@ -46,6 +50,11 @@ const { t, locale } = useI18n();
 function senderLabel(msg: ChatMessage): string {
   if (msg.senderType === "user" && ["你", "You"].includes(msg.senderName)) return msgText("you");
   if (msg.senderType === "system" && ["系统", "System"].includes(msg.senderName)) return msgText("system");
+  const pr = store.peerReviewsByMessageId[msg.id];
+  if (pr) {
+    const lead = pr.verdict?.judgeName || pr.critiques[0]?.reviewerName || "";
+    return lead ? `${t("peerReview.cardSenderBadge")} · ${lead}` : t("peerReview.cardSenderBadge");
+  }
   return msg.senderName;
 }
 const containerRef = ref<HTMLElement | null>(null);
@@ -760,17 +769,29 @@ const hasOlderHidden = computed(
 const hasNewerHidden = computed(() => Boolean(store.activeChatWindowState?.hasMoreAfter));
 
 const compareDisplayItems = computed<CompareDisplayItem[]>(() =>
-  groupMessagesForDisplay(renderedMessages.value, isCompareGridMode.value),
+  groupMessagesForDisplay(
+    renderedMessages.value,
+    isCompareGridMode.value,
+    (m) => Boolean(store.peerReviewsByMessageId[m.id]),
+  ),
 );
 
 const timelineMultiBotTurns = computed(() => {
-  const map = new Map<string, { triggerUserText?: string; replies: ChatMessage[] }>();
+  const map = new Map<
+    string,
+    { triggerMessageId?: string; triggerUserText?: string; replies: ChatMessage[] }
+  >();
   if (!isGroupView.value || isCompareGridMode.value) return map;
-  const groups = groupMessagesForDisplay(renderedMessages.value, true);
+  const groups = groupMessagesForDisplay(
+    renderedMessages.value,
+    true,
+    (m) => Boolean(store.peerReviewsByMessageId[m.id]),
+  );
   for (const item of groups) {
     if (item.kind === "compare_group" && item.replies.length >= 2) {
       const last = item.replies[item.replies.length - 1];
       map.set(last.id, {
+        triggerMessageId: item.triggerUserMessage?.id,
         triggerUserText: item.triggerUserMessage?.text,
         replies: item.replies,
       });
@@ -778,6 +799,40 @@ const timelineMultiBotTurns = computed(() => {
   }
   return map;
 });
+
+const expandedCritiquesByReviewMsgId = ref<Record<string, boolean>>({});
+
+function peerReviewSessionFor(msg: ChatMessage) {
+  return store.peerReviewsByMessageId[msg.id] || null;
+}
+
+function isPeerReviewCritiquesOpen(msg: ChatMessage): boolean {
+  const session = peerReviewSessionFor(msg);
+  if (!session) return false;
+  const explicit = expandedCritiquesByReviewMsgId.value[msg.id];
+  if (explicit !== undefined) return explicit;
+  // Default open whenever verdict has not completed so critiques are immediately readable!
+  return session.verdict?.status !== "completed";
+}
+
+function togglePeerReviewCritiques(msgId: string, currentOpen: boolean): void {
+  expandedCritiquesByReviewMsgId.value = {
+    ...expandedCritiquesByReviewMsgId.value,
+    [msgId]: !currentOpen,
+  };
+}
+
+function isPeerReviewPlanAdopted(
+  chatId: string,
+  solRef: { messageId: string; versionId: string },
+): boolean {
+  const adoption = store.getTurnAdoptionForMessage(chatId, solRef.messageId);
+  return (
+    adoption.status === "adopted" &&
+    adoption.adoptedMessageId === solRef.messageId &&
+    (!adoption.adoptedVersionId || adoption.adoptedVersionId === solRef.versionId)
+  );
+}
 
 const timelinePeerRepliesByMsgId = computed(() => {
   const map = new Map<string, ChatMessage[]>();
@@ -1581,19 +1636,36 @@ onBeforeUnmount(() => {
         <div v-if="item.kind === 'compare_group'" class="mf-compare-group">
           <div class="mf-compare-bar">
             <span>{{ t("msg.compareBanner", { count: item.replies.length }) }}</span>
-            <button
-              type="button"
-              class="mf-mini-btn primary"
-              @click="
-                store.openJudgeModal({
-                  chatId: store.activeChatId || '',
-                  triggerUserText: item.triggerUserMessage?.text,
-                  replies: item.replies,
-                })
-              "
-            >
-              {{ t("msg.quickJudgeBtn") }}
-            </button>
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+              <button
+                type="button"
+                class="mf-mini-btn"
+                data-testid="open-peer-review-btn"
+                @click="
+                  store.openPeerReviewModal({
+                    chatId: store.activeChatId || '',
+                    triggerMessageId: item.triggerUserMessage?.id,
+                    triggerUserText: item.triggerUserMessage?.text,
+                    replies: item.replies,
+                  })
+                "
+              >
+                {{ t("msg.peerReviewBtn") }}
+              </button>
+              <button
+                type="button"
+                class="mf-mini-btn primary"
+                @click="
+                  store.openJudgeModal({
+                    chatId: store.activeChatId || '',
+                    triggerUserText: item.triggerUserMessage?.text,
+                    replies: item.replies,
+                  })
+                "
+              >
+                {{ t("msg.quickJudgeBtn") }}
+              </button>
+            </div>
           </div>
           <div class="mf-compare-grid">
             <div
@@ -1607,7 +1679,7 @@ onBeforeUnmount(() => {
               <div class="mf-compare-col-head">
                 <div class="mf-compare-col-title">
                   <BotAvatar :bot-id="msg.botId" :fallback="msg.senderAvatar" :color="msg.senderColor" />
-                  <span class="mf-sender-name">{{ senderLabel(msg) }}</span>
+                  <span class="mf-sender-name" :title="senderLabel(msg)">{{ senderLabel(msg) }}</span>
                   <span class="mf-msg-time">{{ formatTime(msg.createdAt) }}</span>
                 </div>
                 <div class="mf-compare-col-actions">
@@ -2463,7 +2535,246 @@ onBeforeUnmount(() => {
           <div class="mf-markdown mf-reasoning-body" v-html="renderMarkdown(viewingMeta(msg).version.reasoning!)" />
         </details>
 
-        <template v-if="viewingMeta(msg).version.text">
+        <!-- Interactive Anonymous Cross-Review & Verdict Card (REV-01 & REV-02) -->
+        <div
+          v-if="peerReviewSessionFor(msg)"
+          class="mf-peer-review-card"
+          data-testid="peer-review-card"
+          @click.stop
+        >
+          <div class="mf-peer-review-card-head">
+            <strong>🎭 {{ t("peerReview.cardTitle") }}</strong>
+            <span
+              v-if="
+                peerReviewSessionFor(msg)!.shareGroupContextWasOff ||
+                peerReviewSessionFor(msg)!.hadScopedExcludedInput
+              "
+              class="mf-pill-subtle"
+            >
+              {{ t("peerReview.cardExcludedContextBadge") }}
+            </span>
+          </div>
+
+          <!-- Frozen Solution Mapping & 1-Click Adoption -->
+          <div class="mf-peer-review-mapping-box">
+            <div class="mf-muted" style="font-size: 11.5px; margin-bottom: 6px">
+              {{ t("peerReview.mappingHeading") }}
+            </div>
+            <div class="mf-peer-review-mapping-grid">
+              <div
+                v-for="sol in peerReviewSessionFor(msg)!.solutions"
+                :key="`pr_sol_${msg.id}_${sol.label}`"
+                class="mf-peer-review-plan-pill"
+                :class="{
+                  recommended:
+                    peerReviewSessionFor(msg)!.verdict?.recommendedLabel === sol.label,
+                }"
+              >
+                <div class="mf-peer-review-plan-info">
+                  <strong>{{ formatPlanTitle(sol.label, locale) }}</strong>
+                  <span class="mf-muted">→ {{ sol.authorName }} (v{{ sol.versionIndex }})</span>
+                  <span
+                    v-if="
+                      peerReviewSessionFor(msg)!.verdict?.recommendedLabel === sol.label
+                    "
+                    class="mf-pill-subtle mf-pill-recommend"
+                  >
+                    {{ t("peerReview.recommendedTag") }}
+                  </span>
+                </div>
+                <div class="mf-peer-review-plan-actions">
+                  <span
+                    v-if="
+                      resolvePeerReviewSolutionLink(sol, store.activeMessages).status !==
+                      'ok'
+                    "
+                    class="mf-pill-subtle mf-pill-warn"
+                  >
+                    {{ t("peerReview.sourceDeletedTag") }}
+                  </span>
+                  <span
+                    v-else-if="isPeerReviewPlanAdopted(msg.chatId, sol)"
+                    class="mf-pill-subtle mf-pill-adopted"
+                  >
+                    {{ t("peerReview.adoptedPlanTag") }}
+                  </span>
+                  <button
+                    v-else
+                    type="button"
+                    class="mf-mini-btn primary"
+                    :data-testid="`adopt-peer-plan-${sol.label}`"
+                    @click="void store.adoptPeerReviewPlan(msg.chatId, msg.id, sol.label)"
+                  >
+                    {{
+                      t("peerReview.adoptPlanBtn", {
+                        plan: formatPlanTitle(sol.label, locale),
+                      })
+                    }}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Absent Reviewers Notice -->
+          <div
+            v-if="(peerReviewSessionFor(msg)!.verdict?.absentSlots?.length ?? 0) > 0"
+            class="mf-peer-review-absent-banner"
+          >
+            {{
+              t("peerReview.absentSummaryWarn", {
+                slots: peerReviewSessionFor(msg)!.verdict!.absentSlots.join(", "),
+              })
+            }}
+          </div>
+
+          <!-- Stage 2 Synthesis Verdict -->
+          <div v-if="peerReviewSessionFor(msg)!.verdict" class="mf-peer-review-verdict-box">
+            <template v-if="peerReviewSessionFor(msg)!.verdict!.status === 'completed'">
+              <div class="mf-peer-review-subhead">
+                {{
+                  t("peerReview.verdictHeading", {
+                    judge: peerReviewSessionFor(msg)!.verdict!.judgeName,
+                  })
+                }}
+              </div>
+              <!-- eslint-disable-next-line vue/no-v-html -->
+              <div
+                class="mf-markdown"
+                v-html="renderMarkdown(peerReviewSessionFor(msg)!.verdict!.text)"
+              />
+            </template>
+
+            <div
+              v-else-if="peerReviewSessionFor(msg)!.verdict!.status === 'pending_confirm'"
+              class="mf-peer-review-status-bar"
+            >
+              <span>{{ t("peerReview.verdictPendingBanner") }}</span>
+              <button
+                type="button"
+                class="mf-mini-btn primary"
+                @click="store.preparePeerReviewStage2Judge(msg.id)"
+              >
+                {{ t("peerReview.runJudgeNowBtn") }}
+              </button>
+            </div>
+
+            <div
+              v-else-if="peerReviewSessionFor(msg)!.verdict!.status === 'failed'"
+              class="mf-peer-review-status-bar is-error"
+            >
+              <span>
+                {{
+                  t("peerReview.verdictFailedBanner", {
+                    err: peerReviewSessionFor(msg)!.verdict!.error || "-",
+                  })
+                }}
+              </span>
+              <button
+                type="button"
+                class="mf-mini-btn primary"
+                @click="store.preparePeerReviewStage2Judge(msg.id)"
+              >
+                {{ t("peerReview.retryJudgeBtn") }}
+              </button>
+            </div>
+
+            <div
+              v-else-if="peerReviewSessionFor(msg)!.verdict!.status === 'cancelled'"
+              class="mf-peer-review-status-bar"
+            >
+              <span>{{ t("peerReview.verdictCancelledBanner") }}</span>
+              <button
+                v-if="
+                  peerReviewSessionFor(msg)!.critiques.some((c) => c.status === 'completed')
+                "
+                type="button"
+                class="mf-mini-btn"
+                @click="store.preparePeerReviewStage2Judge(msg.id)"
+              >
+                {{ t("peerReview.runJudgeNowBtn") }}
+              </button>
+            </div>
+          </div>
+
+          <!-- Anonymous Peer Critiques Section -->
+          <div class="mf-peer-review-critiques-box">
+            <button
+              type="button"
+              class="mf-peer-review-critiques-toggle"
+              @click="
+                togglePeerReviewCritiques(msg.id, isPeerReviewCritiquesOpen(msg))
+              "
+            >
+              <span>
+                {{
+                  t("peerReview.critiquesHeading", {
+                    completed: peerReviewSessionFor(msg)!.critiques.filter(
+                      (c) => c.status === "completed",
+                    ).length,
+                    total: peerReviewSessionFor(msg)!.critiques.length,
+                  })
+                }}
+              </span>
+              <span>{{ isPeerReviewCritiquesOpen(msg) ? "▾" : "▸" }}</span>
+            </button>
+
+            <div
+              v-if="isPeerReviewCritiquesOpen(msg)"
+              class="mf-peer-review-critiques-list"
+            >
+              <div
+                v-for="crit in peerReviewSessionFor(msg)!.critiques"
+                :key="`pr_crit_${msg.id}_${crit.slotLabel}`"
+                class="mf-peer-review-critique-item"
+                :class="{ 'is-absent': crit.status !== 'completed' }"
+              >
+                <div class="mf-peer-review-critique-head">
+                  <strong>
+                    {{ t("peerReview.reviewerSlotBadge", { slot: crit.slotLabel }) }} ·
+                    {{ crit.reviewerName }}
+                  </strong>
+                  <span class="mf-muted" style="font-size: 11.5px">
+                    {{
+                      t("peerReview.critiqueReviewedScope", {
+                        plans: crit.assignedLabels
+                          .map((l) => formatPlanTitle(l, locale))
+                          .join(", "),
+                      })
+                    }}
+                    <template v-if="crit.excludedOwnLabels.length > 0">
+                      ·
+                      {{
+                        t("peerReview.critiqueSelfExcluded", {
+                          plans: crit.excludedOwnLabels
+                            .map((l) => formatPlanTitle(l, locale))
+                            .join(", "),
+                        })
+                      }}
+                    </template>
+                  </span>
+                </div>
+                <template v-if="crit.status === 'completed'">
+                  <!-- eslint-disable-next-line vue/no-v-html -->
+                  <div class="mf-markdown" v-html="renderMarkdown(crit.text)" />
+                </template>
+                <div v-else class="mf-muted" style="font-size: 12px">
+                  {{
+                    t("peerReview.absentCardNote", {
+                      reason:
+                        crit.status === "timeout"
+                          ? t("peerReview.absentTimeout")
+                          : t("peerReview.absentFailed"),
+                      err: crit.error || "-",
+                    })
+                  }}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <template v-else-if="viewingMeta(msg).version.text">
           <template v-for="(seg, segIdx) in splitAttachmentTextBlocks(msg.senderType === 'bot' ? botReplyText(viewingMeta(msg).version.text) : viewingMeta(msg).version.text)" :key="`${msg.id}_seg_${segIdx}`">
             <!-- eslint-disable-next-line vue/no-v-html -->
             <div v-if="seg.kind === 'text'" class="mf-markdown" v-html="renderMarkdown(seg.content)" />
@@ -2788,6 +3099,20 @@ onBeforeUnmount(() => {
             @click="store.toggleCompareView(msg.chatId)"
           >
             {{ t("header.compareOff") }}
+          </button>
+          <button
+            type="button"
+            class="mf-mini-btn"
+            @click="
+              store.openPeerReviewModal({
+                chatId: msg.chatId,
+                triggerMessageId: timelineMultiBotTurns.get(msg.id)?.triggerMessageId,
+                triggerUserText: timelineMultiBotTurns.get(msg.id)?.triggerUserText,
+                replies: timelineMultiBotTurns.get(msg.id)?.replies || [],
+              })
+            "
+          >
+            {{ t("msg.peerReviewBtn") }}
           </button>
           <button
             type="button"
