@@ -857,6 +857,46 @@ fn project_portable_workbench_state(raw_json: Option<&str>) -> Result<ProjectedW
         dst.insert("projectMemories".into(), Value::Array(clean_memories));
     }
 
+    // 10. Structured Anonymous Peer Reviews (`REV-01..02`, portable & scoped to valid chats, zero approvals/paths)
+    if let Some(reviews_map) = src.get("peerReviewsByMessageId").and_then(Value::as_object) {
+        let mut clean_reviews = Map::new();
+        for (msg_id, raw_rec) in reviews_map {
+            let Some(robj) = raw_rec.as_object() else {
+                continue;
+            };
+            let Some(cid) = robj.get("chatId").and_then(Value::as_str) else {
+                continue;
+            };
+            if cid.starts_with("grp:") && !valid_chat_ids.contains(cid) {
+                continue;
+            }
+            let mut clean_rec = Map::new();
+            for k in [
+                "reviewId",
+                "reviewMessageId",
+                "chatId",
+                "triggerMessageId",
+                "triggerQuestionExcerpt",
+                "criteria",
+                "customCriteriaText",
+                "shuffled",
+                "shareGroupContextWasOff",
+                "hadScopedExcludedInput",
+                "solutions",
+                "critiques",
+                "verdict",
+                "createdAt",
+                "updatedAt",
+            ] {
+                copy_allowed_scalar_or_value(robj, &mut clean_rec, k);
+            }
+            clean_reviews.insert(msg_id.clone(), Value::Object(clean_rec));
+        }
+        if !clean_reviews.is_empty() {
+            dst.insert("peerReviewsByMessageId".into(), Value::Object(clean_reviews));
+        }
+    }
+
     Ok(ProjectedWorkbench {
         json_value: Value::Object(dst),
         valid_chat_ids,

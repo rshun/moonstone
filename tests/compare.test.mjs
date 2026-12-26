@@ -1,9 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   buildJudgeVerdictPrompt,
   groupMessagesForDisplay,
 } from "../src/services/compare.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 function msg(partial) {
   return {
@@ -68,4 +73,22 @@ test("groupMessagesForDisplay keeps single bot reply ungrouped and builds biling
   const enPrompt = buildJudgeVerdictPrompt("Hello?", items[1].replies, "en");
   assert.ok(enPrompt.includes("Comparison Matrix"));
   assert.ok(enPrompt.includes("Alpha approach"));
+});
+
+test("Compare columns CSS invariants: Option 1 two-row card header prevents macOS timestamp/button overlap and keeps single-row horizontal scroll", () => {
+  const cssSrc = fs.readFileSync(path.join(__dirname, "../src/styles/main.css"), "utf8");
+  const gridRule = cssSrc.match(/\.mf-compare-grid\s*\{[\s\S]*?\}/)?.[0] || "";
+  const headRule = cssSrc.match(/\.mf-compare-col-head\s*\{[\s\S]*?\}/)?.[0] || "";
+  const nameRule =
+    cssSrc.match(/\.mf-compare-col-title\s+\.mf-sender-name\s*\{[\s\S]*?\}/)?.[0] || "";
+  const timeRule =
+    cssSrc.match(/\.mf-compare-col-title\s+\.mf-msg-time\s*\{[\s\S]*?\}/)?.[0] || "";
+  const actionsRule = cssSrc.match(/\.mf-compare-col-actions\s*\{[\s\S]*?\}/)?.[0] || "";
+
+  assert.ok(gridRule.includes("grid-auto-flow: column"), "Compare grid must keep columns on a single aligned row");
+  assert.ok(gridRule.includes("overflow-x: auto"), "Compare grid must scroll horizontally when 5+ columns exceed viewport");
+  assert.ok(headRule.includes("flex-direction: column"), "Compare column header must stack title row above action buttons");
+  assert.ok(nameRule.includes("text-overflow: ellipsis") && nameRule.includes("white-space: nowrap"));
+  assert.ok(timeRule.includes("margin-left: auto") && timeRule.includes("flex-shrink: 0"));
+  assert.ok(actionsRule.includes("flex-wrap: wrap"));
 });

@@ -110,6 +110,7 @@ export interface SyncDeviceState {
   turnAdoptionsByChat?: Record<string, Record<string, TurnAdoptionRecord>>;
   projectMemories?: ProjectMemoryItem[];
   deletedProjectMemories?: Record<string, string>;
+  peerReviewsByMessageId?: Record<string, PeerReviewSessionRecord>;
 }
 
 export interface SyncRemoteOpEntry {
@@ -924,6 +925,7 @@ export interface PersistedWorkbenchState {
   deletedMemoryTombstones?: Record<string, string>;
   turnAdoptionsByChat?: Record<string, Record<string, TurnAdoptionRecord>>;
   projectMemories?: ProjectMemoryItem[];
+  peerReviewsByMessageId?: Record<string, PeerReviewSessionRecord>;
   engineProviders?: EngineProviderConfig[];
   bots: BotConfig[];
   group: DefaultGroupConfig;
@@ -968,6 +970,7 @@ export interface ProjectExportBundleV2 {
   exportIntegrity?: ExportIntegritySummary;
   project: ProjectItem;
   projectMemories?: ProjectMemoryItem[];
+  peerReviewsByMessageId?: Record<string, PeerReviewSessionRecord>;
   settings: ProjectExportSettings;
   topicCount: number;
   totalMessages: number;
@@ -982,6 +985,7 @@ export interface TopicExportBundle {
   topic: RequirementItem;
   messageCount: number;
   messages: ChatMessage[];
+  peerReviewsByMessageId?: Record<string, PeerReviewSessionRecord>;
 }
 
 export interface DesktopEventEnvelope {
@@ -1257,4 +1261,91 @@ export interface SyncRebindConflictSummary {
   remoteOpCount: number;
   e2eeRequired?: boolean;
   hasUnreadableRemote?: boolean;
+}
+
+export type PeerReviewCriteriaKind =
+  | "comprehensive"
+  | "correctness"
+  | "security"
+  | "performance"
+  | "ux"
+  | "custom";
+
+export interface PeerReviewSolutionRef {
+  label: string;
+  messageId: string;
+  versionId: string;
+  versionIndex: number;
+  authorBotId: string;
+  authorName: string;
+  authorAvatar?: string;
+  authorColor?: string;
+  provider?: string;
+  modelLabel?: string;
+  originalChars: number;
+  sentChars: number;
+  excerptRange?: { start: number; end: number };
+  scopedExcludedOverride?: boolean;
+  selfIdHints?: string[];
+}
+
+export type PeerReviewCritiqueStatus = "pending" | "completed" | "failed" | "timeout";
+
+export interface PeerReviewCritiqueRecord {
+  slotLabel: string;
+  reviewerBotId: string;
+  reviewerName: string;
+  reviewerAvatar?: string;
+  modelLabel?: string;
+  assignedLabels: string[];
+  excludedOwnLabels: string[];
+  status: PeerReviewCritiqueStatus;
+  text: string;
+  reasoning?: string;
+  error?: string;
+  durationMs?: number;
+  usage?: ApiChatUsage;
+  completedAt?: string;
+}
+
+export type PeerReviewVerdictStatus =
+  | "pending_confirm"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "skipped";
+
+export interface PeerReviewVerdictRecord {
+  judgeBotId: string;
+  judgeName: string;
+  judgeAvatar?: string;
+  modelLabel?: string;
+  status: PeerReviewVerdictStatus;
+  text: string;
+  reasoning?: string;
+  recommendedLabel?: string | null;
+  absentSlots: string[];
+  error?: string;
+  durationMs?: number;
+  usage?: ApiChatUsage;
+  completedAt?: string;
+}
+
+export interface PeerReviewSessionRecord {
+  reviewId: string;
+  reviewMessageId: string;
+  chatId: string;
+  triggerMessageId?: string;
+  triggerQuestionExcerpt?: string;
+  criteria: PeerReviewCriteriaKind;
+  customCriteriaText?: string;
+  shuffled: boolean;
+  shareGroupContextWasOff: boolean;
+  hadScopedExcludedInput: boolean;
+  solutions: PeerReviewSolutionRef[];
+  critiques: PeerReviewCritiqueRecord[];
+  verdict: PeerReviewVerdictRecord | null;
+  createdAt: string;
+  updatedAt: string;
 }

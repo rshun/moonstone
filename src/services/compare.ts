@@ -19,16 +19,24 @@ export type CompareDisplayItem =
 export function groupMessagesForDisplay(
   messages: ChatMessage[],
   compareMode: boolean,
+  isStandaloneCard?: (msg: ChatMessage) => boolean,
 ): CompareDisplayItem[] {
   if (!compareMode) {
     return messages.map((message) => ({ kind: "single", message }));
   }
 
+  const isStandalone = (m: ChatMessage): boolean =>
+    m.kind === "context_divider" ||
+    m.senderType !== "bot" ||
+    m.summaryMode === "meeting_report" ||
+    m.senderAvatar === "🎭" ||
+    Boolean(isStandaloneCard?.(m));
+
   const out: CompareDisplayItem[] = [];
   let i = 0;
   while (i < messages.length) {
     const cur = messages[i];
-    if (cur.kind === "context_divider" || cur.senderType !== "bot") {
+    if (isStandalone(cur)) {
       out.push({ kind: "single", message: cur });
       i += 1;
       continue;
@@ -42,11 +50,7 @@ export function groupMessagesForDisplay(
         : null;
 
     const replies: ChatMessage[] = [];
-    while (
-      i < messages.length &&
-      messages[i].kind !== "context_divider" &&
-      messages[i].senderType === "bot"
-    ) {
+    while (i < messages.length && !isStandalone(messages[i])) {
       replies.push(messages[i]);
       i += 1;
     }

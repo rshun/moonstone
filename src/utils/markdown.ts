@@ -67,6 +67,19 @@ function createMarked(autoHighlight: boolean): Marked {
 const markedInstance = createMarked(true);
 const markedStreamingInstance = createMarked(false);
 
+function sanitizeHtml(
+  html: string,
+  config: { ADD_ATTR?: string[] },
+): string {
+  if (typeof DOMPurify?.sanitize === "function") {
+    return DOMPurify.sanitize(html, config);
+  }
+  // Headless Node SSR fallback (no browser window for DOMPurify factory)
+  return html
+    .replace(/<(script|iframe|object|embed|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+}
+
 export function renderMarkdown(source: string): string {
   const input = source || "";
   const cacheKey = currentLocale.value + ":" + input;
@@ -76,7 +89,7 @@ export function renderMarkdown(source: string): string {
   const parsedHtml = markedInstance.parse(tokenized, { async: false }) as string;
   const restoredHtml =
     tokens.length > 0 ? restoreMathPlaceholders(parsedHtml, tokens, markerPrefix) : parsedHtml;
-  const clean = DOMPurify.sanitize(restoredHtml, {
+  const clean = sanitizeHtml(restoredHtml, {
     ADD_ATTR: [
       "target",
       "rel",
@@ -101,7 +114,7 @@ export function renderMarkdown(source: string): string {
 
 export function renderStreamingMarkdown(source: string): string {
   const html = markedStreamingInstance.parse(source || "", { async: false }) as string;
-  return DOMPurify.sanitize(html, {
+  return sanitizeHtml(html, {
     ADD_ATTR: ["target", "rel", "data-code"],
   });
 }

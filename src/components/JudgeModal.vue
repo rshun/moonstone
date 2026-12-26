@@ -85,6 +85,26 @@ async function submitJudge(): Promise<void> {
       </div>
 
       <div class="mf-modal-footer">
+        <button
+          type="button"
+          class="mf-btn"
+          @click="
+            () => {
+              const st = store.judgeModalState;
+              if (!st) return;
+              const payload = {
+                chatId: st.chatId,
+                triggerUserText: st.triggerUserText,
+                replies: st.replies,
+              };
+              store.closeJudgeModal();
+              store.openPeerReviewModal(payload);
+            }
+          "
+        >
+          {{ t("judge.switchToPeerReviewBtn") }}
+        </button>
+        <div class="mf-spacer" />
         <button type="button" class="mf-btn" @click="store.closeJudgeModal()">
           {{ t("common.cancel") }}
         </button>

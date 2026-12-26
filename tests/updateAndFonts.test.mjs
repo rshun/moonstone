@@ -136,12 +136,20 @@ test("Store persistence & bilingual SSR: messageFontFamily round-trips and Setti
     await store.setMessageFontFamily("system:Georgia");
     assert.equal(store.messageFontFamily, "system:Georgia");
 
+    // Verify openSettings shortcut default & custom persistence round-trip
+    assert.equal(store.DEFAULT_APP_SHORTCUTS.openSettings, "Ctrl+,");
+    await store.setCustomShortcut("openSettings", "Ctrl+Shift+,");
+    assert.equal(store.customShortcuts.openSettings, "Ctrl+Shift+,");
+
     // Verify persistence round-trip in fresh store instance
     const pinia2 = createPinia();
     setActivePinia(pinia2);
     const store2 = useWorkbenchStore();
     await store2.bootstrap();
     assert.equal(store2.messageFontFamily, "system:Georgia");
+    assert.equal(store2.customShortcuts.openSettings, "Ctrl+Shift+,");
+    await store2.setCustomShortcut("openSettings", "");
+    assert.equal(store2.customShortcuts.openSettings, undefined);
 
     store2.appUpdateInfo = {
       current_version: "1.3.0",
@@ -166,7 +174,16 @@ test("Store persistence & bilingual SSR: messageFontFamily round-trips and Setti
         createSSRApp(SettingsModal, { open: true, initialTab: "general" }).use(pinia2),
       );
       assert.ok(generalHtml.includes("chat-font-select"));
-      assert.ok(generalHtml.includes("chat-font-preview"));
+      assert.equal(generalHtml.includes("chat-font-preview"), false);
+      assert.equal(generalHtml.includes("mf-font-search-input"), false);
+
+      const shortcutsHtml = await renderToString(
+        createSSRApp(SettingsModal, { open: true, initialTab: "shortcuts" }).use(pinia2),
+      );
+      assert.ok(shortcutsHtml.includes("Ctrl+,"));
+      assert.ok(
+        shortcutsHtml.includes(locale === "en" ? "Open Settings" : "打开设置"),
+      );
 
       const appearanceHtml = await renderToString(
         createSSRApp(SettingsModal, { open: true, initialTab: "appearance" }).use(pinia2),
@@ -185,6 +202,11 @@ test("Store persistence & bilingual SSR: messageFontFamily round-trips and Setti
           /\p{Script=Han}/u.test(generalHtml),
           false,
           `English General settings must have zero Han: ${generalHtml.match(/.{0,20}\p{Script=Han}+.{0,20}/gu)}`,
+        );
+        assert.equal(
+          /\p{Script=Han}/u.test(shortcutsHtml),
+          false,
+          `English Shortcuts settings must have zero Han: ${shortcutsHtml.match(/.{0,20}\p{Script=Han}+.{0,20}/gu)}`,
         );
         assert.equal(
           /\p{Script=Han}/u.test(appearanceHtml),

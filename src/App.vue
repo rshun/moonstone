@@ -23,6 +23,7 @@ import AppContextMenu from "@/components/AppContextMenu.vue";
 import MeetingReportModal from "@/components/MeetingReportModal.vue";
 import ProjectMemoryModal from "@/components/ProjectMemoryModal.vue";
 import JudgeModal from "@/components/JudgeModal.vue";
+import PeerReviewModal from "@/components/PeerReviewModal.vue";
 import AiOnboardingModal from "@/components/AiOnboardingModal.vue";
 
 const store = useWorkbenchStore();
@@ -184,7 +185,10 @@ function matchesShortcutBinding(ev: KeyboardEvent, binding: string): boolean {
     return evKey === "0" || ev.code === "Numpad0";
   }
   if (keyPart === "\\") {
-    return evKey === "\\" || ev.code === "Backslash";
+    return evKey === "\\" || evKey === "、" || ev.code === "Backslash";
+  }
+  if (keyPart === ",") {
+    return evKey === "," || evKey === "，" || ev.code === "Comma";
   }
   if (keyPart === "space") {
     return evKey === " " || ev.code === "Space";
@@ -197,6 +201,15 @@ function handleGlobalKeydown(ev: KeyboardEvent): void {
   if (target?.dataset?.shortcutCapture === "1") return;
   const getBinding = (id: string) =>
     store.customShortcuts[id] || store.DEFAULT_APP_SHORTCUTS[id] || "";
+  if (matchesShortcutBinding(ev, getBinding("openSettings"))) {
+    ev.preventDefault();
+    if (settingsModalOpen.value) {
+      settingsModalOpen.value = false;
+    } else {
+      openSettingsAtTab();
+    }
+    return;
+  }
   if (matchesShortcutBinding(ev, getBinding("quickSwitch"))) {
     ev.preventDefault();
     quickSwitchOpen.value = !quickSwitchOpen.value;
@@ -342,6 +355,7 @@ onBeforeUnmount(() => {
     <MeetingReportModal />
     <ProjectMemoryModal />
     <JudgeModal />
+    <PeerReviewModal />
     <AiOnboardingModal />
     <ExternalSendConfirmModal />
     <SafetyGateModal />
