@@ -471,6 +471,17 @@ export interface ProjectItem {
   deletedAt?: string | null;
 }
 
+export interface TopicForkOrigin {
+  parentRequirementId: string;
+  parentChatId: string;
+  parentTopicTitle: string;
+  forkPointMessageId: string;
+  forkPointSenderName?: string;
+  forkPointExcerpt?: string;
+  forkedMessageCount?: number;
+  forkedAt: string;
+}
+
 export interface RequirementItem {
   id: string;
   projectId: string;
@@ -479,6 +490,7 @@ export interface RequirementItem {
   icon?: string;
   status: RequirementStatus;
   chatId: string; // Unique isolated ChatID: grp:<groupId>:proj:<projectId>:req:<reqId>
+  forkOrigin?: TopicForkOrigin | null;
   createdAt: string;
   updatedAt: string;
   deletedAt?: string | null;

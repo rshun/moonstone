@@ -24,7 +24,14 @@ import type {
   ProjectItem,
   ProjectWriteLock,
   RequirementItem,
+  TopicForkOrigin,
+  TurnAdoptionRecord,
 } from "../types/workbench.ts";
+import {
+  getActiveVersion,
+  legacyVersionIdForMessage,
+  remapForkedMessagesWithVersions,
+} from "./replyVersions.ts";
 
 export interface BuiltInQuickSnippet {
   id: string;
@@ -120,40 +127,89 @@ export function normalizeGroupsState(
   return out;
 }
 
-export function buildForkedTopicMessages(
+export function remapSingleAdoptionRecordForFork(
+  rec: TurnAdoptionRecord | undefined,
+  idMap: ReadonlyMap<string, string>,
+): TurnAdoptionRecord | undefined {
+  if (!rec) return undefined;
+  const nextTurnKey = idMap.get(rec.turnKey);
+  const nextAdoptedMsgId = idMap.get(rec.adoptedMessageId);
+  if (!nextTurnKey || !nextAdoptedMsgId) return undefined;
+  const nextAdoptedVersionId =
+    rec.adoptedVersionId === legacyVersionIdForMessage(rec.adoptedMessageId)
+      ? legacyVersionIdForMessage(nextAdoptedMsgId)
+      : rec.adoptedVersionId;
+  const nextExcluded = (rec.autoExcludedIds || [])
+    .map((id) => idMap.get(id))
+    .filter((id): id is string => Boolean(id));
+  return {
+    ...rec,
+    turnKey: nextTurnKey,
+    adoptedMessageId: nextAdoptedMsgId,
+    adoptedVersionId: nextAdoptedVersionId,
+    autoExcludedIds: nextExcluded,
+  };
+}
+
+export function remapForkedTurnAdoptions(
+  sourceAdoptions: Record<string, TurnAdoptionRecord> | undefined,
+  idMap: ReadonlyMap<string, string>,
+): Record<string, TurnAdoptionRecord> {
+  const out: Record<string, TurnAdoptionRecord> = {};
+  if (!sourceAdoptions) return out;
+  for (const rec of Object.values(sourceAdoptions)) {
+    const mapped = remapSingleAdoptionRecordForFork(rec, idMap);
+    if (mapped) {
+      out[mapped.turnKey] = mapped;
+    }
+  }
+  return out;
+}
+
+export interface ForkedTopicSliceResult {
+  messages: ChatMessage[];
+  idMap: Map<string, string>;
+  forkPointMessage: ChatMessage;
+}
+
+export function buildForkedTopicSlice(
   sourceMessages: ChatMessage[],
   forkUpToMessageId: string,
   newChatId: string,
   nextId: (prefix?: string) => string,
-): ChatMessage[] | null {
+): ForkedTopicSliceResult | null {
   const active = sourceMessages.filter((m) => !m.deletedAt);
   const cutoffIdx = active.findIndex((m) => m.id === forkUpToMessageId);
   if (cutoffIdx < 0) return null;
 
+  const forkPointMessage = active[cutoffIdx];
   const slice = active.slice(0, cutoffIdx + 1);
   const idMap = new Map<string, string>();
   for (const m of slice) {
     idMap.set(m.id, nextId("msg"));
   }
 
-  return slice.map((m) => {
-    const mappedId = idMap.get(m.id) || nextId("msg");
-    const mappedReply = m.replyTo
-      ? {
-          ...m.replyTo,
-          messageId: idMap.get(m.replyTo.messageId) || m.replyTo.messageId,
-        }
-      : undefined;
+  const versionRemapped = remapForkedMessagesWithVersions(slice, idMap);
+  const messages = slice.map((m, idx) => {
+    const remapped = versionRemapped[idx];
+    // Preserve unmapped deleted prompt ID so BUG-14 blocks regeneration when prompt was deleted
     const mappedTriggerId = m.triggerMessageId
       ? idMap.get(m.triggerMessageId) || m.triggerMessageId
       : undefined;
+    const mappedAdoption = remapSingleAdoptionRecordForFork(m.adoptionRecord, idMap);
     return {
-      ...m,
-      id: mappedId,
+      ...remapped,
       chatId: newChatId,
       seqId: 0,
-      ...(mappedTriggerId !== undefined ? { triggerMessageId: mappedTriggerId } : {}),
-      replyTo: mappedReply,
+      ...(mappedTriggerId !== undefined ? { triggerMessageId: mappedTriggerId } : { triggerMessageId: undefined }),
+      ...(m.adoptionRecord !== undefined
+        ? mappedAdoption
+          ? { adoptionRecord: mappedAdoption }
+          : { adoptionRecord: undefined }
+        : {}),
+      replyVersions: remapped.replyVersions
+        ? remapped.replyVersions.map((v) => ({ ...v }))
+        : undefined,
       apiRecipients: m.apiRecipients ? [...m.apiRecipients] : undefined,
       apiRecipientHandles: m.apiRecipientHandles ? [...m.apiRecipientHandles] : undefined,
       attachments: m.attachments ? m.attachments.map((a) => ({ ...a })) : undefined,
@@ -161,6 +217,157 @@ export function buildForkedTopicMessages(
       reactions: m.reactions ? m.reactions.map((r) => ({ ...r })) : undefined,
     };
   });
+
+  return {
+    messages,
+    idMap,
+    forkPointMessage,
+  };
+}
+
+export function buildForkedTopicMessages(
+  sourceMessages: ChatMessage[],
+  forkUpToMessageId: string,
+  newChatId: string,
+  nextId: (prefix?: string) => string,
+): ChatMessage[] | null {
+  return buildForkedTopicSlice(sourceMessages, forkUpToMessageId, newChatId, nextId)?.messages ?? null;
+}
+
+export function summarizeForkPointExcerpt(msg: ChatMessage, maxLen = 72): string {
+  const raw =
+    msg.kind === "context_divider"
+      ? (msg.summary || msg.text || "").trim()
+      : msg.senderType === "bot"
+        ? (getActiveVersion(msg).text || msg.text || "").trim()
+        : (msg.text || "").trim();
+  const singleLine = raw.replace(/\s+/g, " ").trim();
+  if (!singleLine) return "";
+  return singleLine.length > maxLen ? `${singleLine.slice(0, maxLen)}…` : singleLine;
+}
+
+export function sanitizeTopicForkOrigin(raw: unknown): TopicForkOrigin | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  const parentRequirementId =
+    typeof obj.parentRequirementId === "string" ? obj.parentRequirementId.trim() : "";
+  const parentChatId = typeof obj.parentChatId === "string" ? obj.parentChatId.trim() : "";
+  const forkPointMessageId =
+    typeof obj.forkPointMessageId === "string" ? obj.forkPointMessageId.trim() : "";
+  if ((!parentRequirementId && !parentChatId) || !forkPointMessageId) {
+    return undefined;
+  }
+  const parentTopicTitle =
+    typeof obj.parentTopicTitle === "string" ? obj.parentTopicTitle.trim() : "";
+  const forkPointSenderName =
+    typeof obj.forkPointSenderName === "string" && obj.forkPointSenderName.trim()
+      ? obj.forkPointSenderName.trim()
+      : undefined;
+  const forkPointExcerpt =
+    typeof obj.forkPointExcerpt === "string" && obj.forkPointExcerpt.trim()
+      ? obj.forkPointExcerpt.trim().slice(0, 160)
+      : undefined;
+  const forkedMessageCount =
+    typeof obj.forkedMessageCount === "number" &&
+    Number.isFinite(obj.forkedMessageCount) &&
+    obj.forkedMessageCount >= 0
+      ? Math.round(obj.forkedMessageCount)
+      : undefined;
+  const forkedAt =
+    typeof obj.forkedAt === "string" && obj.forkedAt.trim()
+      ? obj.forkedAt.trim()
+      : "";
+  return {
+    parentRequirementId,
+    parentChatId,
+    parentTopicTitle,
+    forkPointMessageId,
+    ...(forkPointSenderName ? { forkPointSenderName } : {}),
+    ...(forkPointExcerpt ? { forkPointExcerpt } : {}),
+    ...(forkedMessageCount !== undefined ? { forkedMessageCount } : {}),
+    forkedAt,
+  };
+}
+
+export type TopicForkOriginLinkStatus =
+  | "ok"
+  | "parent_topic_missing"
+  | "fork_message_deleted";
+
+export interface ResolvedTopicForkOriginLink {
+  status: TopicForkOriginLinkStatus;
+  origin: TopicForkOrigin;
+  parentTopic: RequirementItem | null;
+  displayParentTitle: string;
+  canJumpToParentTopic: boolean;
+  canJumpToForkMessage: boolean;
+}
+
+/**
+ * Resolves a branched topic's parent origin strictly by stable IDs (`parentRequirementId` / `parentChatId`),
+ * NEVER falling back to same-named topics (NAV-01 & R-06).
+ */
+export function resolveTopicForkOriginLink(params: {
+  topic: RequirementItem | null | undefined;
+  requirements: readonly RequirementItem[];
+  deletedRequirementTombstones?: Record<string, string>;
+  knownParentMessages?: readonly ChatMessage[];
+  deletedMessageTombstones?: Record<string, string>;
+  verifiedMissingForkMessages?: Record<string, boolean>;
+}): ResolvedTopicForkOriginLink | null {
+  const { topic, requirements } = params;
+  const origin = sanitizeTopicForkOrigin(topic?.forkOrigin);
+  if (!topic || !origin) return null;
+
+  const parentTopic =
+    requirements.find((r) => {
+      if (!r || r.deletedAt) return false;
+      if (params.deletedRequirementTombstones?.[r.id]) return false;
+      if (r.projectId !== topic.projectId) return false;
+      if (origin.parentRequirementId && r.id === origin.parentRequirementId) return true;
+      if (origin.parentChatId && r.chatId === origin.parentChatId) return true;
+      return false;
+    }) ?? null;
+
+  if (!parentTopic) {
+    return {
+      status: "parent_topic_missing",
+      origin,
+      parentTopic: null,
+      displayParentTitle: origin.parentTopicTitle || origin.parentRequirementId || "-",
+      canJumpToParentTopic: false,
+      canJumpToForkMessage: false,
+    };
+  }
+
+  const displayParentTitle = parentTopic.title || origin.parentTopicTitle || parentTopic.id;
+  const missingKey = `${parentTopic.chatId}:${origin.forkPointMessageId}`;
+  const isTombstoned = Boolean(params.deletedMessageTombstones?.[origin.forkPointMessageId]);
+  const isVerifiedMissing = Boolean(params.verifiedMissingForkMessages?.[missingKey]);
+  const inMemoryMsg = params.knownParentMessages?.find(
+    (m) => m.id === origin.forkPointMessageId,
+  );
+  const isDeletedInMemory = Boolean(inMemoryMsg?.deletedAt);
+
+  if (isTombstoned || isVerifiedMissing || isDeletedInMemory) {
+    return {
+      status: "fork_message_deleted",
+      origin,
+      parentTopic,
+      displayParentTitle,
+      canJumpToParentTopic: true,
+      canJumpToForkMessage: false,
+    };
+  }
+
+  return {
+    status: "ok",
+    origin,
+    parentTopic,
+    displayParentTitle,
+    canJumpToParentTopic: true,
+    canJumpToForkMessage: true,
+  };
 }
 
 export function buildPinnedSummaryMarkdown(

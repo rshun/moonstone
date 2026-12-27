@@ -7,6 +7,7 @@ import { useWorkbenchStore } from "@/stores/workbench";
 import type {
   BotConfig,
   DefaultGroupConfig,
+  EngineTabCategory,
   PeerReplyContextPolicy,
   ProjectItem,
   RequirementItem,
@@ -23,7 +24,7 @@ const emit = defineEmits<{
   (e: "open-group-modal", group?: DefaultGroupConfig | null): void;
   (e: "open-project-modal", project?: ProjectItem): void;
   (e: "open-import-projects", tab?: "scan" | "bundle"): void;
-  (e: "open-settings"): void;
+  (e: "open-settings", tab?: EngineTabCategory | string): void;
   (e: "open-preset-modal", target: PresetModalTarget): void;
 }>();
 
@@ -448,7 +449,14 @@ function statusBadgeLabel(status: RequirementStatus): string {
           </span>
         </button>
         <div class="mf-header-actions">
-          <button type="button" class="mf-mini-btn" @click="emit('open-model-picker')">{{ t("sidebar.addBtn") }}</button>
+          <button
+            type="button"
+            class="mf-mini-btn"
+            data-testid="sidebar-private-add-btn"
+            @click="emit('open-settings', 'models')"
+          >
+            {{ t("sidebar.addBtn") }}
+          </button>
         </div>
       </div>
       <div class="mf-conversations">
@@ -1071,8 +1079,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
             type="button"
             class="mf-context-menu-item"
             @click="
-              store.requestOpenSettings('models');
-              emit('open-settings');
+              emit('open-settings', 'models');
               closeContextMenu();
             "
           >

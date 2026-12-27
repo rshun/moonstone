@@ -5,6 +5,7 @@ import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n } from "@/i18n";
 import { groupMessagesForDisplay, type CompareDisplayItem } from "@/services/compare";
 import {
+  canOpenPeerReviewFixDraft,
   formatPlanTitle,
   resolvePeerReviewSolutionLink,
 } from "@/services/peerReview";
@@ -2544,15 +2545,26 @@ onBeforeUnmount(() => {
         >
           <div class="mf-peer-review-card-head">
             <strong>🎭 {{ t("peerReview.cardTitle") }}</strong>
-            <span
-              v-if="
-                peerReviewSessionFor(msg)!.shareGroupContextWasOff ||
-                peerReviewSessionFor(msg)!.hadScopedExcludedInput
-              "
-              class="mf-pill-subtle"
-            >
-              {{ t("peerReview.cardExcludedContextBadge") }}
-            </span>
+            <div style="display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap">
+              <span
+                v-if="
+                  peerReviewSessionFor(msg)!.shareGroupContextWasOff ||
+                  peerReviewSessionFor(msg)!.hadScopedExcludedInput
+                "
+                class="mf-pill-subtle"
+              >
+                {{ t("peerReview.cardExcludedContextBadge") }}
+              </span>
+              <button
+                v-if="canOpenPeerReviewFixDraft(peerReviewSessionFor(msg))"
+                type="button"
+                class="mf-mini-btn"
+                data-testid="open-peer-review-fix-draft-btn"
+                @click.stop="store.openPeerReviewFixDraftModal(msg.id)"
+              >
+                {{ t("peerReview.openFixDraftBtn") }}
+              </button>
+            </div>
           </div>
 
           <!-- Frozen Solution Mapping & 1-Click Adoption -->
