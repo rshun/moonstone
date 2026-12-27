@@ -1,11 +1,16 @@
 import {
   buildAnonymousJudgePromptText,
   buildAnonymousReviewerPromptText,
+  buildPeerReviewFixDraftText,
+  classifyVerdictSectionHeadingText,
   formatExcerptHeaderText,
+  formatFixItemSourceBadgeText,
   formatPeerReviewCardMarkdownText,
   formatPlanTitleText,
   isPeerReviewTimeoutErrorText,
+  isStrengthOnlyHeadingText,
   matchRecommendedPlanToken,
+  stripRecommendedPlanTokenLines,
   stripSystemGeneratedSignaturesText,
 } from "../i18n/peerReviewTexts.ts";
 import { isDirect } from "./apiChat.ts";
@@ -1070,4 +1075,348 @@ export function mergePeerReviewsForSync(params: {
     put(id, rec);
   }
   return out;
+}
+
+// ============================================================================
+// REV-04: Select Critiques & Issues to Generate Scoped Editable Fix Draft
+// ============================================================================
+
+export type PeerReviewFixItemKind =
+  | "verdict_issue"
+  | "critique_point"
+  | "critique_full";
+
+export interface PeerReviewFixSelectableItem {
+  id: string;
+  kind: PeerReviewFixItemKind;
+  sourceBadge: string;
+  sectionHeading?: string;
+  slotLabel?: string;
+  reviewerName?: string;
+  judgeName?: string;
+  assignedPlanLabels?: string[];
+  text: string;
+  defaultSelected: boolean;
+}
+
+interface ParsedMarkdownPoint {
+  sectionHeading: string;
+  text: string;
+}
+
+function cleanHeadingTitle(raw: string): string {
+  return raw
+    .replace(/^#{1,6}\s*/, "")
+    .replace(/^\d+\s*[.)、]\s*/, "")
+    .replace(/\*\*/g, "")
+    .replace(/[：:]\s*$/, "")
+    .trim();
+}
+
+function parseStructuredMarkdownPoints(markdown: string): {
+  points: ParsedMarkdownPoint[];
+  fallbackParagraphs: ParsedMarkdownPoint[];
+} {
+  const clean = stripRecommendedPlanTokenLines(markdown);
+  if (!clean) return { points: [], fallbackParagraphs: [] };
+
+  const lines = clean.split(/\r?\n/);
+  const points: ParsedMarkdownPoint[] = [];
+  const fallbackParagraphs: ParsedMarkdownPoint[] = [];
+  let currentHeading = "";
+  let activePoint: ParsedMarkdownPoint | null = null;
+  let currentParagraphLines: string[] = [];
+  let inCodeFence = false;
+
+  const flushPoint = () => {
+    if (activePoint && activePoint.text.trim()) {
+      points.push({
+        sectionHeading: activePoint.sectionHeading,
+        text: activePoint.text.trim(),
+      });
+    }
+    activePoint = null;
+  };
+
+  const flushParagraph = () => {
+    if (currentParagraphLines.length > 0) {
+      const joined = currentParagraphLines.join(" ").trim();
+      if (joined) {
+        fallbackParagraphs.push({
+          sectionHeading: currentHeading,
+          text: joined,
+        });
+      }
+      currentParagraphLines = [];
+    }
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (/^`{3,}/.test(trimmed)) {
+      inCodeFence = !inCodeFence;
+      if (activePoint) {
+        activePoint.text += `\n${rawLine}`;
+      } else {
+        currentParagraphLines.push(trimmed);
+      }
+      continue;
+    }
+    if (inCodeFence) {
+      if (activePoint) {
+        activePoint.text += `\n${rawLine}`;
+      } else {
+        currentParagraphLines.push(rawLine);
+      }
+      continue;
+    }
+
+    if (!trimmed) {
+      flushPoint();
+      flushParagraph();
+      continue;
+    }
+
+    // Markdown heading `### Section`
+    const mdHeadingMatch = trimmed.match(/^#{1,5}\s+(.+)$/);
+    if (mdHeadingMatch) {
+      flushPoint();
+      flushParagraph();
+      currentHeading = cleanHeadingTitle(mdHeadingMatch[1]);
+      continue;
+    }
+
+    // Numbered bold section header: `1. **Divergences**: optional inline text` or `2. **遗漏风险**`
+    const numberedSectionMatch = trimmed.match(
+      /^\d+\s*[.)、]\s*\*\*([^*]+)\*\*\s*(?:[：:]\s*(.*))?$/,
+    );
+    if (numberedSectionMatch) {
+      flushPoint();
+      flushParagraph();
+      currentHeading = cleanHeadingTitle(numberedSectionMatch[1]);
+      const inlineRest = (numberedSectionMatch[2] || "").trim();
+      if (inlineRest) {
+        activePoint = {
+          sectionHeading: currentHeading,
+          text: inlineRest,
+        };
+      }
+      continue;
+    }
+
+    // Bullet or numbered list item: `- ...`, `* ...`, `• ...`, `1) ...`, `1. ...`
+    const bulletMatch = rawLine.match(/^\s*(?:[-*•]|\d+\s*[.)])\s+(.+)$/);
+    if (bulletMatch) {
+      flushPoint();
+      flushParagraph();
+      activePoint = {
+        sectionHeading: currentHeading,
+        text: bulletMatch[1].trim(),
+      };
+      continue;
+    }
+
+    if (activePoint) {
+      activePoint.text += ` ${trimmed}`;
+    } else {
+      currentParagraphLines.push(trimmed);
+    }
+  }
+
+  flushPoint();
+  flushParagraph();
+  return { points, fallbackParagraphs };
+}
+
+export function canOpenPeerReviewFixDraft(
+  session: PeerReviewSessionRecord | null | undefined,
+): boolean {
+  if (!session) return false;
+  if (session.verdict?.status === "completed" && session.verdict.text.trim()) {
+    return true;
+  }
+  return session.critiques.some((c) => c.status === "completed" && Boolean(c.text.trim()));
+}
+
+export function extractPeerReviewFixItems(
+  session: PeerReviewSessionRecord,
+  locale: UiLocale = "zh-CN",
+): PeerReviewFixSelectableItem[] {
+  const items: PeerReviewFixSelectableItem[] = [];
+
+  if (session.verdict?.status === "completed" && session.verdict.text.trim()) {
+    const judgeName = session.verdict.judgeName || "Judge";
+    const { points, fallbackParagraphs } = parseStructuredMarkdownPoints(
+      session.verdict.text,
+    );
+    const sourceEntries = points.length > 0 ? points : fallbackParagraphs;
+    sourceEntries.forEach((entry, idx) => {
+      const cls = classifyVerdictSectionHeadingText(entry.sectionHeading);
+      items.push({
+        id: `verdict_${idx + 1}`,
+        kind: "verdict_issue",
+        sourceBadge: formatFixItemSourceBadgeText({
+          kind: "verdict_issue",
+          judgeName,
+          sectionHeading: entry.sectionHeading,
+          locale,
+        }),
+        ...(entry.sectionHeading ? { sectionHeading: entry.sectionHeading } : {}),
+        judgeName,
+        text: entry.text,
+        defaultSelected: cls.isActionable,
+      });
+    });
+  }
+
+  const hasDefaultSelectedVerdictItems = items.some((i) => i.defaultSelected);
+
+  for (const crit of session.critiques) {
+    if (crit.status !== "completed" || !crit.text.trim()) continue;
+    const { points, fallbackParagraphs } = parseStructuredMarkdownPoints(crit.text);
+    const usePoints = points.length > 0;
+    const entries = usePoints
+      ? points
+      : fallbackParagraphs.length > 0
+        ? fallbackParagraphs
+        : [{ sectionHeading: "", text: crit.text.trim() }];
+    const kind: PeerReviewFixItemKind = usePoints ? "critique_point" : "critique_full";
+
+    entries.forEach((entry, idx) => {
+      const strengthOnly = isStrengthOnlyHeadingText(entry.sectionHeading);
+      items.push({
+        id: `crit_${crit.slotLabel}_${idx + 1}`,
+        kind,
+        sourceBadge: formatFixItemSourceBadgeText({
+          kind,
+          slotLabel: crit.slotLabel,
+          reviewerName: crit.reviewerName,
+          assignedPlanLabels: crit.assignedLabels,
+          sectionHeading: entry.sectionHeading,
+          locale,
+        }),
+        ...(entry.sectionHeading ? { sectionHeading: entry.sectionHeading } : {}),
+        slotLabel: crit.slotLabel,
+        reviewerName: crit.reviewerName,
+        assignedPlanLabels: [...crit.assignedLabels],
+        text: entry.text,
+        defaultSelected: !hasDefaultSelectedVerdictItems && !strengthOnly,
+      });
+    });
+  }
+
+  // Ensure at least one item defaults to selected when items exist
+  if (items.length > 0 && !items.some((i) => i.defaultSelected)) {
+    items[0].defaultSelected = true;
+  }
+
+  return items;
+}
+
+export function pickDefaultBaseSolutionLabel(
+  session: PeerReviewSessionRecord,
+  adoptedMessageId?: string | null,
+): string | null {
+  if (adoptedMessageId) {
+    const adoptedSol = session.solutions.find((s) => s.messageId === adoptedMessageId);
+    if (adoptedSol) return adoptedSol.label;
+  }
+  const recLabel = session.verdict?.recommendedLabel;
+  if (recLabel && recLabel !== "NONE") {
+    const found = session.solutions.find((s) => s.label === recLabel);
+    if (found) return found.label;
+  }
+  return session.solutions[0]?.label ?? null;
+}
+
+export function pickDefaultFixTargetBotId(params: {
+  session: PeerReviewSessionRecord;
+  availableBots: ReadonlyArray<Pick<BotConfig, "id" | "enabled" | "remoteMissing" | "api">>;
+  baseSolutionLabel?: string | null;
+}): string {
+  const usable = params.availableBots.filter(
+    (b) => b.enabled !== false && !b.remoteMissing && Boolean(b.api),
+  );
+  if (usable.length === 0) return "";
+  if (params.baseSolutionLabel) {
+    const sol = params.session.solutions.find((s) => s.label === params.baseSolutionLabel);
+    if (sol) {
+      const match = usable.find((b) => b.id === sol.authorBotId);
+      if (match) return match.id;
+    }
+  }
+  if (params.session.verdict?.recommendedLabel) {
+    const recSol = params.session.solutions.find(
+      (s) => s.label === params.session.verdict?.recommendedLabel,
+    );
+    if (recSol) {
+      const match = usable.find((b) => b.id === recSol.authorBotId);
+      if (match) return match.id;
+    }
+  }
+  return usable[0].id;
+}
+
+/**
+ * Merges a generated REV-04 fix draft onto existing Composer user input without
+ * overwriting or discarding any pre-existing user text (PRD §4 REV-04: `保留原输入`).
+ */
+export function mergePreservingComposerInput(
+  existingInput: string,
+  generatedDraft: string,
+): string {
+  const cleanDraft = (generatedDraft || "").trim();
+  if (!cleanDraft) return existingInput || "";
+  const rawExisting = existingInput || "";
+  if (!rawExisting.trim()) return cleanDraft;
+  if (rawExisting.trimEnd().endsWith(cleanDraft)) {
+    return rawExisting;
+  }
+  return `${rawExisting.replace(/[ \t]+$/g, "").replace(/\n{3,}$/g, "\n\n")}\n\n${cleanDraft}`;
+}
+
+export function buildPeerReviewFixDraft(params: {
+  session: PeerReviewSessionRecord;
+  targetBot: Pick<BotConfig, "id" | "name" | "api">;
+  selectedItems: ReadonlyArray<PeerReviewFixSelectableItem>;
+  baseSolutionLabel?: string | null;
+  chatMessages?: ReadonlyArray<ChatMessage>;
+  includeOriginalQuestion?: boolean;
+  userExtraNote?: string;
+  isGroupChat?: boolean;
+  existingComposerText?: string;
+  locale?: UiLocale;
+}): string {
+  const locale = params.locale ?? "zh-CN";
+  const baseSol = params.baseSolutionLabel
+    ? params.session.solutions.find((s) => s.label === params.baseSolutionLabel) || null
+    : null;
+  const baseBroken =
+    Boolean(baseSol && params.chatMessages) &&
+    resolvePeerReviewSolutionLink(baseSol!, params.chatMessages!).status !== "ok";
+
+  const handle = (params.targetBot.api?.handle || "").trim().replace(/^@+/, "");
+  const existingHasHandle =
+    Boolean(handle) &&
+    new RegExp(`@${handle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(
+      params.existingComposerText || "",
+    );
+
+  return buildPeerReviewFixDraftText({
+    targetModelName: params.targetBot.name,
+    targetHandle: handle || undefined,
+    prependHandleMention: Boolean(params.isGroupChat && handle && !existingHasHandle),
+    solutionCount: params.session.solutions.length,
+    basePlanLabel: baseSol?.label ?? null,
+    basePlanAuthorName: baseSol?.authorName,
+    basePlanVersionIndex: baseSol?.versionIndex,
+    basePlanSourceBroken: baseBroken,
+    originalQuestionExcerpt:
+      params.includeOriginalQuestion !== false
+        ? params.session.triggerQuestionExcerpt
+        : undefined,
+    selectedItems: params.selectedItems,
+    userExtraNote: params.userExtraNote,
+    locale,
+  });
 }

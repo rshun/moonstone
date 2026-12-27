@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   BUILT_IN_QUICK_SNIPPETS,
   buildForkedTopicMessages,
+  buildForkedTopicSlice,
   buildPinnedSummaryMarkdown,
   computeRemovedGroupBotIds,
   createWriteLockCoordinator,
@@ -20,15 +21,24 @@ import {
   normalizeGroupsState,
   pruneGroupBotIds,
   releaseSequentialQueueIfMatch,
+  remapForkedTurnAdoptions,
   reorderById,
   resolveChatGroupId,
   resolveLiveDispatchableBot,
+  resolveTopicForkOriginLink,
+  sanitizeTopicForkOrigin,
   selectContextSyncBots,
   tryReserveSequentialQueue,
   validateChatDispatchTarget,
   validateOpenCodeBuildContext,
 } from "../src/services/workspace.ts";
-import { materializeImportedMessages } from "../src/services/transfer.ts";
+import {
+  buildProjectExportV2,
+  buildTopicExportV1,
+  materializeImportedMessages,
+  parseTransferBundle,
+  serializeTransferBundle,
+} from "../src/services/transfer.ts";
 import {
   acquireProjectWriteLock,
   getProjectWriteLocks,
@@ -1481,4 +1491,227 @@ test("v0.9.7 features: jump-to-next-AI button, Composer Git branch indicator, an
     "utf8",
   );
   assert.ok(projFilesRust.includes("pub fn get_git_branch("));
+});
+
+test("NAV-01 & R-06: fork origin traceability, multi-version & adoption preservation, export/import round-trip, and strict ID-based broken-link guard", () => {
+  const parentReq = {
+    id: "req_parent",
+    projectId: "proj_1",
+    groupId: "grp_1",
+    title: "Architecture Design",
+    icon: "💬",
+    status: "active",
+    chatId: "grp:grp_1:proj:proj_1:req:req_parent",
+    createdAt: "2026-12-27T01:00:00Z",
+    updatedAt: "2026-12-27T01:00:00Z",
+  };
+  const sourceMessages = [
+    {
+      id: "u_1",
+      chatId: parentReq.chatId,
+      senderType: "user",
+      senderName: "User",
+      text: "Design cache invalidation",
+      createdAt: "2026-12-27T01:01:00Z",
+    },
+    {
+      id: "b_1",
+      chatId: parentReq.chatId,
+      botId: "mdl_a",
+      senderType: "bot",
+      senderName: "Model A",
+      text: "Version 2 adopted body",
+      triggerMessageId: "u_1",
+      replyTo: {
+        messageId: "m_deleted_earlier",
+        senderName: "User",
+        excerpt: "Deleted message",
+      },
+      activeVersionId: "rv_2",
+      replyVersions: [
+        {
+          versionId: "v1:b_1",
+          botId: "mdl_a",
+          senderName: "Model A",
+          text: "Version 1 draft",
+          createdAt: "2026-12-27T01:02:00Z",
+        },
+        {
+          versionId: "rv_2",
+          botId: "mdl_a",
+          senderName: "Model A",
+          text: "Version 2 adopted body",
+          createdAt: "2026-12-27T01:03:00Z",
+        },
+      ],
+      createdAt: "2026-12-27T01:02:00Z",
+    },
+    {
+      id: "b_2",
+      chatId: parentReq.chatId,
+      botId: "mdl_b",
+      senderType: "bot",
+      senderName: "Model B",
+      text: "Alternative plan",
+      triggerMessageId: "u_1",
+      excludeFromContext: true,
+      createdAt: "2026-12-27T01:02:30Z",
+    },
+    {
+      id: "u_after_fork",
+      chatId: parentReq.chatId,
+      senderType: "user",
+      senderName: "User",
+      text: "Message after fork cutoff must not be copied",
+      createdAt: "2026-12-27T01:05:00Z",
+    },
+  ];
+
+  let seq = 0;
+  const childChatId = "grp:grp_1:proj:proj_1:req:req_child";
+  const slice = buildForkedTopicSlice(
+    sourceMessages,
+    "b_2",
+    childChatId,
+    (p = "msg") => `${p}_f_${++seq}`,
+  );
+  assert.ok(slice);
+  assert.equal(slice.messages.length, 3, "Messages after fork point must be excluded");
+  const [fU1, fB1, fB2] = slice.messages;
+  assert.equal(fB1.activeVersionId, "rv_2");
+  assert.equal(fB1.replyVersions?.length, 2);
+  assert.equal(fB1.replyVersions?.[0].versionId, `v1:${fB1.id}`);
+  assert.equal(fB1.replyVersions?.[1].versionId, "rv_2");
+  assert.equal(
+    fB1.replyTo?.sourceDeleted,
+    true,
+    "R-06: missing quoted source outside slice must be flagged sourceDeleted",
+  );
+
+  // Turn adoption mapping preserves active adopted choice (R-06)
+  const remappedAdoptions = remapForkedTurnAdoptions(
+    {
+      u_1: {
+        turnKey: "u_1",
+        action: "adopt",
+        adoptedMessageId: "b_1",
+        adoptedVersionId: "rv_2",
+        autoExcludedIds: ["b_2"],
+        updatedAt: "2026-12-27T01:03:10Z",
+        opId: "op_adopt_1",
+      },
+    },
+    slice.idMap,
+  );
+  assert.deepEqual(remappedAdoptions[fU1.id], {
+    turnKey: fU1.id,
+    action: "adopt",
+    adoptedMessageId: fB1.id,
+    adoptedVersionId: "rv_2",
+    autoExcludedIds: [fB2.id],
+    updatedAt: "2026-12-27T01:03:10Z",
+    opId: "op_adopt_1",
+  });
+
+  const childReq = {
+    id: "req_child",
+    projectId: "proj_1",
+    groupId: "grp_1",
+    title: "Branch: Architecture Design",
+    icon: "🌿",
+    status: "active",
+    chatId: childChatId,
+    forkOrigin: sanitizeTopicForkOrigin({
+      parentRequirementId: parentReq.id,
+      parentChatId: parentReq.chatId,
+      parentTopicTitle: parentReq.title,
+      forkPointMessageId: "b_2",
+      forkPointSenderName: "Model B",
+      forkPointExcerpt: "Alternative plan",
+      forkedMessageCount: 3,
+      forkedAt: "2026-12-27T01:04:00Z",
+    }),
+    createdAt: "2026-12-27T01:04:00Z",
+    updatedAt: "2026-12-27T01:04:00Z",
+  };
+
+  // 1. Live parent topic & fork message intact -> ok
+  const okLink = resolveTopicForkOriginLink({
+    topic: childReq,
+    requirements: [parentReq, childReq],
+    knownParentMessages: sourceMessages,
+  });
+  assert.equal(okLink?.status, "ok");
+  assert.equal(okLink?.canJumpToForkMessage, true);
+
+  // 2. Original fork message deleted -> fork_message_deleted
+  const msgDelLink = resolveTopicForkOriginLink({
+    topic: childReq,
+    requirements: [parentReq, childReq],
+    deletedMessageTombstones: { b_2: "2026-12-27T02:00:00Z" },
+  });
+  assert.equal(msgDelLink?.status, "fork_message_deleted");
+  assert.equal(msgDelLink?.canJumpToParentTopic, true);
+  assert.equal(msgDelLink?.canJumpToForkMessage, false);
+
+  // 3. Parent topic deleted while a decoy topic with the EXACT SAME TITLE exists -> parent_topic_missing (R-06!)
+  const sameTitleDecoy = {
+    ...parentReq,
+    id: "req_decoy_same_name",
+    chatId: "grp:grp_1:proj:proj_1:req:req_decoy_same_name",
+  };
+  const missingParentLink = resolveTopicForkOriginLink({
+    topic: childReq,
+    requirements: [sameTitleDecoy, childReq],
+  });
+  assert.equal(
+    missingParentLink?.status,
+    "parent_topic_missing",
+    "R-06: must never link to a same-named decoy topic when the true parent ID is missing",
+  );
+
+  // 4. Topic & Project JSON export/import round-trip preserves forkOrigin and multi-version chains
+  const topicBundle = buildTopicExportV1({
+    topic: childReq,
+    messages: slice.messages,
+    handleByBotId: {},
+  });
+  const parsedTopic = parseTransferBundle(serializeTransferBundle(topicBundle));
+  assert.equal(parsedTopic.kind, "topic");
+  assert.equal(parsedTopic.topic.forkOrigin?.parentRequirementId, "req_parent");
+  assert.equal(parsedTopic.topic.forkOrigin?.forkPointMessageId, "b_2");
+
+  let impSeq = 0;
+  const mat = materializeImportedMessages({
+    messages: parsedTopic.messages,
+    newChatId: "grp:grp_2:proj:proj_2:req:req_imp",
+    makeId: (p) => `${p}_imp_${++impSeq}`,
+    bots: [],
+  });
+  assert.equal(mat.messages[1].replyVersions?.length, 2);
+  assert.equal(mat.messages[1].activeVersionId, "rv_2");
+  assert.equal(mat.messages[1].replyTo?.sourceDeleted, true);
+
+  const projBundle = buildProjectExportV2({
+    project: {
+      id: "proj_1",
+      groupId: "grp_1",
+      name: "Demo",
+      workDir: "",
+      background: "",
+      writeDirs: [],
+      archived: false,
+      createdAt: "2026-12-27T01:00:00Z",
+      updatedAt: "2026-12-27T01:00:00Z",
+    },
+    topics: [parentReq, childReq],
+    messagesByChat: {
+      [parentReq.chatId]: sourceMessages,
+      [childReq.chatId]: slice.messages,
+    },
+    handleByBotId: {},
+  });
+  const parsedProj = parseTransferBundle(serializeTransferBundle(projBundle));
+  assert.equal(parsedProj.kind, "project");
+  assert.equal(parsedProj.topics[1].topic.forkOrigin?.parentRequirementId, "req_parent");
 });

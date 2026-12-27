@@ -629,6 +629,64 @@ onBeforeUnmount(() => {
     </div>
   </header>
 
+  <!-- NAV-01: Lightweight Branched Topic Origin Traceability Bar -->
+  <div
+    v-if="store.activeTopicForkOriginLink"
+    class="mf-fork-origin-bar"
+    :class="{ 'is-broken': store.activeTopicForkOriginLink.status !== 'ok' }"
+    data-testid="topic-fork-origin-bar"
+  >
+    <div class="mf-fork-origin-info">
+      <span class="mf-fork-origin-icon">🌿</span>
+      <span>
+        {{
+          t("forkOrigin.fromTopicLabel", {
+            topic: store.activeTopicForkOriginLink.displayParentTitle,
+          })
+        }}
+      </span>
+      <span
+        v-if="store.activeTopicForkOriginLink.origin.forkPointExcerpt"
+        class="mf-fork-origin-excerpt"
+        :title="store.activeTopicForkOriginLink.origin.forkPointExcerpt"
+      >
+        · “{{ store.activeTopicForkOriginLink.origin.forkPointExcerpt }}”
+      </span>
+    </div>
+    <div class="mf-fork-origin-actions">
+      <button
+        v-if="store.activeTopicForkOriginLink.status === 'ok'"
+        type="button"
+        class="mf-mini-btn"
+        data-testid="fork-origin-jump-btn"
+        @click="void store.jumpToTopicForkOrigin()"
+      >
+        {{ t("forkOrigin.jumpToParentMsgBtn") }}
+      </button>
+      <template v-else-if="store.activeTopicForkOriginLink.status === 'fork_message_deleted'">
+        <span class="mf-fork-origin-broken-tag" data-testid="fork-origin-broken-badge">
+          {{ t("forkOrigin.msgDeletedBadge") }}
+        </span>
+        <button
+          v-if="store.activeTopicForkOriginLink.parentTopic"
+          type="button"
+          class="mf-mini-btn"
+          data-testid="fork-origin-open-parent-btn"
+          @click="void store.selectRequirement(store.activeTopicForkOriginLink.parentTopic!.id)"
+        >
+          {{ t("forkOrigin.openParentTopicBtn") }}
+        </button>
+      </template>
+      <span
+        v-else
+        class="mf-fork-origin-broken-tag"
+        data-testid="fork-origin-broken-badge"
+      >
+        {{ t("forkOrigin.topicMissingBadge") }}
+      </span>
+    </div>
+  </div>
+
   <!-- Project Write Mutex Warning Banner -->
   <div v-if="store.activeProjectForeignLock" class="mf-lock-banner">
     <span>

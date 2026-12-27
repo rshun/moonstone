@@ -17,6 +17,8 @@ import type {
   TopicExportBundle,
 } from "@/types/workbench";
 import type { DegradedMessageRecord } from "./messageHistory.ts";
+import { getMessageVersions, legacyVersionIdForMessage } from "./replyVersions.ts";
+import { remapSingleAdoptionRecordForFork, sanitizeTopicForkOrigin } from "./workspace.ts";
 
 export interface BotHandleLookup {
   handleByBotId: Record<string, string>;
@@ -171,6 +173,9 @@ export function buildTopicExportV1(params: {
       icon: topic.icon || "💬",
       status: topic.status,
       chatId: topic.chatId,
+      ...(sanitizeTopicForkOrigin(topic.forkOrigin)
+        ? { forkOrigin: sanitizeTopicForkOrigin(topic.forkOrigin) }
+        : {}),
       createdAt: topic.createdAt,
       updatedAt: topic.updatedAt,
       ...(topic.deletedAt !== undefined ? { deletedAt: topic.deletedAt } : {}),
@@ -269,6 +274,9 @@ export function buildProjectExportV2(params: {
         icon: req.icon || "💬",
         status: req.status,
         chatId: req.chatId,
+        ...(sanitizeTopicForkOrigin(req.forkOrigin)
+          ? { forkOrigin: sanitizeTopicForkOrigin(req.forkOrigin) }
+          : {}),
         createdAt: req.createdAt,
         updatedAt: req.updatedAt,
         ...(req.deletedAt !== undefined ? { deletedAt: req.deletedAt } : {}),
@@ -352,6 +360,9 @@ export function parseTransferBundle(rawJson: string): ParsedTransferImport {
             ? topicRaw.status
             : "active",
         chatId: typeof topicRaw.chatId === "string" ? topicRaw.chatId : "",
+        ...(sanitizeTopicForkOrigin(topicRaw.forkOrigin)
+          ? { forkOrigin: sanitizeTopicForkOrigin(topicRaw.forkOrigin) }
+          : {}),
         createdAt: typeof topicRaw.createdAt === "string" ? topicRaw.createdAt : now,
         updatedAt: typeof topicRaw.updatedAt === "string" ? topicRaw.updatedAt : now,
         ...(topicRaw.deletedAt !== undefined ? { deletedAt: topicRaw.deletedAt } : {}),
@@ -397,6 +408,9 @@ export function parseTransferBundle(rawJson: string): ParsedTransferImport {
           icon: typeof t.icon === "string" && t.icon.trim() ? t.icon : "💬",
           status: t.status === "done" || t.status === "archived" ? t.status : "active",
           chatId: typeof t.chatId === "string" ? t.chatId : "",
+          ...(sanitizeTopicForkOrigin(t.forkOrigin)
+            ? { forkOrigin: sanitizeTopicForkOrigin(t.forkOrigin) }
+            : {}),
           createdAt: typeof t.createdAt === "string" ? t.createdAt : now,
           updatedAt: typeof t.updatedAt === "string" ? t.updatedAt : now,
           ...(t.deletedAt !== undefined ? { deletedAt: t.deletedAt } : {}),
@@ -554,20 +568,48 @@ export function materializeImportedMessages(params: {
       ),
     );
 
+    const freshMsgId = allocatedIds[index];
+    const mappedReplyTarget = raw.replyTo ? oldToNewId.get(raw.replyTo.messageId) : undefined;
     const nextReplyTo = raw.replyTo
-      ? {
-          ...raw.replyTo,
-          messageId: oldToNewId.get(raw.replyTo.messageId) || raw.replyTo.messageId,
-        }
+      ? mappedReplyTarget
+        ? {
+            ...raw.replyTo,
+            messageId: mappedReplyTarget,
+            versionId:
+              raw.replyTo.versionId === legacyVersionIdForMessage(raw.replyTo.messageId)
+                ? legacyVersionIdForMessage(mappedReplyTarget)
+                : raw.replyTo.versionId,
+          }
+        : {
+            ...raw.replyTo,
+            sourceDeleted: true,
+          }
       : undefined;
 
     const nextTriggerMessageId = raw.triggerMessageId
       ? oldToNewId.get(raw.triggerMessageId) || raw.triggerMessageId
       : undefined;
 
+    const hasExplicitVersions = Array.isArray(raw.replyVersions) && raw.replyVersions.length > 0;
+    const nextReplyVersions = hasExplicitVersions
+      ? getMessageVersions(raw).map((v) => ({
+          ...v,
+          versionId:
+            raw.id && v.versionId === legacyVersionIdForMessage(raw.id)
+              ? legacyVersionIdForMessage(freshMsgId)
+              : v.versionId,
+        }))
+      : undefined;
+    const nextActiveVersionId = hasExplicitVersions
+      ? raw.id && raw.activeVersionId === legacyVersionIdForMessage(raw.id)
+        ? legacyVersionIdForMessage(freshMsgId)
+        : raw.activeVersionId || nextReplyVersions?.[nextReplyVersions.length - 1]?.versionId
+      : raw.activeVersionId;
+    const nextAdoptionRecord = remapSingleAdoptionRecordForFork(raw.adoptionRecord, oldToNewId);
+
     return {
       ...rest,
-      id: allocatedIds[index],
+      id: freshMsgId,
       chatId: newChatId,
       seqId: undefined,
       ...(handle ? { botHandle: handle } : {}),
@@ -581,6 +623,14 @@ export function materializeImportedMessages(params: {
       ...(remappedRecipients.length > 0 ? { apiRecipients: remappedRecipients } : {}),
       ...(nextTriggerMessageId ? { triggerMessageId: nextTriggerMessageId } : {}),
       ...(nextReplyTo ? { replyTo: nextReplyTo } : {}),
+      ...(hasExplicitVersions
+        ? { replyVersions: nextReplyVersions, activeVersionId: nextActiveVersionId }
+        : {}),
+      ...(raw.adoptionRecord !== undefined
+        ? nextAdoptionRecord
+          ? { adoptionRecord: nextAdoptionRecord }
+          : { adoptionRecord: undefined }
+        : {}),
       attachments: raw.attachments?.map((att) => ({
         ...att,
         url: sanitizeAttachmentUrl(att.url),

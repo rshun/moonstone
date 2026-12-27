@@ -611,10 +611,58 @@ pub fn download_verify_and_install_sync(
         downloaded_len,
         downloaded_len,
         100.0,
-        native_text!("Verified. Installing and restarting…", "校验通过，正在启动自动覆盖安装并重启应用…"),
+        installing_progress_message_for_target(std::env::consts::OS, &safe_name),
     );
 
     launch_platform_installer(&app, &final_path, &updates_dir)
+}
+
+pub(crate) fn should_exit_app_after_installer_launch(
+    target_os: &str,
+    installer_filename: &str,
+    has_macos_app_bundle: bool,
+) -> bool {
+    let lower = installer_filename.trim().to_ascii_lowercase();
+    match target_os {
+        "windows" => true,
+        "macos" => {
+            if lower.ends_with(".app.tar.gz") {
+                has_macos_app_bundle
+            } else {
+                lower.ends_with(".dmg") || lower.ends_with(".pkg")
+            }
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn installing_progress_message_for_target(
+    target_os: &str,
+    installer_filename: &str,
+) -> String {
+    let lower = installer_filename.trim().to_ascii_lowercase();
+    if target_os == "macos" && lower.ends_with(".dmg") {
+        native_text!(
+            "Verified. Opening disk image and closing current app…",
+            "校验通过，正在打开安装镜像并自动关闭当前程序…"
+        )
+        .to_string()
+    } else {
+        native_text!(
+            "Verified. Installing and restarting…",
+            "校验通过，正在启动自动覆盖安装并重启应用…"
+        )
+        .to_string()
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn schedule_app_exit(app: &AppHandle, delay_ms: u64) {
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        handle.exit(0);
+    });
 }
 
 #[cfg(target_os = "windows")]
@@ -651,11 +699,9 @@ fn launch_platform_installer(
             .map_err(|e| native_format!("Cannot start NSIS updater: {e}", "启动 NSIS 自动更新安装程序失败: {e}"))?;
     }
 
-    let handle = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(380));
-        handle.exit(0);
-    });
+    if should_exit_app_after_installer_launch("windows", &lower, false) {
+        schedule_app_exit(app, 380);
+    }
     Ok(())
 }
 
@@ -739,11 +785,9 @@ fn launch_platform_installer(
                 .spawn()
                 .map_err(|e| native_format!("Cannot start macOS replacement script: {e}", "启动 macOS 应用自动替换脚本失败: {e}"))?;
 
-            let handle = app.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(380));
-                handle.exit(0);
-            });
+            if should_exit_app_after_installer_launch("macos", &name_lower, true) {
+                schedule_app_exit(app, 380);
+            }
             return Ok(());
         }
 
@@ -754,10 +798,22 @@ fn launch_platform_installer(
         return Ok(());
     }
 
-    Command::new("/usr/bin/open")
+    let open_status = Command::new("/usr/bin/open")
         .arg(installer_path.as_os_str())
-        .spawn()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
         .map_err(|e| native_format!("Cannot open macOS disk image: {e}", "打开 macOS 安装镜像失败: {e}"))?;
+    if !open_status.success() {
+        return Err(native_format!(
+            "Failed to open macOS disk image ({open_status})",
+            "打开 macOS 安装镜像失败 ({open_status})"
+        ));
+    }
+    if should_exit_app_after_installer_launch("macos", &name_lower, false) {
+        schedule_app_exit(app, 450);
+    }
     Ok(())
 }
 
@@ -1050,6 +1106,46 @@ mod tests {
                 "sha256:3b25b30d03c6c4d07ebf810e6fed7bb4030cd8f7aca836df652812e527db11e6"
             ))
             .is_some()
+        );
+    }
+
+    #[test]
+    fn macos_dmg_and_windows_installers_auto_exit_while_linux_stays_open() {
+        assert!(should_exit_app_after_installer_launch(
+            "macos",
+            "Moonstone_1.3.3_aarch64.dmg",
+            false
+        ));
+        assert!(should_exit_app_after_installer_launch(
+            "macos",
+            "Moonstone_aarch64.app.tar.gz",
+            true
+        ));
+        assert!(!should_exit_app_after_installer_launch(
+            "macos",
+            "Moonstone_aarch64.app.tar.gz",
+            false
+        ));
+        assert!(should_exit_app_after_installer_launch(
+            "windows",
+            "Moonstone_1.3.3_x64-setup.exe",
+            false
+        ));
+        assert!(should_exit_app_after_installer_launch(
+            "windows",
+            "Moonstone_1.3.3_x64_en-US.msi",
+            false
+        ));
+        assert!(!should_exit_app_after_installer_launch(
+            "linux",
+            "Moonstone_1.3.3_amd64.deb",
+            false
+        ));
+        let mac_dmg_msg =
+            installing_progress_message_for_target("macos", "Moonstone_1.3.3_aarch64.dmg");
+        assert!(
+            mac_dmg_msg.contains("自动关闭") || mac_dmg_msg.contains("closing current app"),
+            "unexpected macOS DMG message: {mac_dmg_msg}"
         );
     }
 }

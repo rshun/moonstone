@@ -4,6 +4,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n, type I18nKey } from "@/i18n";
 import { isDirect, mentionsApi } from "@/services/apiChat";
+import { mergePreservingComposerInput } from "@/services/peerReview";
 import {
   BUILTIN_PROMPT_VARIABLES,
   formatPromptVarToken,
@@ -553,7 +554,18 @@ watch(
   () => store.composerPrefillText,
   (payload) => {
     if (!payload) return;
-    inputText.value = payload.text;
+    if (payload.mode === "append_preserve") {
+      inputText.value = mergePreservingComposerInput(inputText.value, payload.text);
+    } else {
+      inputText.value = payload.text;
+    }
+    if (Array.isArray(payload.targetBotIds) && isGroupChat.value) {
+      const validIds = new Set(store.groupBots.map((b) => b.id));
+      const filtered = payload.targetBotIds.filter((id) => validIds.has(id));
+      if (filtered.length > 0) {
+        selectedGroupBotIds.value = filtered;
+      }
+    }
     void nextTick(() => {
       const el = textareaRef.value;
       if (el) {

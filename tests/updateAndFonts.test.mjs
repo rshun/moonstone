@@ -231,3 +231,38 @@ test("Store persistence & bilingual SSR: messageFontFamily round-trips and Setti
     await vite.close();
   }
 });
+
+test("v1.3.3: Sidebar private '+ Add' opens Settings -> Models directly and macOS DMG update auto-closes existing app", () => {
+  const sidebarSrc = fs.readFileSync(new URL("../src/components/Sidebar.vue", import.meta.url), "utf8");
+  const appSrc = fs.readFileSync(new URL("../src/App.vue", import.meta.url), "utf8");
+  const updaterRust = fs.readFileSync(new URL("../src-tauri/src/updater.rs", import.meta.url), "utf8");
+  const storeSrc = fs.readFileSync(new URL("../src/stores/workbench.ts", import.meta.url), "utf8");
+
+  // 1. Private chat header '+ Add' button emits open-settings('models') directly, never popping up SidebarModelPickerModal
+  assert.match(
+    sidebarSrc,
+    /data-testid="sidebar-private-add-btn"[\s\S]*?@click="emit\('open-settings',\s*'models'\)"/,
+  );
+  assert.ok(
+    !sidebarSrc.includes("emit('open-model-picker')"),
+    "Sidebar private Add button must not open SidebarModelPickerModal",
+  );
+  assert.ok(
+    !appSrc.includes("<SidebarModelPickerModal"),
+    "App.vue must not render SidebarModelPickerModal popup",
+  );
+  assert.ok(appSrc.includes('@open-settings="(tab) => openSettingsAtTab(tab)"'));
+
+  // 2. macOS DMG installer waits for /usr/bin/open status success and schedules clean app exit
+  assert.ok(updaterRust.includes("fn should_exit_app_after_installer_launch("));
+  assert.match(
+    updaterRust,
+    /Command::new\("\/usr\/bin\/open"\)[\s\S]*?\.status\(\)[\s\S]*?if !open_status\.success\(\)[\s\S]*?should_exit_app_after_installer_launch\("macos",\s*&name_lower,\s*false\)[\s\S]*?schedule_app_exit\(app,\s*450\)/,
+  );
+
+  // 3. Store flushes pending draft/workbench state before invoking installer auto-exit
+  assert.match(
+    storeSrc,
+    /async function startAppAutoUpdate\(\)[\s\S]*?await saveState\(\);[\s\S]*?downloadAndInstallAppUpdateNative\(/,
+  );
+});

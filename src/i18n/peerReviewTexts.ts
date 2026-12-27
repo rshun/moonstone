@@ -381,3 +381,195 @@ export function formatPeerReviewCardMarkdownText(
 
   return lines.join("\n").trim();
 }
+
+export function stripRecommendedPlanTokenLines(rawText: string): string {
+  if (!rawText) return "";
+  return rawText
+    .split(/\r?\n/)
+    .filter(
+      (line) =>
+        !/^\s*(?:`+)?(?:RECOMMENDED_PLAN|推荐采纳方案)\s*[：:]/i.test(line.trim()),
+    )
+    .join("\n")
+    .trim();
+}
+
+export function classifyVerdictSectionHeadingText(heading: string): {
+  isConsensus: boolean;
+  isActionable: boolean;
+} {
+  const clean = (heading || "").trim();
+  if (!clean) return { isConsensus: false, isActionable: true };
+  if (/(?:^|\b)(?:consensus)(?:\b|$)|共识/i.test(clean) && !/分歧|divergen/i.test(clean)) {
+    return { isConsensus: true, isActionable: false };
+  }
+  return { isConsensus: false, isActionable: true };
+}
+
+export function isStrengthOnlyHeadingText(heading: string): boolean {
+  const clean = (heading || "").trim();
+  if (!clean) return false;
+  const hasStrength = /优点|优势|亮点|\bstrengths?\b|\bpros\b/i.test(clean);
+  const hasIssue = /缺点|问题|风险|漏洞|不足|分歧|缺陷|盲区|\bdefects?\b|\brisks?\b|\bblind\s*spots?\b|\bissues?\b|\bcons\b|\btrade-?offs?\b/i.test(
+    clean,
+  );
+  return hasStrength && !hasIssue;
+}
+
+export function formatFixItemSourceBadgeText(params: {
+  kind: "verdict_issue" | "critique_point" | "critique_full";
+  judgeName?: string;
+  slotLabel?: string;
+  reviewerName?: string;
+  assignedPlanLabels?: readonly string[];
+  sectionHeading?: string;
+  locale?: UiLocale;
+}): string {
+  const locale = params.locale ?? "zh-CN";
+  const sec = (params.sectionHeading || "").trim();
+  if (params.kind === "verdict_issue") {
+    const judge = (params.judgeName || "Judge").trim();
+    if (locale === "en") {
+      return sec ? `Verdict · ${judge} · ${sec}` : `Verdict · ${judge}`;
+    }
+    return sec ? `裁决汇总 · ${judge} · ${sec}` : `裁决汇总 · ${judge}`;
+  }
+  const slot = (params.slotLabel || "#1").trim();
+  const rev = (params.reviewerName || "AI").trim();
+  const plans = (params.assignedPlanLabels || [])
+    .map((l) => formatPlanTitleText(l, locale))
+    .join(locale === "en" ? ", " : "、");
+  if (locale === "en") {
+    const base = plans
+      ? `Reviewer ${slot} (${rev} · Reviewed ${plans})`
+      : `Reviewer ${slot} (${rev})`;
+    return sec ? `${base} · ${sec}` : base;
+  }
+  const base = plans
+    ? `评审员 ${slot}（${rev} · 评审 ${plans}）`
+    : `评审员 ${slot}（${rev}）`;
+  return sec ? `${base} · ${sec}` : base;
+}
+
+export interface FixDraftSelectedEntryText {
+  kind: "verdict_issue" | "critique_point" | "critique_full";
+  sourceBadge: string;
+  text: string;
+}
+
+export function buildPeerReviewFixDraftText(params: {
+  targetModelName: string;
+  targetHandle?: string;
+  prependHandleMention?: boolean;
+  solutionCount: number;
+  basePlanLabel?: string | null;
+  basePlanAuthorName?: string;
+  basePlanVersionIndex?: number;
+  basePlanSourceBroken?: boolean;
+  originalQuestionExcerpt?: string;
+  selectedItems: ReadonlyArray<FixDraftSelectedEntryText>;
+  userExtraNote?: string;
+  locale?: UiLocale;
+}): string {
+  const locale = params.locale ?? "zh-CN";
+  const lines: string[] = [];
+  const handlePrefix =
+    params.prependHandleMention && params.targetHandle?.trim()
+      ? `@${params.targetHandle.trim().replace(/^@+/, "")} `
+      : "";
+
+  const verdictItems = params.selectedItems.filter((i) => i.kind === "verdict_issue");
+  const critiqueItems = params.selectedItems.filter((i) => i.kind !== "verdict_issue");
+
+  if (locale === "en") {
+    lines.push(
+      `${handlePrefix}Revise and address the following selected review findings (Target Model: ${params.targetModelName}):`,
+    );
+    lines.push("");
+    lines.push("### Review Provenance");
+    lines.push(`- Source Session: Anonymous Cross-Review (${params.solutionCount} frozen plans)`);
+    if (params.basePlanLabel) {
+      const planTitle = formatPlanTitleText(params.basePlanLabel, "en");
+      const verSuffix =
+        params.basePlanAuthorName && params.basePlanVersionIndex
+          ? ` → ${params.basePlanAuthorName} (v${params.basePlanVersionIndex})`
+          : "";
+      const brokenSuffix = params.basePlanSourceBroken
+        ? " [Note: original frozen message/version was deleted]"
+        : "";
+      lines.push(`- Baseline Plan: **${planTitle}**${verSuffix}${brokenSuffix}`);
+    }
+    if (params.originalQuestionExcerpt?.trim()) {
+      lines.push(`- Original Prompt Context: ${params.originalQuestionExcerpt.trim()}`);
+    }
+    if (verdictItems.length > 0) {
+      lines.push("");
+      lines.push("### Selected Verdict Issues & Decisions");
+      verdictItems.forEach((item, idx) => {
+        lines.push(`${idx + 1}. **[Source: ${item.sourceBadge}]** ${item.text.trim()}`);
+      });
+    }
+    if (critiqueItems.length > 0) {
+      lines.push("");
+      lines.push("### Selected Peer Critique Comments");
+      critiqueItems.forEach((item, idx) => {
+        lines.push(`${idx + 1}. **[Source: ${item.sourceBadge}]** ${item.text.trim()}`);
+      });
+    }
+    if (params.userExtraNote?.trim()) {
+      lines.push("");
+      lines.push("### Additional Constraints");
+      lines.push(params.userExtraNote.trim());
+    }
+    lines.push("");
+    lines.push(
+      "Provide a concrete, verifiable revision plan and code/design adjustments addressing every cited item above (propose changes for review first; do not assume implicit write authorization).",
+    );
+    return lines.join("\n").trim();
+  }
+
+  lines.push(
+    `${handlePrefix}请针对以下勾选的匿名交叉评审意见与问题给出修订方案（指定处理模型：${params.targetModelName}）：`,
+  );
+  lines.push("");
+  lines.push("### 评审来源追溯");
+  lines.push(`- 来源会话：匿名交叉评审（共 ${params.solutionCount} 份冻结方案）`);
+  if (params.basePlanLabel) {
+    const planTitle = formatPlanTitleText(params.basePlanLabel, "zh-CN");
+    const verSuffix =
+      params.basePlanAuthorName && params.basePlanVersionIndex
+        ? ` → ${params.basePlanAuthorName} (v${params.basePlanVersionIndex})`
+        : "";
+    const brokenSuffix = params.basePlanSourceBroken
+      ? "【注：关联原始消息或冻结版本已删除】"
+      : "";
+    lines.push(`- 修订基准方案：**${planTitle}**${verSuffix}${brokenSuffix}`);
+  }
+  if (params.originalQuestionExcerpt?.trim()) {
+    lines.push(`- 原始问题背景：${params.originalQuestionExcerpt.trim()}`);
+  }
+  if (verdictItems.length > 0) {
+    lines.push("");
+    lines.push("### 待解决的裁决分歧、风险与待拍板项");
+    verdictItems.forEach((item, idx) => {
+      lines.push(`${idx + 1}. **【来源：${item.sourceBadge}】** ${item.text.trim()}`);
+    });
+  }
+  if (critiqueItems.length > 0) {
+    lines.push("");
+    lines.push("### 勾选的匿名评审员评语与具体问题");
+    critiqueItems.forEach((item, idx) => {
+      lines.push(`${idx + 1}. **【来源：${item.sourceBadge}】** ${item.text.trim()}`);
+    });
+  }
+  if (params.userExtraNote?.trim()) {
+    lines.push("");
+    lines.push("### 补充约束说明");
+    lines.push(params.userExtraNote.trim());
+  }
+  lines.push("");
+  lines.push(
+    "请逐项回应上述带来源标注的问题并输出可核对的修订方案与具体改动建议（先给出可供核对的修订内容，不默认授予直接写盘执行权限）。",
+  );
+  return lines.join("\n").trim();
+}

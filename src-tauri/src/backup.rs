@@ -469,6 +469,51 @@ fn sanitize_turn_adoption_record(val: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
+fn sanitize_topic_fork_origin(val: &Value) -> Option<Value> {
+    let obj = val.as_object()?;
+    let parent_req_id = obj
+        .get("parentRequirementId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let parent_chat_id = obj
+        .get("parentChatId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let fork_msg_id = obj
+        .get("forkPointMessageId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if (parent_req_id.is_empty() && parent_chat_id.is_empty()) || fork_msg_id.is_empty() {
+        return None;
+    }
+    let mut out = Map::new();
+    out.insert("parentRequirementId".into(), Value::String(parent_req_id.to_string()));
+    out.insert("parentChatId".into(), Value::String(parent_chat_id.to_string()));
+    out.insert(
+        "parentTopicTitle".into(),
+        Value::String(
+            obj.get("parentTopicTitle")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+        ),
+    );
+    out.insert("forkPointMessageId".into(), Value::String(fork_msg_id.to_string()));
+    for k in [
+        "forkPointSenderName",
+        "forkPointExcerpt",
+        "forkedMessageCount",
+        "forkedAt",
+    ] {
+        copy_allowed_scalar_or_value(obj, &mut out, k);
+    }
+    Some(Value::Object(out))
+}
+
 struct ProjectedWorkbench {
     json_value: Value,
     valid_chat_ids: HashSet<String>,
@@ -798,6 +843,9 @@ fn project_portable_workbench_state(raw_json: Option<&str>) -> Result<ProjectedW
                     "updatedAt",
                 ] {
                     copy_allowed_scalar_or_value(obj, &mut clean, k);
+                }
+                if let Some(fork_origin) = obj.get("forkOrigin").and_then(sanitize_topic_fork_origin) {
+                    clean.insert("forkOrigin".into(), fork_origin);
                 }
                 clean_requirements.push(Value::Object(clean));
             }

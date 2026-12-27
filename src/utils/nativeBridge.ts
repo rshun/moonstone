@@ -1444,7 +1444,7 @@ export async function listSystemFontsNative(refresh = false): Promise<SystemFont
   return [];
 }
 
-export async function getAppVersionNative(fallback = "1.3.2"): Promise<string> {
+export async function getAppVersionNative(fallback = "1.3.3"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -1456,7 +1456,7 @@ export async function getAppVersionNative(fallback = "1.3.2"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "1.3.2"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "1.3.3"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }
@@ -2079,6 +2079,31 @@ function projectPortableWorkbenchFallback(rawJson: string | null): {
       const r = rawReq as Record<string, unknown>;
       const cid = String(r.chatId || "");
       if (cid) validChatIds.add(cid);
+      let cleanForkOrigin: Record<string, unknown> | undefined;
+      if (r.forkOrigin && typeof r.forkOrigin === "object") {
+        const fo = r.forkOrigin as Record<string, unknown>;
+        const parentReqId = typeof fo.parentRequirementId === "string" ? fo.parentRequirementId.trim() : "";
+        const parentCid = typeof fo.parentChatId === "string" ? fo.parentChatId.trim() : "";
+        const forkMsgId = typeof fo.forkPointMessageId === "string" ? fo.forkPointMessageId.trim() : "";
+        if ((parentReqId || parentCid) && forkMsgId) {
+          cleanForkOrigin = {
+            parentRequirementId: parentReqId,
+            parentChatId: parentCid,
+            parentTopicTitle: typeof fo.parentTopicTitle === "string" ? fo.parentTopicTitle.trim() : "",
+            forkPointMessageId: forkMsgId,
+            ...(typeof fo.forkPointSenderName === "string" && fo.forkPointSenderName.trim()
+              ? { forkPointSenderName: fo.forkPointSenderName.trim() }
+              : {}),
+            ...(typeof fo.forkPointExcerpt === "string" && fo.forkPointExcerpt.trim()
+              ? { forkPointExcerpt: fo.forkPointExcerpt.trim().slice(0, 160) }
+              : {}),
+            ...(typeof fo.forkedMessageCount === "number" && Number.isFinite(fo.forkedMessageCount)
+              ? { forkedMessageCount: Math.max(0, Math.round(fo.forkedMessageCount)) }
+              : {}),
+            forkedAt: typeof fo.forkedAt === "string" ? fo.forkedAt.trim() : "",
+          };
+        }
+      }
       return {
         id: r.id,
         projectId: r.projectId,
@@ -2087,6 +2112,7 @@ function projectPortableWorkbenchFallback(rawJson: string | null): {
         icon: r.icon,
         status: r.status,
         chatId: cid,
+        ...(cleanForkOrigin ? { forkOrigin: cleanForkOrigin } : {}),
         createdAt: r.createdAt,
         updatedAt: r.updatedAt,
       };
@@ -2509,7 +2535,7 @@ export async function createWorkbenchBackupNative(
   const manifest: BackupManifestV1 = {
     formatVersion: "moonstone.backup.v1",
     minReaderVersion: "1.2.5",
-    appVersion: "1.3.2",
+    appVersion: "1.3.3",
     createdAt: new Date().toISOString(),
     backupStatus: degradedMessageCount > 0 ? "partial" : "complete",
     contentSha256,

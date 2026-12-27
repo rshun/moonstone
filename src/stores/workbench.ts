@@ -100,15 +100,21 @@ import {
   budgetLimitForPreset,
   buildIsolatedReviewApiProfile,
   buildPeerReviewDispatchPlan,
+  buildPeerReviewFixDraft,
   buildStage2JudgePlan,
+  canOpenPeerReviewFixDraft,
   checkReviewerChannelIsolation,
   createScopedPeerReviewApproval,
   extractPeerReviewCandidates,
+  extractPeerReviewFixItems,
   formatPeerReviewCardMarkdown,
   formatPlanTitle,
   freezeAnonymousSolutions,
   isPeerReviewTimeoutError,
+  mergePreservingComposerInput,
   parseRecommendedPlanLabel,
+  pickDefaultBaseSolutionLabel,
+  pickDefaultFixTargetBotId,
   rehydrateFrozenSolutionsFromChat,
   resolvePeerReviewSolutionLink,
   type FrozenAnonymousSolution,
@@ -151,7 +157,7 @@ import {
   type ValidatedRestoredDraft,
 } from "@/services/composerDrafts";
 import {
-  buildForkedTopicMessages,
+  buildForkedTopicSlice,
   buildPinnedSummaryMarkdown,
   computeRemovedGroupBotIds,
   createWriteLockCoordinator,
@@ -165,12 +171,17 @@ import {
   pruneGroupBotIds,
   reconcileSnapshotHistory,
   releaseSequentialQueueIfMatch,
+  remapForkedTurnAdoptions,
   reorderById,
   resolveChatGroupId,
   resolveLiveDispatchableBot,
+  resolveTopicForkOriginLink,
+  sanitizeTopicForkOrigin,
+  summarizeForkPointExcerpt,
   tryReserveSequentialQueue,
   validateChatDispatchTarget,
   validateOpenCodeBuildContext,
+  type ResolvedTopicForkOriginLink,
   type SequentialQueueEntry,
 } from "@/services/workspace";
 import {
@@ -528,7 +539,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.3.2");
+  const appVersion = ref<string>("1.3.3");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -602,6 +613,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const deletedMemoryTombstones = reactive<Record<string, string>>({});
   const turnAdoptionsByChat = reactive<Record<string, Record<string, TurnAdoptionRecord>>>({});
   const peerReviewsByMessageId = reactive<Record<string, PeerReviewSessionRecord>>({});
+  const verifiedMissingForkMessages = reactive<Record<string, boolean>>({});
   const viewingVersionByMsgId = reactive<Record<string, string>>({});
   const syncStatus = ref<"idle" | "syncing" | "synced" | "warning" | "error">("idle");
   const syncStatusMessage = ref<string>("");
@@ -694,7 +706,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
   const gitContextTriggerSeq = ref<number>(0);
   const modelPickerTriggerSeq = ref<number>(0);
-  const composerPrefillText = ref<{ text: string; seq: number } | null>(null);
+  const composerPrefillText = ref<{
+    text: string;
+    mode?: "replace" | "append_preserve";
+    targetBotIds?: string[];
+    seq: number;
+  } | null>(null);
   const extensionsConfig = ref<ExtensionsConfig>(defaultExtensionsConfig());
   const detectedExtensionPaths = ref<DetectedExtensionPaths>({
     configPath: "~/.moonstone/extensions.json",
@@ -1558,7 +1575,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void refreshSyncPassphraseStatus();
     }
     rescheduleSyncPollTimer();
-    void getAppVersionNative("1.3.2").then((ver) => {
+    void getAppVersionNative("1.3.3").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     if (typeof window !== "undefined") {
@@ -5226,7 +5243,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   async function forkTopicFromMessage(chatId: string, msgId: string): Promise<RequirementItem | null> {
-    const srcReq = requirements.value.find((r) => r.chatId === chatId);
+    const srcReq = requirements.value.find((r) => r.chatId === chatId && !r.deletedAt);
     if (!srcReq) {
       showToast(msgText("onlyProjectTopicsSupportBranchingFromHistory"));
       return null;
@@ -5235,16 +5252,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const now = new Date().toISOString();
     const newReqId = createId("req");
     const newChatId = requirementChatId(srcReq.groupId, srcReq.projectId, newReqId);
-    const cloned = buildForkedTopicMessages(history, msgId, newChatId, (p) => createId(p || "msg"));
-    if (!cloned || cloned.length === 0) {
+    const sliceRes = buildForkedTopicSlice(history, msgId, newChatId, (p) => createId(p || "msg"));
+    if (!sliceRes || sliceRes.messages.length === 0) {
       showToast(msgText("branchStartingMessageNotFound"));
       return null;
     }
+    const { messages: cloned, idMap, forkPointMessage } = sliceRes;
 
     const siblings = requirements.value
-      .filter((r) => r.projectId === srcReq.projectId)
+      .filter((r) => r.projectId === srcReq.projectId && !r.deletedAt)
       .map((r) => r.title);
     const title = dedupeTitle(msgText("branch", srcReq.title), siblings);
+    const excerpt = summarizeForkPointExcerpt(forkPointMessage);
     const forkedReq: RequirementItem = {
       id: newReqId,
       projectId: srcReq.projectId,
@@ -5253,6 +5272,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       icon: "🌿",
       status: "active",
       chatId: newChatId,
+      forkOrigin: {
+        parentRequirementId: srcReq.id,
+        parentChatId: srcReq.chatId,
+        parentTopicTitle: srcReq.title,
+        forkPointMessageId: msgId,
+        ...(forkPointMessage.senderName ? { forkPointSenderName: forkPointMessage.senderName } : {}),
+        ...(excerpt ? { forkPointExcerpt: excerpt } : {}),
+        forkedMessageCount: cloned.length,
+        forkedAt: now,
+      },
       createdAt: now,
       updatedAt: now,
     };
@@ -5279,6 +5308,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (peerReplyPolicyByChat[chatId]) {
       peerReplyPolicyByChat[newChatId] = peerReplyPolicyByChat[chatId];
     }
+    const remappedAdoptions = remapForkedTurnAdoptions(turnAdoptionsByChat[chatId], idMap);
+    if (Object.keys(remappedAdoptions).length > 0) {
+      turnAdoptionsByChat[newChatId] = remappedAdoptions;
+    }
 
     requirements.value.push(forkedReq);
     delete deletedRequirementTombstones[forkedReq.id];
@@ -5287,6 +5320,58 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await selectRequirement(forkedReq.id);
     showToast(msgText("createdBranchWithMessages", title, cloned.length), 3200);
     return forkedReq;
+  }
+
+  function getTopicForkOriginLink(reqId?: string | null): ResolvedTopicForkOriginLink | null {
+    const targetReq = reqId
+      ? requirements.value.find((r) => r.id === reqId && !r.deletedAt) ?? null
+      : activeRequirement.value;
+    if (!targetReq?.forkOrigin) return null;
+    const parentPreview = requirements.value.find(
+      (r) =>
+        !r.deletedAt &&
+        r.projectId === targetReq.projectId &&
+        (r.id === targetReq.forkOrigin!.parentRequirementId ||
+          (targetReq.forkOrigin!.parentChatId && r.chatId === targetReq.forkOrigin!.parentChatId)),
+    );
+    return resolveTopicForkOriginLink({
+      topic: targetReq,
+      requirements: requirements.value,
+      deletedRequirementTombstones,
+      knownParentMessages: parentPreview ? messagesByChat[parentPreview.chatId] : undefined,
+      deletedMessageTombstones,
+      verifiedMissingForkMessages,
+    });
+  }
+
+  const activeTopicForkOriginLink = computed<ResolvedTopicForkOriginLink | null>(() => {
+    if (activeTarget.value?.kind !== "requirement" || !activeRequirement.value) return null;
+    return getTopicForkOriginLink(activeRequirement.value.id);
+  });
+
+  async function jumpToTopicForkOrigin(reqId?: string): Promise<boolean> {
+    const link = getTopicForkOriginLink(reqId);
+    if (!link) return false;
+    if (link.status === "parent_topic_missing" || !link.parentTopic) {
+      showToast(t("forkOrigin.toastParentMissing", { topic: link.displayParentTitle }), 3800);
+      return false;
+    }
+    await selectRequirement(link.parentTopic.id);
+    if (!link.canJumpToForkMessage) {
+      showToast(t("forkOrigin.toastMessageMissing"), 3800);
+      return false;
+    }
+    const loc = await locateMessageInChat(
+      link.parentTopic.chatId,
+      link.origin.forkPointMessageId,
+    );
+    if (loc === "not_found") {
+      verifiedMissingForkMessages[
+        `${link.parentTopic.chatId}:${link.origin.forkPointMessageId}`
+      ] = true;
+      return false;
+    }
+    return loc === "in_window" || loc === "loaded_around" || loc === "prompt_view_switch";
   }
 
   async function toggleMessageExcludeFromContext(chatId: string, msgId: string): Promise<void> {
@@ -7332,6 +7417,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         .map((r) => r.title);
       const reqId = createId("req");
       const chatId = requirementChatId(proj.groupId, proj.id, reqId);
+      const cleanForkOrigin = sanitizeTopicForkOrigin(parsed.topic.forkOrigin);
       const newReq: RequirementItem = {
         id: reqId,
         projectId: proj.id,
@@ -7340,6 +7426,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         icon: parsed.topic.icon || "💬",
         status: parsed.topic.status || "active",
         chatId,
+        ...(cleanForkOrigin ? { forkOrigin: cleanForkOrigin } : {}),
         createdAt: parsed.topic.createdAt || now,
         updatedAt: now,
       };
@@ -7424,7 +7511,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     const matchedHandleSet = new Set<string>();
     const createdReqIds: string[] = [];
+    const createdReqsWithRawOrigin: Array<{
+      req: RequirementItem;
+      rawOrigin: ReturnType<typeof sanitizeTopicForkOrigin>;
+    }> = [];
     const seenTopicTitles: string[] = [];
+    const importedReqIdRemap = new Map<string, string>();
     const importedChatIdRemap = new Map<string, string>();
     const importedMsgIdRemap = new Map<string, string>();
     let totalImportedMessages = 0;
@@ -7432,12 +7524,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     for (const entry of parsed.topics) {
       const reqId = createId("req");
       const chatId = requirementChatId(targetScope, projId, reqId);
+      if (entry.topic.id) {
+        importedReqIdRemap.set(entry.topic.id, reqId);
+      }
       if (entry.topic.chatId) {
         importedChatIdRemap.set(entry.topic.chatId, chatId);
       }
       const title = dedupeTitle(entry.topic.title, seenTopicTitles);
       seenTopicTitles.push(title);
 
+      const rawOrigin = sanitizeTopicForkOrigin(entry.topic.forkOrigin);
       const newReq: RequirementItem = {
         id: reqId,
         projectId: projId,
@@ -7446,11 +7542,15 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         icon: entry.topic.icon || "💬",
         status: entry.topic.status || "active",
         chatId,
+        ...(rawOrigin ? { forkOrigin: rawOrigin } : {}),
         createdAt: entry.topic.createdAt || now,
         updatedAt: entry.topic.updatedAt || now,
       };
       requirements.value.push(newReq);
       createdReqIds.push(reqId);
+      if (rawOrigin) {
+        createdReqsWithRawOrigin.push({ req: newReq, rawOrigin });
+      }
 
       if (entry.settings?.systemPrompt?.trim()) {
         chatSystemPrompts[chatId] = entry.settings.systemPrompt.trim();
@@ -7487,6 +7587,32 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
       messagesByChat[chatId] = materialized;
       totalImportedMessages += materialized.length;
+    }
+
+    for (const { req, rawOrigin } of createdReqsWithRawOrigin) {
+      if (!rawOrigin) continue;
+      const mappedParentReqId = rawOrigin.parentRequirementId
+        ? importedReqIdRemap.get(rawOrigin.parentRequirementId)
+        : undefined;
+      const mappedParentChatId = rawOrigin.parentChatId
+        ? importedChatIdRemap.get(rawOrigin.parentChatId)
+        : undefined;
+      if (mappedParentReqId || mappedParentChatId) {
+        const parentReq = requirements.value.find(
+          (r) =>
+            r.projectId === projId &&
+            (r.id === mappedParentReqId || (mappedParentChatId && r.chatId === mappedParentChatId)),
+        );
+        req.forkOrigin = {
+          ...rawOrigin,
+          parentRequirementId: parentReq?.id || mappedParentReqId || rawOrigin.parentRequirementId,
+          parentChatId: parentReq?.chatId || mappedParentChatId || rawOrigin.parentChatId,
+          parentTopicTitle: parentReq?.title || rawOrigin.parentTopicTitle,
+          forkPointMessageId:
+            importedMsgIdRemap.get(rawOrigin.forkPointMessageId) || rawOrigin.forkPointMessageId,
+        };
+      }
+      // If parent topic was absent from bundle, preserve original IDs unmapped so R-06 flags broken link (never title-matching).
     }
 
     if (!targetScope.startsWith("dm:")) {
@@ -7690,6 +7816,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     triggerUserText?: string;
     replies: ChatMessage[];
   } | null>(null);
+  const peerReviewFixDraftModalMsgId = ref<string | null>(null);
   const runningPeerReview = ref<boolean>(false);
   const runningPeerReviewJudgeMsgId = ref<string | null>(null);
 
@@ -7757,6 +7884,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     pendingPeerReviewStage2.value?.approval.cancel();
     pendingPeerReviewStage2.value = null;
     peerReviewModalState.value = null;
+    peerReviewFixDraftModalMsgId.value = null;
   }
 
   function cancelPendingPeerReviewStage1(): void {
@@ -8216,6 +8344,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
       if (completedCount === 0) {
         peerReviewModalState.value = null;
+    peerReviewFixDraftModalMsgId.value = null;
         showToast(t("peerReview.toastAllReviewersFailed"), 4800);
         return { ok: false, reason: "all_reviewers_failed", reviewMessageId };
       }
@@ -8230,6 +8359,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
 
       peerReviewModalState.value = null;
+    peerReviewFixDraftModalMsgId.value = null;
       return { ok: true, reviewMessageId, stage2Ready: false };
     } finally {
       runningPeerReview.value = false;
@@ -8395,6 +8525,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       };
       await persistUpdatedSessionAndCard(updated);
       peerReviewModalState.value = null;
+    peerReviewFixDraftModalMsgId.value = null;
       showToast(t("peerReview.toastCompleted", { judge: judgeBot.name }), 3600);
       return {
         ok: true,
@@ -8428,6 +8559,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       };
       await persistUpdatedSessionAndCard(failedSession);
       peerReviewModalState.value = null;
+    peerReviewFixDraftModalMsgId.value = null;
       showToast(t("peerReview.toastJudgeFailedCritiquesKept", { err: errMsg }), 5000);
       return {
         ok: false,
@@ -8446,6 +8578,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     pendingPeerReviewStage2.value?.approval.cancel();
     pendingPeerReviewStage2.value = null;
     peerReviewModalState.value = null;
+    peerReviewFixDraftModalMsgId.value = null;
     if (!targetMsgId) return;
     const session = peerReviewsByMessageId[targetMsgId];
     if (!session || !session.verdict || session.verdict.status === "completed") return;
@@ -8511,6 +8644,137 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       ok: true,
       adoptedMessageId: solRef.messageId,
       adoptedVersionId: solRef.versionId,
+    };
+  }
+
+  function openPeerReviewFixDraftModal(reviewMessageId: string): boolean {
+    const session = peerReviewsByMessageId[reviewMessageId];
+    if (!canOpenPeerReviewFixDraft(session)) return false;
+    peerReviewFixDraftModalMsgId.value = reviewMessageId;
+    return true;
+  }
+
+  function closePeerReviewFixDraftModal(): void {
+    peerReviewFixDraftModalMsgId.value = null;
+  }
+
+  function getChatDraftText(chatId: string): string {
+    const cid = (chatId || "").trim();
+    if (!cid) return "";
+    return chatDraftsByChat[cid]?.text || "";
+  }
+
+  function getAvailableModelsForChat(chatId: string): BotConfig[] {
+    if (!chatId) return [];
+    if (chatId.startsWith("dm:")) {
+      const botId = chatId.slice(3);
+      const found = bots.value.find(
+        (b) => b.id === botId && b.enabled !== false && !b.remoteMissing && Boolean(b.api),
+      );
+      return found ? [found] : [];
+    }
+    const grpId = resolveChatGroupId(chatId, requirements.value, groups.value, group.value.id);
+    const grp = groups.value.find((g) => g.id === grpId) ?? group.value;
+    const idSet = new Set(grp.botIds);
+    return bots.value.filter(
+      (b) => idSet.has(b.id) && b.enabled !== false && !b.remoteMissing && Boolean(b.api),
+    );
+  }
+
+  async function applyPeerReviewFixDraft(params: {
+    reviewMessageId: string;
+    targetBotId: string;
+    selectedItemIds: string[];
+    baseSolutionLabel?: string | null;
+    includeOriginalQuestion?: boolean;
+    userExtraNote?: string;
+    liveComposerText?: string;
+  }): Promise<{
+    ok: boolean;
+    reason?: string;
+    generatedDraft?: string;
+    mergedText?: string;
+    targetBotId?: string;
+  }> {
+    const session = peerReviewsByMessageId[params.reviewMessageId];
+    if (!session) {
+      return { ok: false, reason: "review_not_found" };
+    }
+    const candidates = getAvailableModelsForChat(session.chatId);
+    const targetBot = candidates.find((b) => b.id === params.targetBotId) || null;
+    if (!targetBot || !targetBot.api) {
+      showToast(t("peerReview.fixDraft.toastTargetInvalid"), 3600);
+      return { ok: false, reason: "invalid_target" };
+    }
+
+    const allItems = extractPeerReviewFixItems(session, uiLocale.value);
+    const selectedSet = new Set(params.selectedItemIds);
+    const selectedItems = allItems.filter((item) => selectedSet.has(item.id));
+    if (selectedItems.length === 0) {
+      showToast(t("peerReview.fixDraft.toastNoItems"), 3600);
+      return { ok: false, reason: "empty_selection" };
+    }
+
+    const isGroup = !session.chatId.startsWith("dm:");
+    const existingStoredDraft = chatDraftsByChat[session.chatId];
+    const effectiveExistingText =
+      params.liveComposerText !== undefined
+        ? params.liveComposerText
+        : existingStoredDraft?.text || "";
+    const authMessages = await getAuthoritativeChatMessages(session.chatId);
+
+    const generatedDraft = buildPeerReviewFixDraft({
+      session,
+      targetBot,
+      selectedItems,
+      baseSolutionLabel: params.baseSolutionLabel ?? null,
+      chatMessages: authMessages,
+      includeOriginalQuestion: params.includeOriginalQuestion !== false,
+      userExtraNote: params.userExtraNote,
+      isGroupChat: isGroup,
+      existingComposerText: effectiveExistingText,
+      locale: uiLocale.value,
+    });
+
+    const mergedText = mergePreservingComposerInput(
+      effectiveExistingText,
+      generatedDraft,
+    );
+
+    // Persist draft while preserving ALL existing attachments, skills, memories, and reply quotes;
+    // NEVER mutate targetBot.api.directMode, project.writeDirs, write locks, or auto-dispatch (REV-04).
+    upsertChatDraft(
+      session.chatId,
+      {
+        ...(existingStoredDraft || {}),
+        chatId: session.chatId,
+        text: mergedText,
+        ...(isGroup ? { selectedGroupBotIds: [targetBot.id] } : {}),
+      },
+      true,
+    );
+
+    if (activeChatId.value !== session.chatId) {
+      const req = requirements.value.find((r) => r.chatId === session.chatId && !r.deletedAt);
+      if (req) {
+        await selectRequirement(req.id);
+      }
+    }
+
+    composerPrefillText.value = {
+      text: generatedDraft,
+      mode: "append_preserve",
+      ...(isGroup ? { targetBotIds: [targetBot.id] } : {}),
+      seq: (composerPrefillText.value?.seq ?? 0) + 1,
+    };
+
+    peerReviewFixDraftModalMsgId.value = null;
+    showToast(t("peerReview.fixDraft.toastInserted", { model: targetBot.name }), 3800);
+    return {
+      ok: true,
+      generatedDraft,
+      mergedText,
+      targetBotId: targetBot.id,
     };
   }
 
@@ -9901,6 +10165,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       return;
     }
 
+    if (draftSaveTimer !== null) {
+      clearTimeout(draftSaveTimer);
+      draftSaveTimer = null;
+    }
+    try {
+      await saveState();
+    } catch {
+      // Best-effort state flush prior to auto-exit installer handoff
+    }
+
     installingAppUpdate.value = true;
     appUpdateError.value = null;
     appUpdateProgress.value = {
@@ -10146,6 +10420,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     pendingPeerReviewStage2.value?.approval.cancel();
     pendingPeerReviewStage2.value = null;
     peerReviewModalState.value = null;
+    peerReviewFixDraftModalMsgId.value = null;
     clearReactiveRecord(turnAdoptionsByChat);
     clearReactiveRecord(peerReviewsByMessageId);
     clearReactiveRecord(viewingVersionByMsgId);
@@ -10907,6 +11182,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     skipPeerReviewStage2Judge,
     adoptPeerReviewPlan,
     extractPeerReviewCandidates,
+    peerReviewFixDraftModalMsgId,
+    openPeerReviewFixDraftModal,
+    closePeerReviewFixDraftModal,
+    getChatDraftText,
+    getAvailableModelsForChat,
+    applyPeerReviewFixDraft,
+    pickDefaultBaseSolutionLabel,
+    pickDefaultFixTargetBotId,
     syncConfig,
     localProjectPaths,
     syncStatus,
@@ -11017,6 +11300,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     toggleMessagePin,
     openConsolidatePinnedToBg,
     forkTopicFromMessage,
+    activeTopicForkOriginLink,
+    getTopicForkOriginLink,
+    jumpToTopicForkOrigin,
     getEffectivePeerReplyPolicy,
     setPeerReplyPolicy,
     setContextBudgetPreset,

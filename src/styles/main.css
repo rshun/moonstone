@@ -8153,3 +8153,230 @@ select {
   margin-bottom: 6px;
   font-size: 12.5px;
 }
+
+/* ==========================================================================
+   NAV-01 Lightweight Topic Fork Origin Bar
+   ========================================================================== */
+
+.mf-fork-origin-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 16px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-surface));
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.mf-fork-origin-bar.is-broken {
+  background: color-mix(in srgb, var(--warning, #d97706) 8%, var(--bg-surface));
+}
+
+.mf-fork-origin-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.mf-fork-origin-icon {
+  flex-shrink: 0;
+}
+
+.mf-fork-origin-excerpt {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mf-fork-origin-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.mf-fork-origin-broken-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--warning-text, #b45309);
+  background: color-mix(in srgb, var(--warning, #f59e0b) 16%, transparent);
+}
+
+/* ==========================================================================
+   REV-04 Peer Review Findings -> Editable Fix Draft Modal
+   ========================================================================== */
+
+.mf-fix-draft-modal {
+  max-width: 820px;
+}
+
+.mf-fix-draft-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mf-fix-draft-preserve-banner {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-surface));
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.mf-fix-draft-top-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.mf-fix-draft-model-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mf-fix-draft-model-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.mf-fix-draft-model-chip.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-surface));
+  font-weight: 600;
+}
+
+.mf-fix-draft-inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.mf-fix-draft-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mf-fix-draft-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-2);
+}
+
+.mf-fix-draft-section-head {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.mf-fix-draft-reviewer-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mf-fix-draft-reviewer-card {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+
+.mf-fix-draft-reviewer-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.mf-fix-draft-items-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mf-fix-draft-item-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: var(--bg-surface);
+  font-size: 12.5px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.mf-fix-draft-item-row.checked {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-surface));
+}
+
+.mf-fix-draft-item-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.mf-fix-draft-source-tag {
+  display: inline-flex;
+  align-self: flex-start;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.mf-fix-draft-item-text {
+  word-break: break-word;
+}
+
+.mf-fix-draft-preview-box {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 180px;
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-2);
+  font-family: var(--mf-chat-font-family, inherit);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

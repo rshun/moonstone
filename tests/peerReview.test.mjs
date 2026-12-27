@@ -8,13 +8,19 @@ import {
   analyzeReviewModelDiversity,
   buildIsolatedReviewApiProfile,
   buildPeerReviewDispatchPlan,
+  buildPeerReviewFixDraft,
   buildStage2JudgePlan,
+  canOpenPeerReviewFixDraft,
   checkReviewerChannelIsolation,
   createScopedPeerReviewApproval,
   extractPeerReviewCandidates,
+  extractPeerReviewFixItems,
   freezeAnonymousSolutions,
   mergePeerReviewsForSync,
+  mergePreservingComposerInput,
   parseRecommendedPlanLabel,
+  pickDefaultBaseSolutionLabel,
+  pickDefaultFixTargetBotId,
 } from "../src/services/peerReview.ts";
 
 function makeBot(id, name, provider, model, extraApi = {}) {
@@ -582,8 +588,241 @@ test("End-to-end Store & Bilingual SSR: REV-01/02, R-02, R-04, R-17, absent revi
     assert.equal(store.getTurnAdoptionForMessage(chatId, "m_rb").status, "adopted");
     assert.equal(store.isGroupContextShared(chatId), false, "Group context sharing must remain OFF");
 
+    // --- REV-04: Turn selected critiques & verdict issues into an editable fix draft ---
+    const { default: PeerReviewFixDraftModal } = await vite.ssrLoadModule(
+      "/src/components/PeerReviewFixDraftModal.vue",
+    );
+    const { default: ChatHeader } = await vite.ssrLoadModule(
+      "/src/components/ChatHeader.vue",
+    );
+
+    // Switch bot_b into read-only `plan` mode and clear writeDirs to verify REV-04 NEVER grants write permission
+    const cliTargetBot = store.bots.find((b) => b.id === "bot_b");
+    cliTargetBot.api.directMode = "plan";
+    store.projects.find((p) => p.id === "proj_pr").writeDirs = [];
+
+    // Seed pre-existing Composer user input and staged skills to verify `保留原输入` (REV-04)
+    store.upsertChatDraft(
+      chatId,
+      {
+        chatId,
+        text: "Keep public function signatures unchanged:",
+        projectFiles: [{ relPath: "src/cache.ts", size: 120, isImage: false, isText: true }],
+        skillNames: ["rag-check-first"],
+      },
+      true,
+    );
+    let dispatchedTurnsDuringDraft = 0;
+    bridge.setApiChatMockForTests(async () => {
+      dispatchedTurnsDuringDraft += 1;
+      return { content: "unexpected", reasoning: "", usage: null, durationMs: 1 };
+    });
+
+    assert.equal(store.openPeerReviewFixDraftModal(reviewMsgId), true);
+    assert.equal(store.peerReviewFixDraftModalMsgId, reviewMsgId);
+
+    // Bilingual SSR check for PeerReviewFixDraftModal (0 Han characters in English!)
+    for (const loc of ["en", "zh-CN"]) {
+      setLocale(loc);
+      const fixModalHtml = await renderToString(
+        createSSRApp(PeerReviewFixDraftModal).use(pinia),
+      );
+      assert.ok(fixModalHtml.includes("peer-review-fix-draft-modal"));
+      assert.ok(fixModalHtml.includes("fix-draft-preserve-banner"));
+      assert.ok(fixModalHtml.includes("fix-draft-preview-box"));
+      if (loc === "en") {
+        assert.equal(
+          /\p{Script=Han}/u.test(fixModalHtml),
+          false,
+          `English PeerReviewFixDraftModal has Han: ${fixModalHtml.match(/.{0,20}\p{Script=Han}+.{0,20}/gu)}`,
+        );
+      }
+    }
+
+    setLocale("en");
+    const sessionForFix = store.peerReviewsByMessageId[reviewMsgId];
+    const selectableFixItems = extractPeerReviewFixItems(sessionForFix, "en");
+    assert.ok(selectableFixItems.length >= 2);
+    const chosenVerdictItem = selectableFixItems.find((i) => i.kind === "verdict_issue");
+    const chosenCritiqueItem = selectableFixItems.find((i) => i.kind !== "verdict_issue");
+    assert.ok(chosenVerdictItem && chosenCritiqueItem);
+
+    const draftRes = await store.applyPeerReviewFixDraft({
+      reviewMessageId: reviewMsgId,
+      targetBotId: "bot_b",
+      selectedItemIds: [chosenVerdictItem.id, chosenCritiqueItem.id],
+      baseSolutionLabel: recLabel,
+      includeOriginalQuestion: true,
+      userExtraNote: "Add unit test for lease rollback.",
+    });
+    assert.equal(draftRes.ok, true);
+    assert.equal(
+      dispatchedTurnsDuringDraft,
+      0,
+      "REV-04 must ONLY generate an editable draft and NEVER dispatch execution",
+    );
+    assert.equal(
+      cliTargetBot.api.directMode,
+      "plan",
+      "REV-04 must NEVER automatically switch a model into writable build mode",
+    );
+    assert.deepEqual(
+      store.projects.find((p) => p.id === "proj_pr").writeDirs,
+      [],
+      "REV-04 must NEVER grant writeDirs",
+    );
+    assert.equal(Object.keys(store.projectLocks).length, 0, "REV-04 must not acquire write locks");
+
+    const mergedComposerText = store.getChatDraftText(chatId);
+    assert.ok(
+      mergedComposerText.startsWith("Keep public function signatures unchanged:\n\n"),
+      "REV-04 must preserve pre-existing user input intact above the generated draft",
+    );
+    assert.ok(mergedComposerText.includes("@bot_b"));
+    assert.ok(mergedComposerText.includes("[Source: Verdict"));
+    assert.ok(mergedComposerText.includes("[Source: Reviewer"));
+    assert.ok(mergedComposerText.includes("Add unit test for lease rollback."));
+    const restoredDraft = await store.restoreValidatedChatDraft(chatId);
+    assert.deepEqual(restoredDraft.selectedGroupBotIds, ["bot_b"]);
+    assert.deepEqual(restoredDraft.skillNames, ["rag-check-first"]);
+
+    // --- NAV-01: Fork topic, render origin bar in EN & ZH, jump back to parent message, and verify R-06 broken link ---
+    const forkedTopic = await store.forkTopicFromMessage(chatId, "m_rb");
+    assert.ok(forkedTopic);
+    assert.equal(forkedTopic.forkOrigin?.parentRequirementId, "req_pr");
+    assert.equal(forkedTopic.forkOrigin?.forkPointMessageId, "m_rb");
+    assert.equal(store.activeTopicForkOriginLink?.status, "ok");
+
+    for (const loc of ["en", "zh-CN"]) {
+      setLocale(loc);
+      const headerHtml = await renderToString(createSSRApp(ChatHeader).use(pinia));
+      assert.ok(headerHtml.includes("topic-fork-origin-bar"));
+      assert.ok(headerHtml.includes("fork-origin-jump-btn"));
+      if (loc === "en") {
+        assert.equal(
+          /\p{Script=Han}/u.test(headerHtml),
+          false,
+          `English ChatHeader with NAV-01 fork origin bar has Han: ${headerHtml.match(/.{0,20}\p{Script=Han}+.{0,20}/gu)}`,
+        );
+      }
+    }
+
+    const jumped = await store.jumpToTopicForkOrigin(forkedTopic.id);
+    assert.equal(jumped, true);
+    assert.equal(store.activeRequirement?.id, "req_pr");
+
+    // Create a same-named decoy topic, delete true parent topic `req_pr`, and verify R-06 broken-link notice
+    await store.createRequirement("proj_pr", "Architecture Cross-Review", "💬");
+    await store.deleteRequirement("req_pr");
+    await store.selectRequirement(forkedTopic.id);
+    assert.equal(
+      store.activeTopicForkOriginLink?.status,
+      "parent_topic_missing",
+      "R-06: deleting true parent must show broken link even when a same-named topic exists",
+    );
+    setLocale("en");
+    const brokenHeaderHtml = await renderToString(createSSRApp(ChatHeader).use(pinia));
+    assert.ok(brokenHeaderHtml.includes("fork-origin-broken-badge"));
+    assert.equal(/\p{Script=Han}/u.test(brokenHeaderHtml), false);
+
     bridge.setApiChatMockForTests(null);
   } finally {
     await vite.close();
   }
+});
+
+test("REV-04 pure helpers: judge-skipped critique fallback, idempotent composer merge, and broken base-plan provenance", () => {
+  const skippedVerdictSession = {
+    reviewId: "pr_skip",
+    reviewMessageId: "m_pr_skip",
+    chatId: "grp:g1:proj:p1:req:r1",
+    triggerQuestionExcerpt: "Refactor connection pool",
+    criteria: "security",
+    shuffled: true,
+    shareGroupContextWasOff: true,
+    hadScopedExcludedInput: false,
+    solutions: [
+      {
+        label: "A",
+        messageId: "m_gone",
+        versionId: "v1:m_gone",
+        versionIndex: 1,
+        authorBotId: "b_1",
+        authorName: "Alpha",
+        originalChars: 120,
+        sentChars: 120,
+      },
+      {
+        label: "B",
+        messageId: "m_2",
+        versionId: "v1:m_2",
+        versionIndex: 1,
+        authorBotId: "b_2",
+        authorName: "Beta",
+        originalChars: 140,
+        sentChars: 140,
+      },
+    ],
+    critiques: [
+      {
+        slotLabel: "#1",
+        reviewerBotId: "b_2",
+        reviewerName: "Beta",
+        assignedLabels: ["A"],
+        excludedOwnLabels: ["B"],
+        status: "completed",
+        text: "### Strengths\n- Small diff\n\n### Risks\n- Connection leak when handshake throws\n- Missing TLS hostname verification",
+      },
+    ],
+    verdict: {
+      judgeBotId: "b_1",
+      judgeName: "Alpha",
+      status: "cancelled",
+      text: "",
+      absentSlots: [],
+    },
+    createdAt: "2026-12-27T01:00:00Z",
+    updatedAt: "2026-12-27T01:01:00Z",
+  };
+
+  assert.equal(canOpenPeerReviewFixDraft(skippedVerdictSession), true);
+  const items = extractPeerReviewFixItems(skippedVerdictSession, "en");
+  assert.equal(items.length, 3);
+  assert.equal(items[0].defaultSelected, false);
+  assert.equal(items[1].defaultSelected, true);
+  assert.equal(items[2].defaultSelected, true);
+
+  const defaultBase = pickDefaultBaseSolutionLabel(skippedVerdictSession, null);
+  assert.equal(defaultBase, "A");
+  const defaultTarget = pickDefaultFixTargetBotId({
+    session: skippedVerdictSession,
+    availableBots: [
+      { id: "b_1", enabled: true, api: { provider: "deepseek", keyEnv: "", model: "ds", handle: "alpha" } },
+      { id: "b_2", enabled: true, api: { provider: "codex", keyEnv: "", model: "", handle: "beta" } },
+    ],
+    baseSolutionLabel: defaultBase,
+  });
+  assert.equal(defaultTarget, "b_1");
+
+  const draft = buildPeerReviewFixDraft({
+    session: skippedVerdictSession,
+    targetBot: {
+      id: "b_1",
+      name: "Alpha",
+      api: { provider: "deepseek", keyEnv: "", model: "ds", handle: "alpha" },
+    },
+    selectedItems: items.filter((i) => i.defaultSelected),
+    baseSolutionLabel: "A",
+    chatMessages: [],
+    isGroupChat: true,
+    existingComposerText: "@alpha please keep retry count at 3:",
+    locale: "en",
+  });
+  assert.ok(!draft.startsWith("@alpha "), "Should not duplicate @alpha when already in existing text");
+  assert.ok(draft.includes("[Note: original frozen message/version was deleted]"));
+  assert.ok(draft.includes("Connection leak when handshake throws"));
+
+  const mergedOnce = mergePreservingComposerInput("@alpha please keep retry count at 3:", draft);
+  const mergedTwice = mergePreservingComposerInput(mergedOnce, draft);
+  assert.equal(mergedTwice, mergedOnce, "mergePreservingComposerInput must be idempotent");
 });

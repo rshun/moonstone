@@ -8,7 +8,6 @@ import ChatHeader from "@/components/ChatHeader.vue";
 import MessageList from "@/components/MessageList.vue";
 import Composer from "@/components/Composer.vue";
 import SearchDrawer from "@/components/SearchDrawer.vue";
-import SidebarModelPickerModal from "@/components/SidebarModelPickerModal.vue";
 import GroupSettingsModal from "@/components/GroupSettingsModal.vue";
 import ProjectModal from "@/components/ProjectModal.vue";
 import ImportProjectsModal from "@/components/ImportProjectsModal.vue";
@@ -24,6 +23,7 @@ import MeetingReportModal from "@/components/MeetingReportModal.vue";
 import ProjectMemoryModal from "@/components/ProjectMemoryModal.vue";
 import JudgeModal from "@/components/JudgeModal.vue";
 import PeerReviewModal from "@/components/PeerReviewModal.vue";
+import PeerReviewFixDraftModal from "@/components/PeerReviewFixDraftModal.vue";
 import AiOnboardingModal from "@/components/AiOnboardingModal.vue";
 
 const store = useWorkbenchStore();
@@ -112,7 +112,6 @@ function startSidebarResize(ev: MouseEvent): void {
 }
 
 const searchOpen = ref(false);
-const modelPickerOpen = ref(false);
 const groupModalOpen = ref(false);
 const editingGroup = ref<DefaultGroupConfig | null>(null);
 
@@ -252,11 +251,11 @@ onBeforeUnmount(() => {
     <Sidebar
       :class="{ 'is-collapsed': sidebarCollapsed }"
       :style="sidebarCollapsed ? undefined : { width: `${sidebarWidth}px` }"
-      @open-model-picker="modelPickerOpen = true"
+      @open-model-picker="openSettingsAtTab('models')"
       @open-group-modal="openGroupModal"
       @open-project-modal="openProjectModal"
       @open-import-projects="openImportProjects"
-      @open-settings="openSettingsAtTab()"
+      @open-settings="(tab) => openSettingsAtTab(tab)"
       @open-preset-modal="(t) => (presetModalTarget = t)"
     />
     <div
@@ -320,11 +319,6 @@ onBeforeUnmount(() => {
       </div>
     </main>
 
-    <SidebarModelPickerModal
-      :open="modelPickerOpen"
-      @close="modelPickerOpen = false"
-      @open-settings="(tab) => openSettingsAtTab(tab)"
-    />
     <GroupSettingsModal
       :open="groupModalOpen"
       :editing-group="editingGroup"
@@ -356,6 +350,7 @@ onBeforeUnmount(() => {
     <ProjectMemoryModal />
     <JudgeModal />
     <PeerReviewModal />
+    <PeerReviewFixDraftModal />
     <AiOnboardingModal />
     <ExternalSendConfirmModal />
     <SafetyGateModal />
