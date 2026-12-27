@@ -159,6 +159,32 @@ test("workbench components render in both languages with the same store", async 
       updatedAt: "2026-12-27T00:01:00Z",
     };
     store.peerReviewFixDraftModalMsgId = "m_pr_review_demo";
+    store.docExtractModalState = {
+      open: true,
+      chatId: "grp:default:proj:proj_demo:req:req_fork_demo",
+      loading: false,
+      editingDocId: null,
+      result: {
+        status: "ok",
+        docKind: "pdf",
+        fileName: "spec.pdf",
+        fileSizeBytes: 24576,
+        totalPages: 3,
+        parsedPageCount: 3,
+        catalogTruncated: false,
+        pages: [
+          { pageNumber: 1, text: "Introduction and Goals", charCount: 22, hasImages: false, isEmpty: false },
+          { pageNumber: 2, text: "", charCount: 0, hasImages: true, isEmpty: true },
+          { pageNumber: 3, text: "Security Boundaries", charCount: 19, hasImages: false, isEmpty: false },
+        ],
+        emptyPageNumbers: [2],
+        sections: [],
+        fullText: "Introduction and Goals\n\nSecurity Boundaries",
+        totalChars: 41,
+        parseDurationMs: 12,
+        errorDetail: null,
+      },
+    };
     store.requirements.push({
       id: "req_fork_demo",
       projectId: "proj_demo",
@@ -188,6 +214,7 @@ test("workbench components render in both languages with the same store", async 
       { name: "ProjectMemoryModal", props: {} },
       { name: "PeerReviewModal", props: {} },
       { name: "PeerReviewFixDraftModal", props: {} },
+      { name: "DocExtractModal", props: {} },
       { name: "ChatHeader", props: {} },
       { name: "AppUpdateModal", props: {} },
       { name: "SafetyGateModal", props: {} },

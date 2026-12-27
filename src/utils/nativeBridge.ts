@@ -19,6 +19,7 @@ import type {
   ChatMessage,
   ChatOutlineNode,
   ExportSnapshotManifest,
+  ExtractedDocumentResult,
   LogicalStorageBreakdown,
   MessageCursor,
   RestoredCopySummary,
@@ -1444,7 +1445,7 @@ export async function listSystemFontsNative(refresh = false): Promise<SystemFont
   return [];
 }
 
-export async function getAppVersionNative(fallback = "1.3.3"): Promise<string> {
+export async function getAppVersionNative(fallback = "1.3.4"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -1456,7 +1457,7 @@ export async function getAppVersionNative(fallback = "1.3.3"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "1.3.3"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "1.3.4"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }
@@ -2535,7 +2536,7 @@ export async function createWorkbenchBackupNative(
   const manifest: BackupManifestV1 = {
     formatVersion: "moonstone.backup.v1",
     minReaderVersion: "1.2.5",
-    appVersion: "1.3.3",
+    appVersion: "1.3.4",
     createdAt: new Date().toISOString(),
     backupStatus: degradedMessageCount > 0 ? "partial" : "complete",
     contentSha256,
@@ -2924,4 +2925,204 @@ export async function switchActiveWorkspaceCopyNative(
   memoryActiveCopyId = targetId;
   applyMemoryWorkspaceImage(target.workspace);
   return { isIsolatedCopy: true, copy: { ...target.summary } };
+}
+
+// ============================================================================
+// DOC-01 Native Local PDF / DOCX Text Extraction Bridge
+// ============================================================================
+
+const MAX_DOC_EXTRACT_BYTES = 20 * 1024 * 1024;
+
+let docExtractMockForTests:
+  | ((input: { filePath?: string; fileName: string; sizeBytes?: number }) => Promise<ExtractedDocumentResult> | ExtractedDocumentResult)
+  | null = null;
+
+export function setDocExtractMockForTests(
+  fn:
+    | ((input: { filePath?: string; fileName: string; sizeBytes?: number }) => Promise<ExtractedDocumentResult> | ExtractedDocumentResult)
+    | null,
+): void {
+  docExtractMockForTests = fn;
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+export async function pickAndExtractDocumentNative(
+  dialogTitle = "Select PDF or DOCX Document",
+): Promise<ExtractedDocumentResult | null> {
+  if (docExtractMockForTests) {
+    return docExtractMockForTests({ fileName: "mock.pdf" });
+  }
+  if (isTauriRuntime()) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title: dialogTitle,
+      filters: [{ name: "PDF / DOCX", extensions: ["pdf", "docx"] }],
+    });
+    if (!selected || typeof selected !== "string") {
+      return null;
+    }
+    return tauriInvoke<ExtractedDocumentResult>("extract_local_document", {
+      filePath: selected,
+    });
+  }
+
+  if (typeof document === "undefined") return null;
+  return new Promise<ExtractedDocumentResult | null>((resolve, reject) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept =
+      ".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    input.style.display = "none";
+    let settled = false;
+    const cleanup = () => {
+      window.removeEventListener("focus", onWindowFocus);
+      input.remove();
+    };
+    const onWindowFocus = () => {
+      window.setTimeout(() => {
+        if (!settled && (!input.files || input.files.length === 0)) {
+          settled = true;
+          cleanup();
+          resolve(null);
+        }
+      }, 400);
+    };
+    input.addEventListener("change", () => {
+      if (settled) return;
+      settled = true;
+      const file = input.files?.[0];
+      cleanup();
+      if (!file) {
+        resolve(null);
+        return;
+      }
+      extractDocumentFromFileNative(file).then(resolve, reject);
+    });
+    document.body.appendChild(input);
+    window.addEventListener("focus", onWindowFocus);
+    input.click();
+  });
+}
+
+export async function extractDocumentFromFileNative(
+  file: File,
+): Promise<ExtractedDocumentResult> {
+  if (docExtractMockForTests) {
+    return docExtractMockForTests({ fileName: file.name, sizeBytes: file.size });
+  }
+  const lower = (file.name || "").trim().toLowerCase();
+  const docKind = lower.endsWith(".pdf") ? "pdf" : lower.endsWith(".docx") ? "docx" : "unknown";
+  if (docKind === "unknown") {
+    return {
+      status: "unsupported_format",
+      docKind: "unknown",
+      fileName: file.name,
+      fileSizeBytes: file.size,
+      totalPages: null,
+      parsedPageCount: 0,
+      catalogTruncated: false,
+      pages: [],
+      emptyPageNumbers: [],
+      sections: [],
+      fullText: "",
+      totalChars: 0,
+      parseDurationMs: 0,
+      errorDetail: "Only .pdf and .docx documents are supported",
+    };
+  }
+  if (file.size > MAX_DOC_EXTRACT_BYTES) {
+    return {
+      status: "file_too_large",
+      docKind,
+      fileName: file.name,
+      fileSizeBytes: file.size,
+      totalPages: null,
+      parsedPageCount: 0,
+      catalogTruncated: false,
+      pages: [],
+      emptyPageNumbers: [],
+      sections: [],
+      fullText: "",
+      totalChars: 0,
+      parseDurationMs: 0,
+      errorDetail: "Document exceeds 20 MB local extraction limit",
+    };
+  }
+  if (file.size === 0) {
+    return {
+      status: "corrupted",
+      docKind,
+      fileName: file.name,
+      fileSizeBytes: 0,
+      totalPages: null,
+      parsedPageCount: 0,
+      catalogTruncated: false,
+      pages: [],
+      emptyPageNumbers: [],
+      sections: [],
+      fullText: "",
+      totalChars: 0,
+      parseDurationMs: 0,
+      errorDetail: "Document file is empty",
+    };
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (isTauriRuntime()) {
+    return tauriInvoke<ExtractedDocumentResult>("extract_document_bytes", {
+      fileName: file.name,
+      dataBase64: uint8ToBase64(bytes),
+    });
+  }
+  // Browser / headless fallback: inspect basic encryption/header markers when Tauri native backend is unavailable
+  if (
+    docKind === "docx" &&
+    bytes.length >= 8 &&
+    bytes[0] === 0xd0 &&
+    bytes[1] === 0xcf &&
+    bytes[2] === 0x11 &&
+    bytes[3] === 0xe0
+  ) {
+    return {
+      status: "encrypted",
+      docKind: "docx",
+      fileName: file.name,
+      fileSizeBytes: file.size,
+      totalPages: null,
+      parsedPageCount: 0,
+      catalogTruncated: false,
+      pages: [],
+      emptyPageNumbers: [],
+      sections: [],
+      fullText: "",
+      totalChars: 0,
+      parseDurationMs: 0,
+      errorDetail: "Encrypted Office document",
+    };
+  }
+  return {
+    status: "corrupted",
+    docKind,
+    fileName: file.name,
+    fileSizeBytes: file.size,
+    totalPages: null,
+    parsedPageCount: 0,
+    catalogTruncated: false,
+    pages: [],
+    emptyPageNumbers: [],
+    sections: [],
+    fullText: "",
+    totalChars: 0,
+    parseDurationMs: 0,
+    errorDetail: "Native desktop runtime required for PDF/DOCX extraction",
+  };
 }

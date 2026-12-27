@@ -4,6 +4,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n, type I18nKey } from "@/i18n";
 import { isDirect, mentionsApi } from "@/services/apiChat";
+import {
+  formatConfirmedDocPromptBody,
+  isPdfOrDocxFile,
+} from "@/services/docExtract";
 import { mergePreservingComposerInput } from "@/services/peerReview";
 import {
   BUILTIN_PROMPT_VARIABLES,
@@ -175,6 +179,16 @@ const stagedProjectMemories = computed<ProjectMemoryItem[]>(() => {
     .map((id) => byId.get(id))
     .filter((m): m is ProjectMemoryItem => Boolean(m && m.status === "active"));
 });
+
+const activeStagedExtractedDocs = computed(() =>
+  store.activeChatId ? store.getStagedExtractedDocs(store.activeChatId) : [],
+);
+
+const stagedExtractedDocsSignature = computed(() =>
+  activeStagedExtractedDocs.value
+    .map((d) => `${d.id}:${d.charCount}:${d.confirmedAt}`)
+    .join("|"),
+);
 
 const projectMemoriesSignature = computed(() => {
   if (!isTopicChat.value || !store.activeProject) return "";
@@ -774,7 +788,10 @@ function refreshContextMeterNow(): void {
   const draftProjNote = stagedProjectFiles.value
     .map((pf) => t("composer.msg.projectFile", { path: pf.relPath, size: pf.size }))
     .join("\n");
-  const combinedDraftText = [inputText.value, draftFilesNote, draftProjNote]
+  const draftExtractedDocsNote = activeStagedExtractedDocs.value
+    .map((doc) => formatConfirmedDocPromptBody(doc, locale.value))
+    .join("\n\n");
+  const combinedDraftText = [inputText.value, draftFilesNote, draftProjNote, draftExtractedDocsNote]
     .filter(Boolean)
     .join("\n\n");
 
@@ -801,6 +818,7 @@ watch(
     inputText,
     () => stagedFiles.value.length,
     () => stagedProjectFiles.value.length,
+    stagedExtractedDocsSignature,
     () => selectedMemoryIds.value.join(","),
     () => store.replyDraft?.messageId,
     () => store.replyDraft?.quoteOnly,
@@ -813,12 +831,16 @@ watch(
     overridePeerPolicy,
   ],
   () => {
-    if (contextMeterTimer !== null) {
+    if (contextMeterTimer !== null && typeof window !== "undefined") {
       window.clearTimeout(contextMeterTimer);
       contextMeterTimer = null;
     }
     if (!hasApiOrDirectBot.value || !store.activeChatId) {
       contextPlanPreview.value = null;
+      return;
+    }
+    if (typeof window === "undefined") {
+      refreshContextMeterNow();
       return;
     }
     contextMeterTimer = window.setTimeout(() => {
@@ -1213,6 +1235,7 @@ function clearDraft(): void {
   if (store.activeChatId) {
     drafts.delete(store.activeChatId);
     store.clearChatDraft(store.activeChatId, true);
+    store.clearStagedExtractedDocs(store.activeChatId);
   }
   textareaRef.value?.focus();
 }
@@ -1404,7 +1427,16 @@ function handlePaste(ev: ClipboardEvent): void {
 
 function appendFiles(incoming: File[]): void {
   const skipped: string[] = [];
+  let openedDocExtract = false;
   for (const f of incoming) {
+    if (isPdfOrDocxFile(f.name, f.type)) {
+      // DOC-01: Intercept .pdf / .docx before staging raw binary files; open verified local extractor instead!
+      if (!openedDocExtract) {
+        openedDocExtract = true;
+        void store.openDocExtractForDroppedFile(f, store.activeChatId);
+      }
+      continue;
+    }
     if (stagedFiles.value.length >= 10) break;
     const dup = stagedFiles.value.some(
       (ex) => ex.name === f.name && ex.size === f.size && ex.lastModified === f.lastModified,
@@ -1466,7 +1498,14 @@ async function submit(forceLockOverride = false): Promise<void> {
     return;
   }
 
-  if (!text && stagedFiles.value.length === 0 && stagedProjectFiles.value.length === 0) return;
+  if (
+    !text &&
+    stagedFiles.value.length === 0 &&
+    stagedProjectFiles.value.length === 0 &&
+    activeStagedExtractedDocs.value.length === 0
+  ) {
+    return;
+  }
   const approvedFromPreview =
     contextPopoverOpen.value &&
     store.activeSendPreviewBundle &&
@@ -1485,6 +1524,7 @@ async function submit(forceLockOverride = false): Promise<void> {
     const clearComposer = () => {
       drafts.delete(chatId);
       store.clearChatDraft(chatId, true);
+      store.clearStagedExtractedDocs(chatId);
       if (chatId === store.activeChatId) {
         restoringChatDraft = true;
         inputText.value = "";
@@ -2216,16 +2256,35 @@ onBeforeUnmount(() => {
       </template>
     </div>
 
-    <!-- Staged Files / Images / Project Files / Active Skills / Explicit Project Memories -->
+    <!-- Staged Files / Images / Project Files / Confirmed Extracted Docs / Active Skills / Explicit Project Memories -->
     <div
       v-if="
         stagedFiles.length > 0 ||
         stagedProjectFiles.length > 0 ||
+        activeStagedExtractedDocs.length > 0 ||
         selectedSkillNames.length > 0 ||
         stagedProjectMemories.length > 0
       "
       class="mf-staged-strip"
     >
+      <div
+        v-for="doc in activeStagedExtractedDocs"
+        :key="`doc_${doc.id}`"
+        class="mf-staged-chip extracted-doc-chip"
+        data-testid="staged-extracted-doc-chip"
+        :title="t('composer.stagedDocChipTitle')"
+        @click="store.openEditStagedExtractedDoc(store.activeChatId, doc.id)"
+      >
+        <span>📄 {{ doc.fileName }}</span>
+        <span class="mf-staged-size">{{ doc.rangeLabel }} · ~{{ formatTokenCount(doc.estimatedTokens) }} tok</span>
+        <button
+          type="button"
+          class="mf-staged-del"
+          @click.stop="store.removeStagedExtractedDoc(store.activeChatId, doc.id)"
+        >
+          ✕
+        </button>
+      </div>
       <div
         v-for="mem in stagedProjectMemories"
         :key="`mem_${mem.id}`"
@@ -2271,6 +2330,22 @@ onBeforeUnmount(() => {
         </div>
       </button>
 
+      <button
+        type="button"
+        class="mf-plus-item"
+        data-testid="composer-plus-doc-extract"
+        @click="
+          plusMenuOpen = false;
+          void store.openDocExtractPickerForChat(store.activeChatId);
+        "
+      >
+        <span class="mf-plus-icon">📄</span>
+        <div>
+          <div class="mf-plus-label">{{ t("composer.plusDocExtract") }}</div>
+          <div class="mf-plus-hint">{{ t("composer.plusDocExtractHint") }}</div>
+        </div>
+      </button>
+
       <button type="button" class="mf-plus-item" @click="insertCodeFence">
         <span class="mf-plus-icon">💻</span>
         <div>
@@ -2296,7 +2371,13 @@ onBeforeUnmount(() => {
       </button>
 
       <button
-        v-if="inputText || stagedFiles.length > 0 || stagedProjectFiles.length > 0 || store.replyDraft"
+        v-if="
+          inputText ||
+          stagedFiles.length > 0 ||
+          stagedProjectFiles.length > 0 ||
+          activeStagedExtractedDocs.length > 0 ||
+          store.replyDraft
+        "
         type="button"
         class="mf-plus-item"
         @click="clearDraft"
@@ -2881,7 +2962,10 @@ onBeforeUnmount(() => {
             :disabled="
               isSending ||
               Boolean(contextPlanPreview?.breakdown.overHardLimit) ||
-              (!inputText.trim() && stagedFiles.length === 0 && stagedProjectFiles.length === 0)
+              (!inputText.trim() &&
+                stagedFiles.length === 0 &&
+                stagedProjectFiles.length === 0 &&
+                activeStagedExtractedDocs.length === 0)
             "
             @click="submit(false)"
           >
