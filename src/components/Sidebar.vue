@@ -417,14 +417,38 @@ function statusBadgeLabel(status: RequirementStatus): string {
           {{ t("sidebar.hasUpdatePill") }}
         </button>
       </div>
-      <button
-        type="button"
-        class="mf-icon-btn"
-        :title="t('sidebar.reconnectAll')"
-        @click="store.syncAllConnections()"
-      >
-        ↻
-      </button>
+      <div class="mf-brand-actions">
+        <button
+          type="button"
+          class="mf-sidebar-task-btn"
+          :class="{
+            active: store.taskDrawerOpen,
+            urgent:
+              store.taskBadgeSummary.unverifiedWriteCount > 0 ||
+              store.taskBadgeSummary.pendingApprovalCount > 0,
+          }"
+          :title="t('tasks.sidebarBtnTitle')"
+          data-testid="sidebar-tasks-btn"
+          @click="store.toggleTaskDrawer()"
+        >
+          <span>📋</span>
+          <span
+            v-if="store.taskBadgeSummary.totalCount > 0"
+            class="mf-sidebar-task-count"
+            data-testid="sidebar-tasks-badge"
+          >
+            {{ store.taskBadgeSummary.totalCount }}
+          </span>
+        </button>
+        <button
+          type="button"
+          class="mf-icon-btn"
+          :title="t('sidebar.reconnectAll')"
+          @click="store.syncAllConnections()"
+        >
+          ↻
+        </button>
+      </div>
     </div>
 
     <!-- Section 1: Direct Bot Instances (1-on-1 isolated DM & Auto-Discovery) -->

@@ -17,6 +17,7 @@ const props = defineProps<{ sidebarCollapsed?: boolean }>();
 
 const emit = defineEmits<{
   (e: "toggle-search"): void;
+  (e: "toggle-tasks"): void;
   (e: "open-project-modal", project: ProjectItem): void;
   (e: "open-quick-switch"): void;
   (e: "toggle-sidebar"): void;
@@ -47,11 +48,6 @@ const groupApiBots = computed(() =>
   !store.isPrivate && store.activeTarget?.kind === "requirement"
     ? store.groupBots.filter((b): b is BotConfig & { api: NonNullable<BotConfig["api"]> } => Boolean(b.api))
     : [],
-);
-const groupOpenCodeBuildBots = computed(() =>
-  groupApiBots.value.filter(
-    (b) => isDirect(b.api.provider) && b.api.directMode === "build",
-  ),
 );
 const hasApiOrDirectBot = computed(
   () => Boolean(store.activeBot?.api) || groupApiBots.value.length > 0,
@@ -299,7 +295,6 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-if="store.activeBot.api" class="mf-header-sub">
-          <span v-if="activeBotIsOpenCodeBuild" class="mf-writable-badge">{{ t("header.writableBuildBadge") }}</span>
           <span v-if="store.activeBot.remoteMissing" class="mf-engine-warn-tag" style="margin-right: 6px">
             {{ t("engines.remoteMissingBadge") }}
           </span>
@@ -434,7 +429,6 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-if="store.activeBot?.api" class="mf-header-sub">
-          <span v-if="activeBotIsOpenCodeBuild" class="mf-writable-badge">{{ t("header.writableBuildBadge") }}</span>
           <span v-if="store.activeBot.remoteMissing" class="mf-engine-warn-tag" style="margin-right: 6px">
             {{ t("engines.remoteMissingBadge") }}
           </span>
@@ -442,11 +436,6 @@ onBeforeUnmount(() => {
             {{ displayBotModeLabel(store.activeBot.api, locale) }} ·
             {{ displayBotModelLabel(store.activeBot.api, locale) }} ·
             {{ t("header.topicSubRecent") }}
-          </span>
-        </div>
-        <div v-else-if="groupOpenCodeBuildBots.length > 0" class="mf-header-sub">
-          <span class="mf-writable-badge">
-            {{ t("header.writableBuildBadge") }}: {{ groupOpenCodeBuildBots.map((b) => b.name).join(", ") }}
           </span>
         </div>
       </template>
@@ -613,6 +602,34 @@ onBeforeUnmount(() => {
         </button>
         <TopicOutlinePopover :open="outlineOpen" @close="outlineOpen = false" />
       </div>
+
+      <button
+        type="button"
+        class="mf-header-btn mf-header-tasks-btn"
+        :class="{
+          active: store.taskDrawerOpen,
+          'has-urgent':
+            store.taskBadgeSummary.unverifiedWriteCount > 0 ||
+            store.taskBadgeSummary.pendingApprovalCount > 0,
+        }"
+        :title="t('tasks.headerBtnTitle')"
+        data-testid="header-tasks-btn"
+        @click="emit('toggle-tasks')"
+      >
+        <span>{{ t("tasks.headerBtn") }}</span>
+        <span
+          v-if="store.taskBadgeSummary.totalCount > 0"
+          class="mf-header-task-badge"
+          :class="{
+            urgent:
+              store.taskBadgeSummary.unverifiedWriteCount > 0 ||
+              store.taskBadgeSummary.pendingApprovalCount > 0,
+          }"
+          data-testid="header-tasks-badge"
+        >
+          {{ store.taskBadgeSummary.totalCount }}
+        </span>
+      </button>
 
       <button
         type="button"

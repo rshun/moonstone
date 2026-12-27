@@ -1438,3 +1438,180 @@ export interface ConfirmedExtractedDoc {
   sourceResult?: ExtractedDocumentResult;
   confirmedAt: string;
 }
+
+// TASK-01 ~ TASK-03: Active Tasks Drawer, Shared Single-Use Approvals & Write Execution Recovery
+export type WriteTaskPhase =
+  | "prepared"
+  | "dispatching"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "unknown"
+  | "aborted_pre_dispatch";
+
+export interface WriteTaskRecord {
+  attemptId: string;
+  taskId: string;
+  attemptSeq: number;
+  projectId: string;
+  projectName: string;
+  chatId: string;
+  requirementId: string;
+  requirementTitle: string;
+  botId: string;
+  botName: string;
+  provider: string;
+  stepId: string;
+  stepLabel: string;
+  rwMode: "write" | "read" | string;
+  phase: WriteTaskPhase;
+  leaseId: string;
+  workDir: string;
+  writeDirs: string[];
+  requestId: string;
+  pid: number | null;
+  processStartedAt: string | null;
+  lastEvidence: string;
+  terminalRecordedAt: string | null;
+  startedAt: string;
+  updatedAt: string;
+}
+
+export interface PrepareWriteTaskInput {
+  attemptId: string;
+  taskId: string;
+  attemptSeq?: number;
+  projectId: string;
+  projectName?: string;
+  chatId: string;
+  requirementId: string;
+  requirementTitle?: string;
+  botId: string;
+  botName?: string;
+  provider?: string;
+  stepId?: string;
+  stepLabel?: string;
+  workDir: string;
+  writeDirs: string[];
+}
+
+export interface FinalizeWriteAttemptOutcome {
+  applied: boolean;
+  record: WriteTaskRecord;
+}
+
+export interface UnverifiedWriteInspection {
+  attemptId: string;
+  phase: WriteTaskPhase | string;
+  pidStatus:
+    | "not_recorded"
+    | "pid_present_identity_unverified"
+    | "pid_not_running"
+    | "probe_unavailable"
+    | string;
+  workDirExists: boolean;
+  gitBranch: string | null;
+  gitChangedFiles: string[];
+  gitFilteredSensitiveCount: number;
+  inspectedAt: string;
+}
+
+export type UnverifiedWriteResolution =
+  | "mark_failed_and_unlock"
+  | "mark_cancelled_and_unlock";
+
+export type SharedApprovalKind =
+  | "external_send"
+  | "writable_build"
+  | "cross_model_forward"
+  | "peer_review_stage1"
+  | "peer_review_stage2"
+  | "channel_permission_block";
+
+export interface SharedApprovalTargetModel {
+  botId: string;
+  name: string;
+  avatar?: string;
+  provider?: string;
+  rwMode: "read" | "write";
+}
+
+export interface SharedApprovalItem {
+  approvalId: string;
+  kind: SharedApprovalKind;
+  taskId: string;
+  chatId: string;
+  projectId?: string;
+  projectName?: string;
+  topicTitle: string;
+  stepLabel: string;
+  targetModels: SharedApprovalTargetModel[];
+  inputScopeSummary: string;
+  writeDirs: string[];
+  impactNote: string;
+  canRememberBasicSend?: boolean;
+  createdAt: string;
+}
+
+export type WorkbenchTaskKind =
+  | "unverified_write"
+  | "pending_approval"
+  | "writable_execution"
+  | "multi_model_turn"
+  | "background_task";
+
+export type WorkbenchTaskStatus =
+  | "unknown"
+  | "pending_approval"
+  | "running"
+  | "queued"
+  | "partial_failed"
+  | "failed";
+
+export interface WorkbenchTaskSubstep {
+  id: string;
+  label: string;
+  executorName: string;
+  rwMode: "read" | "write";
+  status: "running" | "queued" | "completed" | "failed" | "cancelled" | "unknown";
+  detail?: string;
+}
+
+export interface WorkbenchTaskItem {
+  taskId: string;
+  kind: WorkbenchTaskKind;
+  status: WorkbenchTaskStatus;
+  chatId: string;
+  projectId?: string;
+  projectName: string;
+  requirementId?: string;
+  topicTitle: string;
+  stepLabel: string;
+  executors: Array<{
+    botId?: string;
+    name: string;
+    rwMode: "read" | "write";
+  }>;
+  rwMode: "read" | "write";
+  progressCurrent: number;
+  progressTotal: number;
+  progressText: string;
+  preserveOutputHint?: string;
+  startedAt: string;
+  updatedAt: string;
+  attemptId?: string;
+  approvalId?: string;
+  writeDirs: string[];
+  workDir?: string;
+  lastEvidence?: string;
+  substeps?: WorkbenchTaskSubstep[];
+}
+
+export interface WorkbenchTaskBadgeSummary {
+  totalCount: number;
+  attentionCount: number;
+  unverifiedWriteCount: number;
+  pendingApprovalCount: number;
+  runningCount: number;
+}

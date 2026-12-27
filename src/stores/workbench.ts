@@ -102,6 +102,15 @@ import {
   formatConfirmedDocPromptBody,
   isPdfOrDocxFile,
 } from "@/services/docExtract";
+import {
+  aggregateWorkbenchTasks,
+  createSingleUseApprovalGateRegistry,
+  type BackgroundTaskRuntimeSnapshot,
+  type MultiModelTurnRuntimeSnapshot,
+} from "@/services/taskRecovery";
+import {
+  formatApprovalKindLabelText,
+} from "@/i18n/taskTexts";
 import { buildJudgeVerdictPrompt } from "@/services/compare";
 import {
   budgetLimitForPreset,
@@ -291,6 +300,13 @@ import type {
   PeerReviewCriteriaKind,
   PeerReviewCritiqueRecord,
   PeerReviewSessionRecord,
+  SharedApprovalItem,
+  SharedApprovalKind,
+  UnverifiedWriteInspection,
+  UnverifiedWriteResolution,
+  WorkbenchTaskBadgeSummary,
+  WorkbenchTaskItem,
+  WriteTaskRecord,
 } from "@/types/workbench";
 import {
   createId,
@@ -299,6 +315,7 @@ import {
 } from "@/utils/id";
 import {
   acquireProjectWriteLock,
+  beginWriteTaskDispatchNative,
   captureConsistentExportTopics,
   captureGitExecutionSnapshotNative,
   checkAppUpdateNative,
@@ -314,6 +331,7 @@ import {
   exportJsonDocument,
   exportMarkdownDocument,
   extractDocumentFromFileNative,
+  finalizeWriteTaskAttemptNative,
   getActiveWorkspaceCopyNative,
   getAppVersionNative,
   getExtensionsConfigNative,
@@ -325,12 +343,14 @@ import {
   getWindowZoomMetrics,
   hasSyncPassphraseNative,
   inspectStorageFootprintNative,
+  inspectUnverifiedWriteAttemptNative,
   inspectWorkbenchBackupNative,
   isTauriRuntime,
   listMcpServersNative,
   listRestoredCopiesNative,
   listSkillsNative,
   listSystemFontsNative,
+  listWriteTaskRecordsNative,
   listenWindowMetricsChanged,
   loadChatOutline,
   loadMessagesForChat,
@@ -339,8 +359,10 @@ import {
   loadWorkbenchState,
   loadSyncJournal,
   locateChatMessageWindow,
+  markWriteTaskRunningNative,
   ackSyncJournal,
   openExtensionPathNative,
+  prepareWriteTaskAttemptNative,
   readAgentsMdNative,
   openExternalUrlNative,
   openProjectFileNative,
@@ -356,6 +378,7 @@ import {
   readProjectFileNative,
   readSkillNative,
   releaseProjectWriteLock,
+  resolveUnverifiedWriteAttemptNative,
   restoreWorkbenchBackupToCopyNative,
   saveExtensionsConfigNative,
   saveSyncPassphraseNative,
@@ -451,6 +474,10 @@ interface ConfirmedDispatch {
 }
 
 export interface PendingExternalSend {
+  approvalId?: string;
+  taskId?: string;
+  requiresWriteConfirm?: boolean;
+  writeDirs?: string[];
   dispatch?: ConfirmedDispatch;
   snapshotBundle?: SendSnapshotBundle;
   chatId: string;
@@ -529,6 +556,71 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const cancelPhaseByChat = reactive<Record<string, "idle" | "cancelling" | "cancelled">>({});
   const projectLocks = reactive<Record<string, ProjectWriteLock>>({});
   const lockConflictNotice = ref<{ projectId: string; holder: ProjectWriteLock } | null>(null);
+  const taskDrawerOpen = ref<boolean>(false);
+  const writeTaskRecords = ref<WriteTaskRecord[]>([]);
+  const unverifiedInspectionsByAttemptId = reactive<Record<string, UnverifiedWriteInspection>>({});
+  const sharedApprovalGates = createSingleUseApprovalGateRegistry();
+  const multiModelTurnTrackers = reactive<Record<string, MultiModelTurnRuntimeSnapshot>>({});
+  let nextWriteAttemptSeq = 1;
+
+  function openTaskDrawer(): void {
+    taskDrawerOpen.value = true;
+  }
+
+  function closeTaskDrawer(): void {
+    taskDrawerOpen.value = false;
+  }
+
+  function toggleTaskDrawer(): void {
+    taskDrawerOpen.value = !taskDrawerOpen.value;
+  }
+
+  function upsertLocalWriteTaskRecord(rec: WriteTaskRecord | null | undefined): void {
+    if (!rec) return;
+    const list = [...writeTaskRecords.value];
+    const idx = list.findIndex((r) => r.attemptId === rec.attemptId);
+    const unfinished =
+      rec.phase === "prepared" ||
+      rec.phase === "dispatching" ||
+      rec.phase === "running" ||
+      rec.phase === "unknown";
+    if (!unfinished) {
+      if (idx >= 0) {
+        list.splice(idx, 1);
+        writeTaskRecords.value = list;
+      }
+      delete unverifiedInspectionsByAttemptId[rec.attemptId];
+      return;
+    }
+    if (idx >= 0) {
+      list[idx] = { ...rec, writeDirs: [...rec.writeDirs] };
+    } else {
+      list.unshift({ ...rec, writeDirs: [...rec.writeDirs] });
+    }
+    writeTaskRecords.value = list;
+  }
+
+  async function syncProjectLocksFromBackend(): Promise<void> {
+    const locks = await getProjectWriteLocks();
+    const seen = new Set<string>();
+    for (const l of locks) {
+      seen.add(l.project_id);
+      projectLocks[l.project_id] = l;
+    }
+    for (const pid of Object.keys(projectLocks)) {
+      if (!seen.has(pid)) {
+        delete projectLocks[pid];
+      }
+    }
+  }
+
+  async function refreshWriteTaskRecords(): Promise<void> {
+    const [records] = await Promise.all([
+      listWriteTaskRecordsNative(false).catch(() => [] as WriteTaskRecord[]),
+      syncProjectLocksFromBackend().catch(() => {}),
+    ]);
+    writeTaskRecords.value = records;
+  }
 
   const replyDraft = ref<ReplyQuote | null>(null);
   const stagedExtractedDocsByChat = reactive<Record<string, ConfirmedExtractedDoc[]>>({});
@@ -745,7 +837,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.3.4");
+  const appVersion = ref<string>("1.4.0");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1719,11 +1811,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       await loadChatHistory(activeTarget.value.chatId);
     }
 
-    // Load any active project write locks
-    const locks = await getProjectWriteLocks();
-    for (const l of locks) {
-      projectLocks[l.project_id] = l;
-    }
+    // Load active project write locks & reconciled TASK-03 write execution records
+    await refreshWriteTaskRecords();
 
     // Check status for all configured models
     for (const bot of bots.value) {
@@ -1781,7 +1870,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void refreshSyncPassphraseStatus();
     }
     rescheduleSyncPollTimer();
-    void getAppVersionNative("1.3.4").then((ver) => {
+    void getAppVersionNative("1.4.0").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     if (typeof window !== "undefined") {
@@ -2938,11 +3027,20 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     req: RequirementItem,
     force = false,
     showComposerTakeoverBar = false,
-  ): Promise<{ ok: true; release: () => Promise<void> } | { ok: false }> {
+  ): Promise<{ ok: true; leaseId?: string; release: () => Promise<void> } | { ok: false }> {
     const res = await writeLockCoordinator.acquire(proj, req, force);
     if (!res.ok) {
       if (res.holder) {
-        if (res.holder.conflict_kind === "overlapping_physical_scope") {
+        if (res.holder.conflict_kind === "unverified_write_recovery") {
+          taskDrawerOpen.value = true;
+          showToast(
+            t("tasks.toastBlockedByUnverifiedWrite", {
+              project: res.holder.project_name || proj.name,
+              topic: res.holder.requirement_title || req.title,
+            }),
+            6000,
+          );
+        } else if (res.holder.conflict_kind === "overlapping_physical_scope") {
           showToast(
             msgText(
               "overlappingWriteScopeBlocked",
@@ -2982,6 +3080,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     return {
       ok: true,
+      leaseId: res.holder?.lease_id,
       release: res.release,
     };
   }
@@ -3767,6 +3866,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       queue?: SequentialQueueEntry;
       onFailure?: (reason: string) => void;
       regenerateTargetMessageId?: string;
+      taskId?: string;
     },
   ): Promise<void> {
     if (!bot.api) return;
@@ -3836,18 +3936,77 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     let buildDiffFinalized = false;
     let baselineWorkDir = "";
     let baselineWriteDirs: string[] | undefined;
+    let writeAttemptId = "";
+    let writeLeaseId = "";
+    let writeAttemptDispatched = false;
+    let writeAttemptMarkedRunning = false;
+    let writeAttemptFinalized = false;
+    let writeAttemptOutcome: "completed" | "failed" | "cancelled" | "unknown" | null = null;
     try {
       if (buildCheck.needsLock) {
+        const boundWorkDir = (buildCheck.project.workDir || "").trim();
+        const boundWriteDirs =
+          buildCheck.project.writeDirs && buildCheck.project.writeDirs.length > 0
+            ? [...buildCheck.project.writeDirs]
+            : boundWorkDir
+              ? [boundWorkDir]
+              : [];
+        if (typeof prepareWriteTaskAttemptNative === "function" && boundWriteDirs.length > 0) {
+          const attemptId = createId("watt");
+          const logicalTaskId = opts?.taskId || createId("wtask");
+          const seq = typeof nextWriteAttemptSeq === "number" ? nextWriteAttemptSeq++ : 1;
+          try {
+            const preparedRec = await prepareWriteTaskAttemptNative({
+              attemptId,
+              taskId: logicalTaskId,
+              attemptSeq: seq,
+              projectId: buildCheck.project.id,
+              projectName: buildCheck.project.name,
+              chatId,
+              requirementId: buildCheck.requirement.id,
+              requirementTitle: buildCheck.requirement.title,
+              botId: bot.id,
+              botName: bot.name,
+              provider: bot.api.provider,
+              stepId: opts?.regenerateTargetMessageId ? "regenerate_write" : "chat_write",
+              stepLabel: bot.name,
+              workDir: boundWorkDir,
+              writeDirs: boundWriteDirs,
+            });
+            writeAttemptId = preparedRec.attemptId;
+            if (typeof upsertLocalWriteTaskRecord === "function") {
+              upsertLocalWriteTaskRecord(preparedRec);
+            }
+          } catch (prepErr) {
+            const prepMsg = prepErr instanceof Error ? prepErr.message : String(prepErr);
+            opts?.onFailure?.(prepMsg);
+            showToast(prepMsg, 5500);
+            return;
+          }
+        }
         const lockGuard = await acquireManagedWriteLock(
           buildCheck.project,
           buildCheck.requirement,
           false,
         );
         if (!lockGuard.ok) {
+          if (writeAttemptId && typeof finalizeWriteTaskAttemptNative === "function") {
+            const fin = await finalizeWriteTaskAttemptNative(
+              writeAttemptId,
+              "cancelled",
+              "write_lock_blocked",
+            ).catch(() => null);
+            writeAttemptFinalized = true;
+            writeAttemptOutcome = "cancelled";
+            if (fin && typeof upsertLocalWriteTaskRecord === "function") {
+              upsertLocalWriteTaskRecord(fin.record);
+            }
+          }
           opts?.onFailure?.(msgText("couldNotAcquireTheWriteLock"));
           return;
         }
         releaseTurnWriteLock = lockGuard.release;
+        writeLeaseId = lockGuard.leaseId || "";
         if (
           apiPending.get(key) !== requestId || opts?.queue?.cancelled ||
           !isChatTargetStillAlive({ chatId, requirements: requirements.value, bots: bots.value })
@@ -3943,12 +4102,59 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         prog.updatedAt = Date.now();
         flushedOnce = true;
       };
+      // TASK-03 / PRD §5.1 Hard Fail-Closed Gate:
+      // Persist `dispatching` BEFORE sending any write request; abort immediately if persistence fails!
+      if (writeAttemptId && typeof beginWriteTaskDispatchNative === "function") {
+        try {
+          const dispatchedRec = await beginWriteTaskDispatchNative(
+            writeAttemptId,
+            writeLeaseId || requestId,
+            requestId,
+          );
+          writeAttemptDispatched = true;
+          if (typeof upsertLocalWriteTaskRecord === "function") {
+            upsertLocalWriteTaskRecord(dispatchedRec);
+          }
+        } catch (dispErr) {
+          const dispMsg = dispErr instanceof Error ? dispErr.message : String(dispErr);
+          if (typeof finalizeWriteTaskAttemptNative === "function") {
+            const fin = await finalizeWriteTaskAttemptNative(
+              writeAttemptId,
+              "cancelled",
+              "dispatch_record_persist_failed",
+            ).catch(() => null);
+            if (fin && typeof upsertLocalWriteTaskRecord === "function") {
+              upsertLocalWriteTaskRecord(fin.record);
+            }
+          }
+          writeAttemptFinalized = true;
+          writeAttemptOutcome = "cancelled";
+          opts?.onFailure?.(dispMsg);
+          showToast(dispMsg, 5500);
+          return;
+        }
+      }
       const result = await requestApiChat(
         effectiveProfile,
         turns,
         requestId,
         (chunk) => {
           if (apiPending.get(key) !== requestId) return;
+          if (
+            writeAttemptId &&
+            !writeAttemptMarkedRunning &&
+            !chunk.reset &&
+            typeof markWriteTaskRunningNative === "function"
+          ) {
+            writeAttemptMarkedRunning = true;
+            void markWriteTaskRunningNative(writeAttemptId)
+              .then((rec) => {
+                if (rec && typeof upsertLocalWriteTaskRecord === "function") {
+                  upsertLocalWriteTaskRecord(rec);
+                }
+              })
+              .catch(() => {});
+          }
           if (chunk.reset) {
             if (flushTimer !== null) {
               window.clearTimeout(flushTimer);
@@ -4144,14 +4350,58 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         });
       }
       notifyIfInactive(chatId, bot.name, result.content);
+      if (writeAttemptId && !writeAttemptFinalized && typeof finalizeWriteTaskAttemptNative === "function") {
+        const fin = await finalizeWriteTaskAttemptNative(
+          writeAttemptId,
+          "completed",
+          "verified_turn_completed",
+        ).catch(() => null);
+        writeAttemptFinalized = true;
+        writeAttemptOutcome = "completed";
+        if (fin && typeof upsertLocalWriteTaskRecord === "function") {
+          upsertLocalWriteTaskRecord(fin.record);
+        }
+      }
     } catch (err) {
+      let rawDetail =
+        typeof err === "string" && err.trim()
+          ? err.trim()
+          : err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : msgText("modelRequestFailed");
+      const lowerRaw = rawDetail.toLowerCase();
+      const lostWriteChannel =
+        writeAttemptDispatched &&
+        (lowerRaw.includes("moonstone:unverified_write_channel_lost") ||
+          lowerRaw.includes("unverified_write_channel_lost") ||
+          lowerRaw.includes("output channel disconnected"));
+      if (writeAttemptId && !writeAttemptFinalized && typeof finalizeWriteTaskAttemptNative === "function") {
+        const targetOutcome: "unknown" | "cancelled" | "failed" = lostWriteChannel
+          ? "unknown"
+          : apiPending.get(key) !== requestId || rawDetail === msgText("requestCanceled")
+            ? "cancelled"
+            : "failed";
+        const evidence = lostWriteChannel
+          ? "lost_output_channel_during_write"
+          : targetOutcome === "cancelled"
+            ? "verified_turn_cancelled"
+            : rawDetail.replace(/[\r\n]+/g, " ").slice(0, 180);
+        const fin = await finalizeWriteTaskAttemptNative(
+          writeAttemptId,
+          targetOutcome,
+          evidence,
+        ).catch(() => null);
+        writeAttemptFinalized = true;
+        writeAttemptOutcome = targetOutcome;
+        if (fin && typeof upsertLocalWriteTaskRecord === "function") {
+          upsertLocalWriteTaskRecord(fin.record);
+        }
+        if (lostWriteChannel && typeof syncProjectLocksFromBackend === "function") {
+          await syncProjectLocksFromBackend().catch(() => {});
+        }
+      }
       if (apiPending.get(key) === requestId) {
-        let detail =
-          typeof err === "string" && err.trim()
-            ? err.trim()
-            : err instanceof Error && err.message.trim()
-              ? err.message.trim()
-              : msgText("modelRequestFailed");
+        let detail = rawDetail;
         const lowerErr = detail.toLowerCase();
         if (
           lowerErr.includes("model_not_found") ||
@@ -4183,6 +4433,21 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         apiPending.delete(key);
         delete progressByKey[key];
         cancelPhaseByChat[chatId] = "idle";
+      }
+      if (writeAttemptId && !writeAttemptFinalized && typeof finalizeWriteTaskAttemptNative === "function") {
+        const fallbackEvidence = writeAttemptDispatched
+          ? "stopped_by_user"
+          : "cancelled_before_dispatch";
+        const fin = await finalizeWriteTaskAttemptNative(
+          writeAttemptId,
+          "cancelled",
+          fallbackEvidence,
+        ).catch(() => null);
+        writeAttemptFinalized = true;
+        writeAttemptOutcome = "cancelled";
+        if (fin && typeof upsertLocalWriteTaskRecord === "function") {
+          upsertLocalWriteTaskRecord(fin.record);
+        }
       }
       // GIT-01 Section 3.3: Check residual workspace changes after a failed or stopped writable turn
       // once the execution process has terminated and while still holding the project write lock.
@@ -4219,8 +4484,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           // Best-effort residual snapshot check
         }
       }
-      if (releaseTurnWriteLock) {
+      if (releaseTurnWriteLock && writeAttemptOutcome !== "unknown") {
         await releaseTurnWriteLock();
+      }
+      if (writeAttemptId && typeof syncProjectLocksFromBackend === "function") {
+        void syncProjectLocksFromBackend().catch(() => {});
       }
     }
   }
@@ -4260,6 +4528,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       selectedMemoryIds?: string[];
       dispatchMode?: MultiBotDispatchMode;
       overridePeerPolicy?: PeerReplyContextPolicy;
+      taskId?: string;
     },
   ): Promise<boolean> {
     const target = activeTarget.value;
@@ -4710,7 +4979,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             };
           }
         }
-        if (firstTimeBots.length > 0 || crossBotQuote) {
+        const requiresWriteConfirm = openCodeBuildBots.length > 0;
+        if (firstTimeBots.length > 0 || crossBotQuote || requiresWriteConfirm) {
           const snapshotApproval =
             activeDispatchBundle && typeof createSingleUseSnapshotApproval === "function"
               ? createSingleUseSnapshotApproval(activeDispatchBundle)
@@ -4718,7 +4988,29 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           const clonedExclusions = incomingExclusionsMap
             ? JSON.parse(JSON.stringify(incomingExclusionsMap))
             : undefined;
+          const resolvedWriteDirs =
+            requiresWriteConfirm && target.kind === "requirement" && activeProject.value
+              ? activeProject.value.writeDirs && activeProject.value.writeDirs.length > 0
+                ? [...activeProject.value.writeDirs]
+                : activeProject.value.workDir?.trim()
+                  ? [activeProject.value.workDir.trim()]
+                  : []
+              : [];
+          const approvalId =
+            typeof sharedApprovalGates !== "undefined" ? createId("appr") : undefined;
+          const pendingTaskId =
+            typeof sharedApprovalGates !== "undefined"
+              ? opts?.taskId || createId("task")
+              : undefined;
+          if (approvalId && typeof sharedApprovalGates !== "undefined") {
+            sharedApprovalGates.register(approvalId);
+          }
           pendingExternalSend.value = {
+            ...(approvalId ? { approvalId } : {}),
+            ...(pendingTaskId ? { taskId: pendingTaskId } : {}),
+            ...(requiresWriteConfirm
+              ? { requiresWriteConfirm: true, writeDirs: resolvedWriteDirs }
+              : {}),
             chatId: target.chatId,
             isGroup: !privateChat,
             rawText,
@@ -4838,10 +5130,29 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           .map((b) => `${b.name}（${failures.get(b.id)}）`);
         showToast(msgText("incompleteRetryOnlyTheFailedBots", details.join(", ")), 6000);
       };
+      // TASK-01: Track multi-model (>= 2 recipients) and writable turns; ordinary 1-model read-only chat NEVER enters tasks
+      const shouldTrackTurnInTasks =
+        (onlineBots.length >= 2 || openCodeBuildBots.length > 0) &&
+        typeof registerMultiModelTurnTracker === "function";
+      const trackedTurnTaskId = shouldTrackTurnInTasks
+        ? opts?.taskId || createId("turn")
+        : undefined;
+      if (trackedTurnTaskId && typeof registerMultiModelTurnTracker === "function") {
+        registerMultiModelTurnTracker({
+          taskId: trackedTurnTaskId,
+          chatId: target.chatId,
+          dispatchMode: effectiveDispatchMode,
+          bots: onlineBots,
+          workDir: workDirAtSend,
+        });
+      }
 
       if (effectiveDispatchMode === "sequential") {
         const queueState = reservedQueue!;
         if (queueState.cancelled || sequentialQueues.get(target.chatId) !== queueState) {
+          if (trackedTurnTaskId && typeof dismissFinishedTaskCard === "function") {
+            dismissFinishedTaskCard(trackedTurnTaskId);
+          }
           if (sendLockGuard) {
             await sendLockGuard.release();
           }
@@ -4910,16 +5221,32 @@ export const useWorkbenchStore = defineStore("workbench", () => {
               queuedBot.api.directMode !== bot.api.directMode || queuedBot.api.baseUrl !== bot.api.baseUrl) {
             throw new Error(msgText("modelConnectionOrWriteModeChangedSend"));
           }
+          if (trackedTurnTaskId && typeof updateMultiModelTurnExecutor === "function") {
+            updateMultiModelTurnExecutor(trackedTurnTaskId, bot.id, "running");
+          }
+          let turnFailed = false;
           await runApiTurn(queuedBot, target.chatId, {
             ...turnOptions,
+            taskId: trackedTurnTaskId,
             frozenSnapshot: activeDispatchBundle?.byBotId[bot.id],
             prepared,
             queue: queueState,
             onFailure: (reason) => {
+              turnFailed = true;
               failures.set(bot.id, reason);
+              if (trackedTurnTaskId && typeof updateMultiModelTurnExecutor === "function") {
+                updateMultiModelTurnExecutor(trackedTurnTaskId, bot.id, "failed", reason);
+              }
               reportFailures();
             },
           });
+          if (!turnFailed && trackedTurnTaskId && typeof updateMultiModelTurnExecutor === "function") {
+            updateMultiModelTurnExecutor(
+              trackedTurnTaskId,
+              bot.id,
+              queueState.cancelled ? "cancelled" : "completed",
+            );
+          }
         };
 
         const fixedTargetGroupId = privateChat
@@ -4949,7 +5276,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
                 delete progressByKey[bKey];
               }
               if (!wasStillQueued || apiPending.has(bKey)) {
-                failures.set(bot.id, msgText("removedFromQueueOrBusy"));
+                const reason = msgText("removedFromQueueOrBusy");
+                failures.set(bot.id, reason);
+                if (trackedTurnTaskId && typeof updateMultiModelTurnExecutor === "function") {
+                  updateMultiModelTurnExecutor(trackedTurnTaskId, bot.id, "failed", reason);
+                }
                 continue;
               }
               const liveBot = resolveLiveDispatchableBot({
@@ -4965,14 +5296,22 @@ export const useWorkbenchStore = defineStore("workbench", () => {
                 isOnline: (id) => ensureRuntime(id).status === "online",
               });
               if (!liveBot || Boolean(liveBot.api) !== snapshots.has(bot.id)) {
-                failures.set(bot.id, msgText("targetChangedOrOffline"));
+                const reason = msgText("targetChangedOrOffline");
+                failures.set(bot.id, reason);
+                if (trackedTurnTaskId && typeof updateMultiModelTurnExecutor === "function") {
+                  updateMultiModelTurnExecutor(trackedTurnTaskId, bot.id, "failed", reason);
+                }
                 reportFailures();
                 continue;
               }
               try {
                 await dispatchBot(liveBot);
               } catch {
-                failures.set(bot.id, msgText("sendFailedCheckConnectionAndSettings"));
+                const reason = msgText("sendFailedCheckConnectionAndSettings");
+                failures.set(bot.id, reason);
+                if (trackedTurnTaskId && typeof updateMultiModelTurnExecutor === "function") {
+                  updateMultiModelTurnExecutor(trackedTurnTaskId, bot.id, "failed", reason);
+                }
                 reportFailures();
               }
             }
@@ -4983,6 +5322,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
               if (!apiPending.has(bKey)) {
                 delete progressByKey[bKey];
               }
+              if (trackedTurnTaskId && typeof updateMultiModelTurnExecutor === "function") {
+                updateMultiModelTurnExecutor(trackedTurnTaskId, leftoverId, "cancelled");
+              }
+            }
+            if (trackedTurnTaskId && typeof finalizeMultiModelTurnTracker === "function") {
+              finalizeMultiModelTurnTracker(trackedTurnTaskId);
             }
             releaseSequentialQueueIfMatch(sequentialQueues, target.chatId, queueState);
             if (sendLockGuard) {
@@ -5004,14 +5349,35 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         onlineBots.map(async (bot) => {
           if (!bot.api) throw new Error(msgText("botDisconnected"));
           const botFrozenSnap = activeDispatchBundle?.byBotId[bot.id];
+          let botFailed = false;
           const runPromise = runApiTurn(bot, target.chatId, {
+            taskId: trackedTurnTaskId,
             latestImages: apiImages.length > 0 ? apiImages : undefined,
             activeSkillNames: opts?.activeSkillNames,
             overridePeerPolicy: opts?.overridePeerPolicy,
             cutoffMessageId: localMsg.id,
             frozenSnapshot: botFrozenSnap,
-            onFailure: (reason) => failures.set(bot.id, reason),
-          }).catch(() => { failures.set(bot.id, msgText("requestError")); });
+            onFailure: (reason) => {
+              botFailed = true;
+              failures.set(bot.id, reason);
+              if (trackedTurnTaskId && typeof updateMultiModelTurnExecutor === "function") {
+                updateMultiModelTurnExecutor(trackedTurnTaskId, bot.id, "failed", reason);
+              }
+            },
+          })
+            .then(() => {
+              if (!botFailed && trackedTurnTaskId && typeof updateMultiModelTurnExecutor === "function") {
+                updateMultiModelTurnExecutor(trackedTurnTaskId, bot.id, "completed");
+              }
+            })
+            .catch(() => {
+              botFailed = true;
+              const reason = msgText("requestError");
+              failures.set(bot.id, reason);
+              if (trackedTurnTaskId && typeof updateMultiModelTurnExecutor === "function") {
+                updateMultiModelTurnExecutor(trackedTurnTaskId, bot.id, "failed", reason);
+              }
+            });
           trackedApiPromises.push(runPromise);
         }),
       );
@@ -5030,9 +5396,22 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       results.forEach((result, index) => {
         if (result.status === "rejected") {
           const bot = onlineBots[index];
-          failures.set(bot.id, msgText("disconnected"));
+          const reason = msgText("disconnected");
+          failures.set(bot.id, reason);
+          if (trackedTurnTaskId && typeof updateMultiModelTurnExecutor === "function") {
+            updateMultiModelTurnExecutor(trackedTurnTaskId, bot.id, "failed", reason);
+          }
         }
       });
+      if (trackedTurnTaskId && typeof finalizeMultiModelTurnTracker === "function") {
+        if (trackedApiPromises.length > 0) {
+          void Promise.allSettled(trackedApiPromises).finally(() => {
+            finalizeMultiModelTurnTracker(trackedTurnTaskId);
+          });
+        } else {
+          finalizeMultiModelTurnTracker(trackedTurnTaskId);
+        }
+      }
       reportFailures();
       const reportedCount = failures.size;
       if (trackedApiPromises.length) {
@@ -5398,51 +5777,72 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     return savedBot;
   }
 
-  async function confirmPendingExternalSend(rememberBots: boolean): Promise<void> {
+  async function confirmPendingExternalSend(rememberBots = false): Promise<void> {
     const pending = pendingExternalSend.value;
     if (!pending) return;
+    if (
+      pending.approvalId &&
+      typeof sharedApprovalGates !== "undefined" &&
+      sharedApprovalGates.getState(pending.approvalId) !== "missing"
+    ) {
+      if (!sharedApprovalGates.tryConsumeApprove(pending.approvalId)) {
+        return;
+      }
+    }
     pendingExternalSend.value = null;
-    if (pending.chatId && pending.chatId !== activeChatId.value) {
-      showToast(msgText("chatChangedSendingCanceled"));
-      return;
-    }
-    if (rememberBots && pending.firstTimeBots.length > 0) {
-      const ackSet = new Set(externalSendAckBotIds.value);
-      for (const b of pending.firstTimeBots) ackSet.add(b.id);
-      externalSendAckBotIds.value = Array.from(ackSet);
-      await saveState();
-    }
-    if (pending.chatId && pending.chatId !== activeChatId.value) {
-      showToast(msgText("chatChangedSendingCanceled"));
-      return;
-    }
-    if (pending.customAction) {
-      await pending.customAction.run();
-      pending.onConfirmed?.();
-      return;
-    }
-    const ok = await sendChatMessage(
-      pending.rawText,
-      pending.stagedFiles,
-      pending.forceLockOverride,
-      {
-        confirmedDispatch: pending.dispatch,
-        turnExclusionsByBotId: pending.turnExclusionsByBotId,
-        explicitTargetBotIds: pending.explicitTargetBotIds,
-        stagedProjectFiles: pending.stagedProjectFiles,
-        activeSkillNames: pending.activeSkillNames,
-        selectedMemoryIds: pending.selectedMemoryIds,
-        dispatchMode: pending.dispatchMode,
-        overridePeerPolicy: pending.overridePeerPolicy,
-      },
-    );
-    if (ok) {
-      pending.onConfirmed?.();
+    try {
+      if (pending.chatId && pending.chatId !== activeChatId.value) {
+        showToast(msgText("chatChangedSendingCanceled"));
+        return;
+      }
+      if (rememberBots && pending.firstTimeBots.length > 0) {
+        const ackSet = new Set(externalSendAckBotIds.value);
+        for (const b of pending.firstTimeBots) ackSet.add(b.id);
+        externalSendAckBotIds.value = Array.from(ackSet);
+        await saveState();
+      }
+      if (pending.chatId && pending.chatId !== activeChatId.value) {
+        showToast(msgText("chatChangedSendingCanceled"));
+        return;
+      }
+      if (pending.customAction) {
+        await pending.customAction.run();
+        pending.onConfirmed?.();
+        return;
+      }
+      const ok = await sendChatMessage(
+        pending.rawText,
+        pending.stagedFiles,
+        pending.forceLockOverride,
+        {
+          taskId: pending.taskId,
+          confirmedDispatch: pending.dispatch,
+          turnExclusionsByBotId: pending.turnExclusionsByBotId,
+          explicitTargetBotIds: pending.explicitTargetBotIds,
+          stagedProjectFiles: pending.stagedProjectFiles,
+          activeSkillNames: pending.activeSkillNames,
+          selectedMemoryIds: pending.selectedMemoryIds,
+          dispatchMode: pending.dispatchMode,
+          overridePeerPolicy: pending.overridePeerPolicy,
+        },
+      );
+      if (ok) {
+        pending.onConfirmed?.();
+      }
+    } finally {
+      if (pending.approvalId && typeof sharedApprovalGates !== "undefined") {
+        sharedApprovalGates.finishApprove(pending.approvalId);
+        sharedApprovalGates.clear(pending.approvalId);
+      }
     }
   }
 
   function cancelPendingExternalSend(): void {
     const pending = pendingExternalSend.value;
+    if (pending?.approvalId && typeof sharedApprovalGates !== "undefined") {
+      sharedApprovalGates.tryReject(pending.approvalId);
+      sharedApprovalGates.clear(pending.approvalId);
+    }
     pending?.dispatch?.snapshotApproval?.dispose();
     pendingExternalSend.value = null;
   }
@@ -6971,23 +7371,39 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       return;
     }
 
-    if (!confirmedExternal && !externalSendAckBotIds.value.includes(bot.id)) {
+    const firstTimeRegen = !externalSendAckBotIds.value.includes(bot.id);
+    if (!confirmedExternal && (buildCheck.needsLock || firstTimeRegen)) {
       const cleanUserText = stripAttachmentTextBlocks(triggerUserMsg.text) || triggerUserMsg.text;
-      if (images.length === 0 && cleanUserText) {
+      if (!buildCheck.needsLock && images.length === 0 && cleanUserText) {
         prefillComposer(
           dispatchCheck.isPrivate ? cleanUserText : `@${bot.api.handle} ${cleanUserText}`,
         );
         showToast(msgText("reviewTheQuestionInTheInputBox"), 4000);
         return;
       }
+      const regenWriteDirs = buildCheck.needsLock
+        ? buildCheck.project.writeDirs && buildCheck.project.writeDirs.length > 0
+          ? [...buildCheck.project.writeDirs]
+          : buildCheck.project.workDir?.trim()
+            ? [buildCheck.project.workDir.trim()]
+            : []
+        : [];
+      const approvalId = createId("appr");
+      const regenTaskId = createId("task");
+      sharedApprovalGates.register(approvalId);
       pendingExternalSend.value = {
+        approvalId,
+        taskId: regenTaskId,
+        ...(buildCheck.needsLock
+          ? { requiresWriteConfirm: true, writeDirs: regenWriteDirs }
+          : {}),
         chatId: cid,
         isGroup: !dispatchCheck.isPrivate,
         rawText: cleanUserText,
         stagedFiles: [],
         forceLockOverride: false,
         bots: [bot],
-        firstTimeBots: [bot],
+        firstTimeBots: firstTimeRegen ? [bot] : [],
         customAction: {
           title: msgText("confirmRegenerationWithAnotherModel"),
           summaryText: msgText("sendTheOriginalQuestionToAgainVerify", images.length ? msgText("andImages", images.length) : "", bot.name),
@@ -10697,6 +11113,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     clearReactiveRecord(chatDraftsByChat);
     clearReactiveRecord(stagedExtractedDocsByChat);
     closeDocExtractModal();
+    writeTaskRecords.value = [];
+    clearReactiveRecord(unverifiedInspectionsByAttemptId);
+    clearReactiveRecord(multiModelTurnTrackers);
+    sharedApprovalGates.clearAll();
+    clearReactiveRecord(projectLocks);
     clearReactiveRecord(unreadByChat);
     clearReactiveRecord(botRuntime);
     clearReactiveRecord(turnBotExclusionsByChat);
@@ -10873,6 +11294,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     // P-15 & R-36: Opening an isolated restored copy must NEVER auto-dispatch network requests or enable sync polling
     if (!isIsolatedCopy) {
+      await refreshWriteTaskRecords();
       for (const bot of bots.value) {
         ensureBotConnection(bot);
       }
@@ -11295,6 +11717,569 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
   }
 
+  // ============================================================================
+  // TASK-01 ~ TASK-03: Active Tasks Aggregation, Shared Single-Use Approvals & Write Recovery
+  // ============================================================================
+
+  function resolveChatContextLabel(chatId: string): {
+    projectId?: string;
+    projectName: string;
+    requirementId?: string;
+    topicTitle: string;
+  } {
+    if (!chatId) {
+      return { projectName: "", topicTitle: "" };
+    }
+    const req = requirements.value.find((r) => r.chatId === chatId);
+    if (req) {
+      const proj = projects.value.find((p) => p.id === req.projectId);
+      return {
+        projectId: req.projectId,
+        projectName: proj?.name || "",
+        requirementId: req.id,
+        topicTitle: req.title,
+      };
+    }
+    if (chatId.startsWith("dm:")) {
+      const bid = chatId.slice(3);
+      const dmBot = bots.value.find((b) => b.id === bid);
+      return {
+        projectName: t("sidebar.privateChats"),
+        topicTitle: dmBot?.name || bid,
+      };
+    }
+    return { projectName: "", topicTitle: chatId };
+  }
+
+  function registerMultiModelTurnTracker(params: {
+    taskId: string;
+    chatId: string;
+    dispatchMode: "parallel" | "sequential";
+    bots: BotConfig[];
+    workDir?: string;
+  }): void {
+    const ctx = resolveChatContextLabel(params.chatId);
+    const hasWrite = params.bots.some(
+      (b) => Boolean(b.api && isDirect(b.api.provider) && b.api.directMode === "build"),
+    );
+    const proj = ctx.projectId
+      ? projects.value.find((p) => p.id === ctx.projectId)
+      : undefined;
+    const writeDirs =
+      hasWrite && proj
+        ? proj.writeDirs && proj.writeDirs.length > 0
+          ? [...proj.writeDirs]
+          : proj.workDir?.trim()
+            ? [proj.workDir.trim()]
+            : []
+        : [];
+    const now = new Date().toISOString();
+    multiModelTurnTrackers[params.taskId] = {
+      taskId: params.taskId,
+      chatId: params.chatId,
+      projectId: ctx.projectId,
+      projectName: ctx.projectName,
+      requirementId: ctx.requirementId,
+      topicTitle: ctx.topicTitle,
+      stepLabel:
+        params.dispatchMode === "sequential"
+          ? t("tasks.stepSequentialTurn")
+          : hasWrite
+            ? t("tasks.stepWritableTurn")
+            : t("tasks.stepParallelTurn"),
+      dispatchMode: params.dispatchMode,
+      rwMode: hasWrite ? "write" : "read",
+      writeDirs,
+      workDir: params.workDir || proj?.workDir || undefined,
+      totalRecipients: params.bots.length,
+      executors: params.bots.map((b, idx) => ({
+        botId: b.id,
+        name: b.name,
+        rwMode:
+          b.api && isDirect(b.api.provider) && b.api.directMode === "build"
+            ? "write"
+            : "read",
+        status: params.dispatchMode === "sequential" && idx > 0 ? "queued" : "running",
+      })),
+      startedAt: now,
+      updatedAt: now,
+    };
+  }
+
+  function updateMultiModelTurnExecutor(
+    taskId: string,
+    botId: string,
+    status: "running" | "queued" | "completed" | "failed" | "cancelled" | "unknown",
+    detail?: string,
+  ): void {
+    const tracker = multiModelTurnTrackers[taskId];
+    if (!tracker) return;
+    const ex = tracker.executors.find((item) => item.botId === botId);
+    if (ex) {
+      ex.status = status;
+      if (detail !== undefined) ex.detail = detail;
+    }
+    tracker.updatedAt = new Date().toISOString();
+  }
+
+  function finalizeMultiModelTurnTracker(taskId: string): void {
+    const tracker = multiModelTurnTrackers[taskId];
+    if (!tracker) return;
+    let completed = 0;
+    let failed = 0;
+    let runningOrQueued = 0;
+    let unknown = 0;
+    for (const ex of tracker.executors) {
+      if (ex.status === "completed") completed += 1;
+      else if (ex.status === "failed" || ex.status === "cancelled") failed += 1;
+      else if (ex.status === "unknown") unknown += 1;
+      else runningOrQueued += 1;
+    }
+    if (runningOrQueued > 0) return;
+    if (failed === 0 && unknown === 0) {
+      delete multiModelTurnTrackers[taskId];
+      return;
+    }
+    if (completed > 0 && failed > 0) {
+      tracker.preserveOutputHint = t("tasks.partialFailureRetainedHint", {
+        completed,
+        failed,
+      });
+    }
+    tracker.updatedAt = new Date().toISOString();
+  }
+
+  function dismissFinishedTaskCard(taskId: string): void {
+    const tracker = multiModelTurnTrackers[taskId];
+    if (!tracker) return;
+    const hasActive = tracker.executors.some(
+      (e) => e.status === "running" || e.status === "queued" || e.status === "unknown",
+    );
+    if (!hasActive) {
+      delete multiModelTurnTrackers[taskId];
+    }
+  }
+
+  const unverifiedWriteRecords = computed<WriteTaskRecord[]>(() =>
+    writeTaskRecords.value.filter((r) => r.phase === "unknown"),
+  );
+
+  const sharedApprovalItems = computed<SharedApprovalItem[]>(() => {
+    const list: SharedApprovalItem[] = [];
+    const ext = pendingExternalSend.value;
+    if (ext) {
+      const ctx = resolveChatContextLabel(ext.chatId);
+      const kind: SharedApprovalKind = ext.requiresWriteConfirm
+        ? "writable_build"
+        : ext.crossBotQuote
+          ? "cross_model_forward"
+          : "external_send";
+      const scopeParts: string[] = [];
+      if (ext.customAction?.title) {
+        scopeParts.push(ext.customAction.title);
+      } else if (ext.rawText.trim()) {
+        scopeParts.push(ext.rawText.trim().replace(/\s+/g, " ").slice(0, 96));
+      }
+      if (ext.stagedFiles.length > 0) {
+        scopeParts.push(t("tasks.scopeFilesCount", { count: ext.stagedFiles.length }));
+      }
+      if (ext.stagedProjectFiles && ext.stagedProjectFiles.length > 0) {
+        scopeParts.push(
+          t("tasks.scopeProjectFilesCount", { count: ext.stagedProjectFiles.length }),
+        );
+      }
+      if (ext.crossBotQuote) {
+        scopeParts.push(
+          t("tasks.scopeCrossQuoteFrom", { sender: ext.crossBotQuote.senderName }),
+        );
+      }
+      const writeDirs =
+        ext.writeDirs && ext.writeDirs.length > 0 ? [...ext.writeDirs] : [];
+      list.push({
+        approvalId: ext.approvalId || "pending_ext_send",
+        kind,
+        taskId: ext.taskId || "task_ext_send",
+        chatId: ext.chatId,
+        projectId: ctx.projectId,
+        projectName: ctx.projectName,
+        topicTitle: ctx.topicTitle,
+        stepLabel: formatApprovalKindLabelText(kind, uiLocale.value),
+        targetModels: ext.bots.map((b) => ({
+          botId: b.id,
+          name: b.name,
+          avatar: b.avatar,
+          provider: b.api?.provider,
+          rwMode:
+            b.api && isDirect(b.api.provider) && b.api.directMode === "build"
+              ? "write"
+              : "read",
+        })),
+        inputScopeSummary:
+          scopeParts.join(" · ") || t("tasks.scopeCurrentTopicInput"),
+        writeDirs,
+        impactNote: ext.requiresWriteConfirm
+          ? t("tasks.impactWritableSingleUse")
+          : ext.crossBotQuote
+            ? t("tasks.impactCrossModelQuote")
+            : t("tasks.impactExternalSend"),
+        canRememberBasicSend:
+          ext.firstTimeBots.length > 0 &&
+          !ext.requiresWriteConfirm &&
+          !ext.crossBotQuote,
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    const pr1 = pendingPeerReviewStage1.value;
+    if (pr1) {
+      const ctx = resolveChatContextLabel(pr1.request.chatId);
+      list.push({
+        approvalId: pr1.approval.tokenId,
+        kind: "peer_review_stage1",
+        taskId: `peer_review_s1:${pr1.request.chatId}`,
+        chatId: pr1.request.chatId,
+        projectId: ctx.projectId,
+        projectName: ctx.projectName,
+        topicTitle: ctx.topicTitle,
+        stepLabel: formatApprovalKindLabelText("peer_review_stage1", uiLocale.value),
+        targetModels: pr1.plan.assignments.map((slot) => ({
+          botId: slot.reviewer.id,
+          name: slot.reviewer.name,
+          avatar: slot.reviewer.avatar,
+          provider: slot.reviewer.api?.provider,
+          rwMode: "read",
+        })),
+        inputScopeSummary: t("tasks.scopePeerReviewSolutions", {
+          count: pr1.plan.frozenSolutions.length,
+        }),
+        writeDirs: [],
+        impactNote: t("tasks.impactPeerReviewReadOnly"),
+        canRememberBasicSend: false,
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    const pr2 = pendingPeerReviewStage2.value;
+    if (pr2) {
+      const session = peerReviewsByMessageId[pr2.reviewMessageId];
+      const cid = session?.chatId || activeChatId.value || "";
+      const ctx = resolveChatContextLabel(cid);
+      list.push({
+        approvalId: pr2.approval.tokenId,
+        kind: "peer_review_stage2",
+        taskId: `peer_review:${pr2.reviewMessageId}`,
+        chatId: cid,
+        projectId: ctx.projectId,
+        projectName: ctx.projectName,
+        topicTitle: ctx.topicTitle,
+        stepLabel: formatApprovalKindLabelText("peer_review_stage2", uiLocale.value),
+        targetModels: pr2.plan.judgeBot
+          ? [
+              {
+                botId: pr2.plan.judgeBot.id,
+                name: pr2.plan.judgeBot.name,
+                avatar: pr2.plan.judgeBot.avatar,
+                provider: pr2.plan.judgeBot.api?.provider,
+                rwMode: "read",
+              },
+            ]
+          : [],
+        inputScopeSummary: t("tasks.scopePeerReviewJudge", {
+          count: session?.critiques.filter((c) => c.status === "completed").length ?? 0,
+        }),
+        writeDirs: [],
+        impactNote: t("tasks.impactPeerReviewReadOnly"),
+        canRememberBasicSend: false,
+        createdAt: session?.updatedAt || new Date().toISOString(),
+      });
+    }
+
+    const pb = pendingPermissionBlock.value;
+    if (pb && (pb.reauthorizableWriteDirs || pb.canSwitchToReadOnly)) {
+      const ctx = resolveChatContextLabel(pb.chatId);
+      list.push({
+        approvalId: `perm_block:${pb.chatId}:${pb.botId}`,
+        kind: "channel_permission_block",
+        taskId: `perm_block:${pb.chatId}:${pb.botId}`,
+        chatId: pb.chatId,
+        projectId: pb.projectId || ctx.projectId,
+        projectName: ctx.projectName,
+        topicTitle: ctx.topicTitle,
+        stepLabel: formatApprovalKindLabelText("channel_permission_block", uiLocale.value),
+        targetModels: [
+          {
+            botId: pb.botId,
+            name: pb.botName,
+            rwMode: pb.reauthorizableWriteDirs ? "write" : "read",
+          },
+        ],
+        inputScopeSummary: t("tasks.scopePermissionGateReason", { reason: pb.reason }),
+        writeDirs: pb.reauthorizableWriteDirs || pb.actualChannelWriteDirs || [],
+        impactNote: pb.reauthorizableWriteDirs
+          ? t("tasks.impactPermissionReauthorize")
+          : t("tasks.impactPermissionSwitchReadOnly"),
+        canRememberBasicSend: false,
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    return list;
+  });
+
+  const computedBackgroundTasks = computed<BackgroundTaskRuntimeSnapshot[]>(() => {
+    const out: BackgroundTaskRuntimeSnapshot[] = [];
+    for (const [key, prog] of Object.entries(progressByKey)) {
+      if (key.startsWith("report:") || key.startsWith("judge:")) {
+        const ctx = resolveChatContextLabel(prog.chatId);
+        const isReport = key.startsWith("report:");
+        out.push({
+          taskId: key,
+          chatId: prog.chatId,
+          projectId: ctx.projectId,
+          projectName: ctx.projectName,
+          requirementId: ctx.requirementId,
+          topicTitle: ctx.topicTitle,
+          stepLabel: isReport ? t("tasks.stepMeetingReport") : t("tasks.stepQuickJudge"),
+          status: "running",
+          executors: [
+            {
+              botId: prog.botId,
+              name: prog.displayName,
+              rwMode: "read",
+            },
+          ],
+          progressCurrent: 0,
+          progressTotal: 1,
+          progressText: prog.text || "0 / 1",
+          startedAt: new Date(prog.startedAt).toISOString(),
+          updatedAt: new Date(prog.updatedAt).toISOString(),
+        });
+      }
+    }
+
+    for (const session of Object.values(peerReviewsByMessageId)) {
+      if (!session || !session.critiques || session.critiques.length === 0) continue;
+      const totalCritiques = session.critiques.length;
+      const pendingCritiques = session.critiques.filter((c) => c.status === "pending").length;
+      const completedCritiques = session.critiques.filter((c) => c.status === "completed").length;
+      const failedCritiques = session.critiques.filter(
+        (c) => c.status === "failed" || c.status === "timeout",
+      ).length;
+      const judgeStatus = session.verdict?.status;
+      const stage1Running = pendingCritiques > 0;
+      const stage2Running =
+        judgeStatus === "running" ||
+        runningPeerReviewJudgeMsgId.value === session.reviewMessageId;
+      const awaitingStage2WithPartial =
+        !stage1Running &&
+        judgeStatus === "pending_confirm" &&
+        failedCritiques > 0 &&
+        completedCritiques > 0;
+
+      if (!stage1Running && !stage2Running && !awaitingStage2WithPartial) {
+        continue;
+      }
+      const ctx = resolveChatContextLabel(session.chatId);
+      const totalSteps = totalCritiques + (session.verdict ? 1 : 0);
+      const currentDone = completedCritiques + (judgeStatus === "completed" ? 1 : 0);
+      out.push({
+        taskId: `peer_review:${session.reviewMessageId}`,
+        chatId: session.chatId,
+        projectId: ctx.projectId,
+        projectName: ctx.projectName,
+        requirementId: ctx.requirementId,
+        topicTitle: ctx.topicTitle,
+        stepLabel: stage2Running
+          ? t("tasks.stepPeerReviewStage2")
+          : t("tasks.stepPeerReviewStage1"),
+        status:
+          stage1Running || stage2Running
+            ? "running"
+            : completedCritiques > 0
+              ? "partial_failed"
+              : "failed",
+        executors: session.critiques.map((c) => ({
+          botId: c.reviewerBotId,
+          name: c.reviewerName || c.slotLabel,
+          rwMode: "read" as const,
+        })),
+        progressCurrent: currentDone,
+        progressTotal: Math.max(1, totalSteps),
+        progressText: `${currentDone} / ${Math.max(1, totalSteps)}`,
+        preserveOutputHint:
+          failedCritiques > 0 && completedCritiques > 0
+            ? t("tasks.partialFailureRetainedHint", {
+                completed: completedCritiques,
+                failed: failedCritiques,
+              })
+            : undefined,
+        substeps: session.critiques.map((c) => ({
+          id: c.slotLabel,
+          label: c.slotLabel,
+          executorName: c.reviewerName || c.slotLabel,
+          rwMode: "read" as const,
+          status:
+            c.status === "pending"
+              ? "running"
+              : c.status === "completed"
+                ? "completed"
+                : "failed",
+          detail: c.error,
+        })),
+        startedAt: session.createdAt,
+        updatedAt: session.updatedAt,
+      });
+    }
+
+    return out;
+  });
+
+  const activeTaskAggregation = computed(() =>
+    aggregateWorkbenchTasks({
+      writeRecords: writeTaskRecords.value,
+      sharedApprovals: sharedApprovalItems.value,
+      multiModelTurns: Object.values(multiModelTurnTrackers),
+      backgroundTasks: computedBackgroundTasks.value,
+    }),
+  );
+
+  const activeWorkbenchTasks = computed<WorkbenchTaskItem[]>(
+    () => activeTaskAggregation.value.items,
+  );
+
+  const taskBadgeSummary = computed<WorkbenchTaskBadgeSummary>(
+    () => activeTaskAggregation.value.summary,
+  );
+
+  async function inspectUnverifiedWriteTask(
+    attemptId: string,
+  ): Promise<UnverifiedWriteInspection | null> {
+    const clean = (attemptId || "").trim();
+    if (!clean) return null;
+    try {
+      const info = await inspectUnverifiedWriteAttemptNative(clean);
+      unverifiedInspectionsByAttemptId[clean] = info;
+      return info;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 4500);
+      return null;
+    }
+  }
+
+  async function resolveUnverifiedWriteTask(
+    attemptId: string,
+    resolution: UnverifiedWriteResolution,
+    note = "",
+  ): Promise<boolean> {
+    const clean = (attemptId || "").trim();
+    if (!clean) return false;
+    try {
+      const outcome = await resolveUnverifiedWriteAttemptNative(clean, resolution, note);
+      upsertLocalWriteTaskRecord(outcome.record);
+      await syncProjectLocksFromBackend();
+      if (outcome.applied) {
+        showToast(t("tasks.toastUnverifiedResolved"), 4200);
+      }
+      return outcome.applied;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 5000);
+      return false;
+    }
+  }
+
+  async function approveSharedApproval(
+    approvalId: string,
+    opts?: { rememberBasicSend?: boolean },
+  ): Promise<boolean> {
+    const clean = (approvalId || "").trim();
+    if (!clean) return false;
+
+    const ext = pendingExternalSend.value;
+    if (ext && (ext.approvalId || "pending_ext_send") === clean) {
+      if (ext.chatId && ext.chatId !== activeChatId.value) {
+        await navigateToChatId(ext.chatId);
+      }
+      await confirmPendingExternalSend(Boolean(opts?.rememberBasicSend));
+      return true;
+    }
+
+    const pr1 = pendingPeerReviewStage1.value;
+    if (pr1 && pr1.approval.tokenId === clean) {
+      if (pr1.request.chatId && pr1.request.chatId !== activeChatId.value) {
+        await navigateToChatId(pr1.request.chatId);
+      }
+      const res = await confirmPeerReviewStage1();
+      if (res.ok) {
+        peerReviewModalState.value = null;
+      }
+      return res.ok;
+    }
+
+    const pr2 = pendingPeerReviewStage2.value;
+    if (pr2 && pr2.approval.tokenId === clean) {
+      const session = peerReviewsByMessageId[pr2.reviewMessageId];
+      if (session?.chatId && session.chatId !== activeChatId.value) {
+        await navigateToChatId(session.chatId);
+      }
+      const res = await confirmPeerReviewStage2Judge();
+      if (res.ok) {
+        peerReviewModalState.value = null;
+      }
+      return res.ok;
+    }
+
+    const pb = pendingPermissionBlock.value;
+    if (pb && `perm_block:${pb.chatId}:${pb.botId}` === clean) {
+      if (pb.chatId && pb.chatId !== activeChatId.value) {
+        await navigateToChatId(pb.chatId);
+      }
+      if (pb.reauthorizableWriteDirs) {
+        await reauthorizeBlockedProjectScopeAndRetry();
+        return true;
+      }
+      if (pb.canSwitchToReadOnly) {
+        await switchBlockedBotToReadOnlyAndRetry();
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  function rejectSharedApproval(approvalId: string): boolean {
+    const clean = (approvalId || "").trim();
+    if (!clean) return false;
+
+    const ext = pendingExternalSend.value;
+    if (ext && (ext.approvalId || "pending_ext_send") === clean) {
+      cancelPendingExternalSend();
+      return true;
+    }
+    const pr1 = pendingPeerReviewStage1.value;
+    if (pr1 && pr1.approval.tokenId === clean) {
+      cancelPendingPeerReviewStage1();
+      peerReviewModalState.value = null;
+      return true;
+    }
+    const pr2 = pendingPeerReviewStage2.value;
+    if (pr2 && pr2.approval.tokenId === clean) {
+      cancelPendingPeerReviewStage2();
+      peerReviewModalState.value = null;
+      return true;
+    }
+    const pb = pendingPermissionBlock.value;
+    if (pb && `perm_block:${pb.chatId}:${pb.botId}` === clean) {
+      cancelPendingPermissionBlock();
+      return true;
+    }
+    return false;
+  }
+
+  async function jumpToTaskOriginTopic(chatId: string): Promise<void> {
+    if (!chatId) return;
+    await navigateToChatId(chatId);
+  }
+
   return {
     themeMode,
     colorPalette,
@@ -11687,5 +12672,22 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     openAppReleasePage,
     startAppAutoUpdate,
     showToast,
+    taskDrawerOpen,
+    openTaskDrawer,
+    closeTaskDrawer,
+    toggleTaskDrawer,
+    writeTaskRecords,
+    unverifiedWriteRecords,
+    unverifiedInspectionsByAttemptId,
+    sharedApprovalItems,
+    activeWorkbenchTasks,
+    taskBadgeSummary,
+    refreshWriteTaskRecords,
+    inspectUnverifiedWriteTask,
+    resolveUnverifiedWriteTask,
+    approveSharedApproval,
+    rejectSharedApproval,
+    dismissFinishedTaskCard,
+    jumpToTaskOriginTopic,
   };
 });

@@ -296,7 +296,10 @@ pub fn db_has_business_data(db_path: &Path) -> Result<bool, String> {
         .map_err(|e| format!("collect tables in {}: {e}", db_path.display()))?;
 
     for table in tables {
-        if !matches!(table.as_str(), "kv_state" | "messages" | "bot_cursors") {
+        if !matches!(
+            table.as_str(),
+            "kv_state" | "messages" | "bot_cursors" | "write_task_records"
+        ) {
             return Ok(true);
         }
         let sql = format!("SELECT EXISTS(SELECT 1 FROM \"{table}\" LIMIT 1)");

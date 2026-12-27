@@ -3,7 +3,7 @@ import { quoteSender } from "@/i18n/messages";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n, type I18nKey } from "@/i18n";
-import { isDirect, mentionsApi } from "@/services/apiChat";
+import { isDirect } from "@/services/apiChat";
 import {
   formatConfirmedDocPromptBody,
   isPdfOrDocxFile,
@@ -722,29 +722,16 @@ watch(() => store.activeChatId, (id, previous) => {
 
 const hasApiOrDirectBot = computed(() => store.chatBots.some((b) => Boolean(b.api)));
 const hasLocalAgentBot = computed(() => store.chatBots.some((b) => !b.api));
+function isDirectCliBot(bot: BotConfig): boolean {
+  return Boolean(bot.api && isDirect(bot.api.provider));
+}
+
 const activeDirectCliBots = computed<BotConfig[]>(() => {
-  if (!isGroupChat.value) {
-    return store.activeBot?.api && isDirect(store.activeBot.api.provider) ? [store.activeBot] : [];
+  // In group chat, Direct CLI Plan/Build mode badges & toggles live directly on the Multi-AI Compare chips above the composer.
+  if (isGroupChat.value) {
+    return [];
   }
-  const out: BotConfig[] = [];
-  const seen = new Set<string>();
-  const pushIfDirect = (b?: BotConfig) => {
-    if (b?.api && isDirect(b.api.provider) && !seen.has(b.id)) {
-      seen.add(b.id);
-      out.push(b);
-    }
-  };
-  for (const id of selectedGroupBotIds.value) {
-    pushIfDirect(store.groupBots.find((b) => b.id === id));
-  }
-  if (inputText.value.includes("@")) {
-    for (const b of store.groupBots) {
-      if (b.api && isDirect(b.api.provider) && mentionsApi(inputText.value, b.api.handle.toLowerCase())) {
-        pushIfDirect(b);
-      }
-    }
-  }
-  return out;
+  return store.activeBot && isDirectCliBot(store.activeBot) ? [store.activeBot] : [];
 });
 
 function isDirectBotBuild(bot: BotConfig): boolean {
@@ -1766,21 +1753,49 @@ onBeforeUnmount(() => {
     <div v-if="isGroupChat && store.groupBots.length > 0" class="mf-multi-target-bar">
       <div class="mf-multi-target-left">
         <span class="mf-multi-target-label">{{ t("composer.multiCompareLabel") }}</span>
-        <button
+        <div
           v-for="b in store.groupBots"
           :key="b.id"
-          type="button"
-          class="mf-target-chip"
-          :class="{ active: selectedGroupOrder(b.id) >= 0 }"
-          :title="t('composer.toggleBotTitle', { name: b.name })"
-          @click="toggleGroupTargetBot(b.id)"
+          class="mf-target-chip mf-compare-target-pill"
+          :class="{
+            active: selectedGroupOrder(b.id) >= 0,
+            'has-mode-toggle': isDirectCliBot(b),
+            'is-build-chip': isDirectCliBot(b) && isDirectBotBuild(b),
+          }"
         >
-          <span v-if="selectedGroupOrder(b.id) >= 0" class="mf-target-order">
-            {{ selectedGroupOrder(b.id) + 1 }}
-          </span>
-          <BotAvatar :bot-id="b.id" />
-          <span>{{ b.name }}</span>
-        </button>
+          <button
+            type="button"
+            class="mf-target-chip-main"
+            :title="t('composer.toggleBotTitle', { name: b.name })"
+            @click="toggleGroupTargetBot(b.id)"
+          >
+            <span v-if="selectedGroupOrder(b.id) >= 0" class="mf-target-order">
+              {{ selectedGroupOrder(b.id) + 1 }}
+            </span>
+            <BotAvatar :bot-id="b.id" />
+            <span class="mf-target-chip-name">{{ b.name }}</span>
+          </button>
+          <button
+            v-if="isDirectCliBot(b)"
+            type="button"
+            class="mf-target-mode-badge"
+            :class="isDirectBotBuild(b) ? 'is-build' : 'is-plan'"
+            :data-testid="`chip-mode-toggle-${b.id}`"
+            :aria-label="
+              isDirectBotBuild(b)
+                ? `${b.name} · ${t('composer.chipModeBuildTitle')}`
+                : `${b.name} · ${t('composer.chipModePlanTitle')}`
+            "
+            :title="
+              isDirectBotBuild(b)
+                ? `${b.name} · ${t('composer.chipModeBuildTitle')}`
+                : `${b.name} · ${t('composer.chipModePlanTitle')}`
+            "
+            @click.stop="toggleDirectBotMode(b)"
+          >
+            <span aria-hidden="true">{{ isDirectBotBuild(b) ? "✏️" : "📋" }}</span>
+          </button>
+        </div>
         <button type="button" class="mf-ghost-mini-btn" @click="selectAllGroupTargets">
           {{ selectedGroupBotIds.length === store.groupBots.length ? t("composer.clearTargets") : t("composer.selectAll") }}
         </button>
