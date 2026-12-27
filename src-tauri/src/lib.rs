@@ -20,6 +20,7 @@ macro_rules! native_format {
 mod api_chat;
 mod backup;
 mod discovery;
+mod doc_extract;
 mod extensions;
 mod fonts;
 mod mcp_client;
@@ -1253,6 +1254,8 @@ pub fn run() {
             backup::get_active_workspace_copy,
             backup::switch_active_workspace_copy,
             api_chat::probe_local_model_services,
+            doc_extract::extract_local_document,
+            doc_extract::extract_document_bytes,
             fonts::list_system_fonts,
             sync::detect_cloud_sync_dirs,
             sync::get_local_device_info,

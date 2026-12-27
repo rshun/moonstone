@@ -1361,3 +1361,80 @@ export interface PeerReviewSessionRecord {
   createdAt: string;
   updatedAt: string;
 }
+
+// DOC-01: Local PDF / DOCX Text Extraction, Verified Excerpt Staging & Non-Truncating Budget Guards
+export type DocExtractStatus =
+  | "ok"
+  | "encrypted"
+  | "corrupted"
+  | "scanned_or_empty"
+  | "file_too_large"
+  | "parse_timeout"
+  | "unsupported_format";
+
+export type ExtractedDocKind = "pdf" | "docx" | "unknown";
+
+export interface DocExtractedPage {
+  pageNumber: number;
+  text: string;
+  charCount: number;
+  hasImages: boolean;
+  isEmpty: boolean;
+}
+
+export interface DocExtractedSection {
+  index: number;
+  title: string;
+  level: number;
+  text: string;
+  charCount: number;
+  startChar: number;
+  endChar: number;
+}
+
+export interface ExtractedDocumentResult {
+  status: DocExtractStatus;
+  docKind: ExtractedDocKind;
+  fileName: string;
+  fileSizeBytes: number;
+  /** Reliable page count ONLY when deterministically known (null for DOCX or broken PDF; never guessed). */
+  totalPages: number | null;
+  parsedPageCount: number;
+  catalogTruncated: boolean;
+  pages: DocExtractedPage[];
+  emptyPageNumbers: number[];
+  sections: DocExtractedSection[];
+  fullText: string;
+  totalChars: number;
+  parseDurationMs: number;
+  errorDetail?: string | null;
+}
+
+export interface DocSelectionInput {
+  pdfMode?: "page_range" | "page_list";
+  startPage?: number;
+  endPage?: number;
+  selectedPages?: number[];
+  docxMode?: "sections" | "char_range";
+  selectedSectionIndices?: number[];
+  startChar?: number;
+  endChar?: number;
+}
+
+export interface ConfirmedExtractedDoc {
+  id: string;
+  fileName: string;
+  docKind: "pdf" | "docx";
+  fileSizeBytes: number;
+  totalPages: number | null;
+  rangeLabel: string;
+  omittedSummary?: string;
+  missingPagesInSelection: number[];
+  catalogTruncated: boolean;
+  extractedText: string;
+  charCount: number;
+  estimatedTokens: number;
+  selection: DocSelectionInput;
+  sourceResult?: ExtractedDocumentResult;
+  confirmedAt: string;
+}

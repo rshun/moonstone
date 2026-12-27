@@ -8380,3 +8380,230 @@ select {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* ==========================================================================
+   DOC-01 Local PDF / DOCX Text Extraction & Excerpt Verification Modal
+   ========================================================================== */
+
+.mf-doc-extract-modal {
+  max-width: 840px;
+}
+
+.mf-doc-extract-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mf-doc-extract-loading {
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.mf-doc-extract-meta-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mf-doc-extract-filename {
+  font-size: 13px;
+  margin-right: 4px;
+}
+
+.mf-doc-extract-error-card {
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid rgba(229, 72, 77, 0.42);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.mf-doc-extract-error-title {
+  font-weight: 600;
+  font-size: 13.5px;
+  margin-bottom: 4px;
+}
+
+.mf-doc-extract-error-desc {
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.mf-doc-extract-warn-banner {
+  padding: 7px 11px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warning, #d97706) 35%, var(--border));
+  background: color-mix(in srgb, var(--warning, #f59e0b) 10%, var(--bg-surface));
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.mf-doc-extract-controls-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-2);
+}
+
+.mf-doc-extract-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mf-doc-extract-mode-tabs,
+.mf-doc-extract-quick-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mf-doc-extract-range-inputs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 12.5px;
+}
+
+.mf-doc-extract-range-inputs label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mf-doc-extract-range-inputs .mf-input {
+  width: 96px;
+}
+
+.mf-doc-extract-page-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 132px;
+  overflow-y: auto;
+}
+
+.mf-doc-extract-page-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.mf-doc-extract-page-chip.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-surface));
+}
+
+.mf-doc-extract-page-chip.empty {
+  border-style: dashed;
+  opacity: 0.82;
+}
+
+.mf-doc-extract-section-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.mf-doc-extract-section-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: var(--bg-surface);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.mf-doc-extract-section-row.active {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-surface));
+}
+
+.mf-doc-extract-sec-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mf-doc-extract-scope-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-surface));
+}
+
+.mf-doc-extract-scope-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.mf-doc-extract-block-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(229, 72, 77, 0.42);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.mf-doc-extract-block-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mf-doc-extract-preview-box {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 200px;
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-2);
+  font-family: var(--mf-chat-font-family, inherit);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mf-staged-chip.extracted-doc-chip {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
+  background: color-mix(in srgb, var(--accent) 9%, var(--bg-surface));
+  cursor: pointer;
+}

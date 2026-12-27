@@ -95,6 +95,13 @@ import {
   normalizeChatFontSelection,
   resolveChatFontCssStack,
 } from "@/services/chatFonts";
+import {
+  buildConfirmedExtractedDoc,
+  evaluateDocExcerptSelection,
+  formatConfirmedDocAttachmentLabel,
+  formatConfirmedDocPromptBody,
+  isPdfOrDocxFile,
+} from "@/services/docExtract";
 import { buildJudgeVerdictPrompt } from "@/services/compare";
 import {
   budgetLimitForPreset,
@@ -226,15 +233,18 @@ import type {
   ChatMessage,
   ChatOutlineNode,
   ColorPalette,
+  ConfirmedExtractedDoc,
   ContextBudgetPreset,
   CustomPromptPreset,
   DefaultGroupConfig,
   DetectedExtensionPaths,
   DiscoveredAiProject,
+  DocSelectionInput,
   EngineProviderConfig,
   EngineTabCategory,
   ExportIntegritySummary,
   ExtensionsConfig,
+  ExtractedDocumentResult,
   GitExecutionSnapshot,
   InlineButton,
   LocalProjectPathBinding,
@@ -303,6 +313,7 @@ import {
   ensureNativeNotificationPermission,
   exportJsonDocument,
   exportMarkdownDocument,
+  extractDocumentFromFileNative,
   getActiveWorkspaceCopyNative,
   getAppVersionNative,
   getExtensionsConfigNative,
@@ -334,6 +345,7 @@ import {
   openExternalUrlNative,
   openProjectFileNative,
   persistMessage,
+  pickAndExtractDocumentNative,
   pickAndReadJsonDocument,
   pickBackupOpenPathNative,
   pickBackupSavePathNative,
@@ -519,6 +531,200 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const lockConflictNotice = ref<{ projectId: string; holder: ProjectWriteLock } | null>(null);
 
   const replyDraft = ref<ReplyQuote | null>(null);
+  const stagedExtractedDocsByChat = reactive<Record<string, ConfirmedExtractedDoc[]>>({});
+  const docExtractModalState = ref<{
+    open: boolean;
+    chatId: string;
+    loading: boolean;
+    editingDocId: string | null;
+    result: ExtractedDocumentResult | null;
+  } | null>(null);
+  let docExtractReqSeq = 0;
+
+  function getStagedExtractedDocs(chatId?: string): ConfirmedExtractedDoc[] {
+    const cid = chatId ?? activeChatId.value;
+    if (!cid) return [];
+    return stagedExtractedDocsByChat[cid] ?? [];
+  }
+
+  function closeDocExtractModal(): void {
+    docExtractReqSeq += 1;
+    docExtractModalState.value = null;
+  }
+
+  async function openDocExtractPickerForChat(chatId?: string): Promise<void> {
+    const cid = chatId || activeChatId.value;
+    if (!cid) return;
+    const seq = ++docExtractReqSeq;
+    docExtractModalState.value = {
+      open: true,
+      chatId: cid,
+      loading: true,
+      editingDocId: null,
+      result: null,
+    };
+    try {
+      const res = await pickAndExtractDocumentNative(t("docExtract.modalTitle"));
+      if (seq !== docExtractReqSeq) return;
+      if (!res) {
+        docExtractModalState.value = null;
+        return;
+      }
+      docExtractModalState.value = {
+        open: true,
+        chatId: cid,
+        loading: false,
+        editingDocId: null,
+        result: res,
+      };
+    } catch (err) {
+      if (seq !== docExtractReqSeq) return;
+      docExtractModalState.value = {
+        open: true,
+        chatId: cid,
+        loading: false,
+        editingDocId: null,
+        result: {
+          status: "corrupted",
+          docKind: "unknown",
+          fileName: "document",
+          fileSizeBytes: 0,
+          totalPages: null,
+          parsedPageCount: 0,
+          catalogTruncated: false,
+          pages: [],
+          emptyPageNumbers: [],
+          sections: [],
+          fullText: "",
+          totalChars: 0,
+          parseDurationMs: 0,
+          errorDetail: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+  }
+
+  async function openDocExtractForDroppedFile(file: File, chatId?: string): Promise<void> {
+    const cid = chatId || activeChatId.value;
+    if (!cid) return;
+    const seq = ++docExtractReqSeq;
+    docExtractModalState.value = {
+      open: true,
+      chatId: cid,
+      loading: true,
+      editingDocId: null,
+      result: null,
+    };
+    try {
+      const res = await extractDocumentFromFileNative(file);
+      if (seq !== docExtractReqSeq) return;
+      docExtractModalState.value = {
+        open: true,
+        chatId: cid,
+        loading: false,
+        editingDocId: null,
+        result: res,
+      };
+    } catch (err) {
+      if (seq !== docExtractReqSeq) return;
+      docExtractModalState.value = {
+        open: true,
+        chatId: cid,
+        loading: false,
+        editingDocId: null,
+        result: {
+          status: "corrupted",
+          docKind: file.name.toLowerCase().endsWith(".pdf") ? "pdf" : "docx",
+          fileName: file.name,
+          fileSizeBytes: file.size,
+          totalPages: null,
+          parsedPageCount: 0,
+          catalogTruncated: false,
+          pages: [],
+          emptyPageNumbers: [],
+          sections: [],
+          fullText: "",
+          totalChars: 0,
+          parseDurationMs: 0,
+          errorDetail: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+  }
+
+  function openEditStagedExtractedDoc(chatId: string, docId: string): void {
+    const list = stagedExtractedDocsByChat[chatId] ?? [];
+    const existing = list.find((d) => d.id === docId);
+    if (!existing || !existing.sourceResult) return;
+    docExtractReqSeq += 1;
+    docExtractModalState.value = {
+      open: true,
+      chatId,
+      loading: false,
+      editingDocId: existing.id,
+      result: existing.sourceResult,
+    };
+  }
+
+  function confirmDocExtractSelection(selection: DocSelectionInput): ConfirmedExtractedDoc | null {
+    const state = docExtractModalState.value;
+    if (!state || state.loading || !state.result) return null;
+    const existingList = stagedExtractedDocsByChat[state.chatId] ?? [];
+    const existingUsedTurnTokens = existingList
+      .filter((d) => d.id !== state.editingDocId)
+      .reduce((sum, d) => sum + d.estimatedTokens, 0);
+    const evaluated = evaluateDocExcerptSelection({
+      result: state.result,
+      selection,
+      budgetPreset: contextBudgetPreset.value,
+      existingUsedTurnTokens,
+      locale: uiLocale.value,
+    });
+    if (!evaluated.canConfirm) {
+      return null;
+    }
+    const confirmed = buildConfirmedExtractedDoc({
+      id: state.editingDocId || createId("doc"),
+      result: state.result,
+      evaluated,
+    });
+    if (!stagedExtractedDocsByChat[state.chatId]) {
+      stagedExtractedDocsByChat[state.chatId] = [];
+    }
+    const arr = stagedExtractedDocsByChat[state.chatId];
+    const editIdx = state.editingDocId ? arr.findIndex((d) => d.id === state.editingDocId) : -1;
+    if (editIdx >= 0) {
+      arr.splice(editIdx, 1, confirmed);
+    } else {
+      arr.push(confirmed);
+    }
+    docExtractModalState.value = null;
+    showToast(
+      t("docExtract.toastMounted", {
+        name: confirmed.fileName,
+        range: confirmed.rangeLabel,
+        tokens: confirmed.estimatedTokens,
+      }),
+      2800,
+    );
+    return confirmed;
+  }
+
+  function removeStagedExtractedDoc(chatId: string, docId: string): void {
+    const arr = stagedExtractedDocsByChat[chatId];
+    if (!arr) return;
+    const next = arr.filter((d) => d.id !== docId);
+    if (next.length === 0) {
+      delete stagedExtractedDocsByChat[chatId];
+    } else {
+      stagedExtractedDocsByChat[chatId] = next;
+    }
+  }
+
+  function clearStagedExtractedDocs(chatId: string): void {
+    if (!chatId) return;
+    delete stagedExtractedDocsByChat[chatId];
+  }
   const highlightedMessageId = ref<string | null>(null);
   const lightboxImageUrl = ref<string | null>(null);
   const lightboxSvgMarkup = ref<string | null>(null);
@@ -539,7 +745,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.3.3");
+  const appVersion = ref<string>("1.3.4");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1575,7 +1781,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void refreshSyncPassphraseStatus();
     }
     rescheduleSyncPollTimer();
-    void getAppVersionNative("1.3.3").then((ver) => {
+    void getAppVersionNative("1.3.4").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     if (typeof window !== "undefined") {
@@ -3119,6 +3325,25 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
     }
 
+    const confirmedDocsForPreview = stagedExtractedDocsByChat[cid] ?? [];
+    for (const doc of confirmedDocsForPreview) {
+      const label = formatConfirmedDocAttachmentLabel(doc);
+      const promptBody = formatConfirmedDocPromptBody(doc, uiLocale.value);
+      const lKey = `doc:${doc.id}:${label.toLowerCase()}`;
+      if (seenLabels.has(lKey) || seenContents.has(promptBody)) continue;
+      seenLabels.add(lKey);
+      seenContents.add(promptBody);
+      attachments.push({
+        id: `doc:${doc.id}`,
+        source: "staged_file",
+        label,
+        mime: "text/plain",
+        size: new TextEncoder().encode(promptBody).byteLength,
+        isImage: false,
+        textContent: promptBody,
+      });
+    }
+
     if (workDir) {
       const knownHandles = resolvedTargets.map((b) =>
         (b.api?.handle || ensureRuntime(b.id).botHandle || b.name).toLowerCase(),
@@ -4041,7 +4266,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (!target) return false;
     const text = rawText.trim();
     const incomingProjectFiles = opts?.stagedProjectFiles ?? [];
-    if (!text && stagedFiles.length === 0 && incomingProjectFiles.length === 0) return false;
+    const confirmedDocs =
+      typeof stagedExtractedDocsByChat !== "undefined"
+        ? (stagedExtractedDocsByChat[target.chatId] ?? [])
+        : [];
+    if (
+      !text &&
+      stagedFiles.length === 0 &&
+      incomingProjectFiles.length === 0 &&
+      confirmedDocs.length === 0
+    ) {
+      return false;
+    }
 
     const privateChat = isPrivate.value;
     const targetBots = chatBots.value;
@@ -4264,6 +4500,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
               is_image: true,
               url: dataUrl,
             });
+          } else if (typeof isPdfOrDocxFile === "function" && isPdfOrDocxFile(f.name, f.type)) {
+            // DOC-01 Hard Redline: NEVER silently upload raw .pdf / .docx binaries without verified excerpt confirmation!
+            showToast(t("docExtract.rawUploadBlockedToast", { name: f.name }), 4500);
+            return false;
           } else if (isSupportedTextFile(f.name, f.type)) {
             if (f.size > 128 * 1024) {
               showToast(msgText("textOrCodeAttachmentExceeds128KB", f.name));
@@ -4282,6 +4522,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             showToast(msgText("binaryFileIsUnsupportedDirectAndAPI", f.name));
             return false;
           }
+        }
+
+        for (const doc of confirmedDocs) {
+          const label = formatConfirmedDocAttachmentLabel(doc);
+          const promptBody = formatConfirmedDocPromptBody(doc, uiLocale.value);
+          const labelKey = `doc:${doc.id}:${label.toLowerCase()}`;
+          if (seenTextLabels.has(labelKey) || seenTextContents.has(promptBody)) {
+            skippedDuplicateCount += 1;
+            continue;
+          }
+          seenTextLabels.add(labelKey);
+          seenTextContents.add(promptBody);
+          apiTextBlocks.push(buildAttachmentTextBlock(label, promptBody));
         }
 
         const projectWorkDir =
@@ -4557,6 +4810,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           createdAt: new Date().toISOString(),
         };
         await appendAndPersistMessage(localMsg);
+        if (typeof clearStagedExtractedDocs === "function") {
+          clearStagedExtractedDocs(target.chatId);
+        }
         if (
           typeof chatWindowStates !== "undefined" &&
           chatWindowStates[target.chatId]?.hasMoreAfter &&
@@ -9689,6 +9945,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     delete peerReplyPolicyByChat[req.chatId];
     delete topicModelOverrides[req.chatId];
     delete topicReasoningOverrides[req.chatId];
+    delete stagedExtractedDocsByChat[req.chatId];
+    if (docExtractModalState.value?.chatId === req.chatId) {
+      closeDocExtractModal();
+    }
     delete chatDraftsByChat[req.chatId];
     if (!activeWorkspaceCopy.value) writeEmergencyDraftsMirror(chatDraftsByChat);
     writeLockCoordinator.discardRequirementState(req.projectId, req.id, req.chatId);
@@ -9765,6 +10025,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       delete peerReplyPolicyByChat[req.chatId];
       delete topicModelOverrides[req.chatId];
       delete topicReasoningOverrides[req.chatId];
+      delete stagedExtractedDocsByChat[req.chatId];
+      if (docExtractModalState.value?.chatId === req.chatId) {
+        closeDocExtractModal();
+      }
       await deletePersistedMessagesForChat(req.chatId);
       deletedRequirementTombstones[req.id] = now;
     }
@@ -10431,6 +10695,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     clearReactiveRecord(deletedMemoryTombstones);
     projectMemories.value = [];
     clearReactiveRecord(chatDraftsByChat);
+    clearReactiveRecord(stagedExtractedDocsByChat);
+    closeDocExtractModal();
     clearReactiveRecord(unreadByChat);
     clearReactiveRecord(botRuntime);
     clearReactiveRecord(turnBotExclusionsByChat);
@@ -11215,6 +11481,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     resetSyncWatermarks,
     syncNow,
     chatDraftsByChat,
+    stagedExtractedDocsByChat,
+    docExtractModalState,
+    getStagedExtractedDocs,
+    openDocExtractPickerForChat,
+    openDocExtractForDroppedFile,
+    openEditStagedExtractedDoc,
+    closeDocExtractModal,
+    confirmDocExtractSelection,
+    removeStagedExtractedDoc,
+    clearStagedExtractedDocs,
     upsertChatDraft,
     clearChatDraft,
     restoreValidatedChatDraft,

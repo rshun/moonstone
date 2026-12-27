@@ -24,6 +24,7 @@ import ProjectMemoryModal from "@/components/ProjectMemoryModal.vue";
 import JudgeModal from "@/components/JudgeModal.vue";
 import PeerReviewModal from "@/components/PeerReviewModal.vue";
 import PeerReviewFixDraftModal from "@/components/PeerReviewFixDraftModal.vue";
+import DocExtractModal from "@/components/DocExtractModal.vue";
 import AiOnboardingModal from "@/components/AiOnboardingModal.vue";
 
 const store = useWorkbenchStore();
@@ -351,6 +352,7 @@ onBeforeUnmount(() => {
     <JudgeModal />
     <PeerReviewModal />
     <PeerReviewFixDraftModal />
+    <DocExtractModal />
     <AiOnboardingModal />
     <ExternalSendConfirmModal />
     <SafetyGateModal />
