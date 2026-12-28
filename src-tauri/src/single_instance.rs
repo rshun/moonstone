@@ -255,6 +255,7 @@ mod platform {
 
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
+    const LOCK_UN: i32 = 8;
 
     extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
@@ -293,6 +294,17 @@ mod platform {
                 return Err(native_format!("Cannot acquire instance lock: {err}", "获取单实例文件锁失败: {err}"));
             }
             Ok(Some(Self { _file: file }))
+        }
+    }
+
+    impl Drop for PlatformLock {
+        fn drop(&mut self) {
+            // Explicitly unlock the kernel open-file-description flock entry immediately
+            // so concurrent fork()-before-exec() child descriptors on macOS/BSD cannot
+            // hold the advisory lock alive after the primary guard is dropped.
+            unsafe {
+                let _ = flock(self._file.as_raw_fd(), LOCK_UN);
+            }
         }
     }
 }

@@ -201,6 +201,40 @@ impl LocalStore {
                 last_seq_id INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS write_task_records (
+                attempt_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                attempt_seq INTEGER NOT NULL DEFAULT 1,
+                project_id TEXT NOT NULL,
+                project_name TEXT NOT NULL DEFAULT '',
+                chat_id TEXT NOT NULL,
+                requirement_id TEXT NOT NULL,
+                requirement_title TEXT NOT NULL DEFAULT '',
+                bot_id TEXT NOT NULL,
+                bot_name TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
+                step_id TEXT NOT NULL DEFAULT 'chat_write',
+                step_label TEXT NOT NULL DEFAULT '',
+                rw_mode TEXT NOT NULL DEFAULT 'write',
+                phase TEXT NOT NULL,
+                lease_id TEXT NOT NULL DEFAULT '',
+                work_dir TEXT NOT NULL DEFAULT '',
+                write_dirs_json TEXT NOT NULL DEFAULT '[]',
+                request_id TEXT NOT NULL DEFAULT '',
+                pid INTEGER,
+                process_started_at TEXT,
+                last_evidence TEXT NOT NULL DEFAULT '',
+                terminal_recorded_at TEXT,
+                started_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_write_task_records_phase_updated
+                ON write_task_records (phase, updated_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_write_task_records_task
+                ON write_task_records (task_id, attempt_seq DESC);
             ",
         )
         .map_err(|e| format!("migrate sqlite: {e}"))?;
@@ -1326,6 +1360,347 @@ impl LocalStore {
         tx.commit()
             .map_err(|e| format!("commit delete_messages_by_ids tx: {e}"))?;
         Ok(total)
+    }
+
+    pub fn insert_write_task_record(
+        &self,
+        rec: &crate::task_records::WriteTaskRecord,
+    ) -> Result<(), String> {
+        let write_dirs_json = serde_json::to_string(&rec.write_dirs)
+            .map_err(|e| format!("serialize write_dirs: {e}"))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
+        conn.execute(
+            "INSERT INTO write_task_records (
+                attempt_id, task_id, attempt_seq, project_id, project_name,
+                chat_id, requirement_id, requirement_title, bot_id, bot_name,
+                provider, step_id, step_label, rw_mode, phase,
+                lease_id, work_dir, write_dirs_json, request_id, pid,
+                process_started_at, last_evidence, terminal_recorded_at, started_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24, ?25
+             )",
+            params![
+                rec.attempt_id,
+                rec.task_id,
+                rec.attempt_seq,
+                rec.project_id,
+                rec.project_name,
+                rec.chat_id,
+                rec.requirement_id,
+                rec.requirement_title,
+                rec.bot_id,
+                rec.bot_name,
+                rec.provider,
+                rec.step_id,
+                rec.step_label,
+                rec.rw_mode,
+                rec.phase,
+                rec.lease_id,
+                rec.work_dir,
+                write_dirs_json,
+                rec.request_id,
+                rec.pid,
+                rec.process_started_at,
+                rec.last_evidence,
+                rec.terminal_recorded_at,
+                rec.started_at,
+                rec.updated_at,
+            ],
+        )
+        .map_err(|e| format!("insert write_task_record: {e}"))?;
+        Ok(())
+    }
+
+    fn map_write_task_row(
+        row: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<crate::task_records::WriteTaskRecord> {
+        let raw_dirs: String = row.get(17)?;
+        let write_dirs: Vec<String> = serde_json::from_str(&raw_dirs).unwrap_or_default();
+        Ok(crate::task_records::WriteTaskRecord {
+            attempt_id: row.get(0)?,
+            task_id: row.get(1)?,
+            attempt_seq: row.get(2)?,
+            project_id: row.get(3)?,
+            project_name: row.get(4)?,
+            chat_id: row.get(5)?,
+            requirement_id: row.get(6)?,
+            requirement_title: row.get(7)?,
+            bot_id: row.get(8)?,
+            bot_name: row.get(9)?,
+            provider: row.get(10)?,
+            step_id: row.get(11)?,
+            step_label: row.get(12)?,
+            rw_mode: row.get(13)?,
+            phase: row.get(14)?,
+            lease_id: row.get(15)?,
+            work_dir: row.get(16)?,
+            write_dirs,
+            request_id: row.get(18)?,
+            pid: row.get(19)?,
+            process_started_at: row.get(20)?,
+            last_evidence: row.get(21)?,
+            terminal_recorded_at: row.get(22)?,
+            started_at: row.get(23)?,
+            updated_at: row.get(24)?,
+        })
+    }
+
+    pub fn get_write_task_record(
+        &self,
+        attempt_id: &str,
+    ) -> Result<Option<crate::task_records::WriteTaskRecord>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
+        conn.query_row(
+            "SELECT attempt_id, task_id, attempt_seq, project_id, project_name,
+                    chat_id, requirement_id, requirement_title, bot_id, bot_name,
+                    provider, step_id, step_label, rw_mode, phase,
+                    lease_id, work_dir, write_dirs_json, request_id, pid,
+                    process_started_at, last_evidence, terminal_recorded_at, started_at, updated_at
+             FROM write_task_records WHERE attempt_id = ?1",
+            params![attempt_id],
+            Self::map_write_task_row,
+        )
+        .optional()
+        .map_err(|e| format!("get_write_task_record: {e}"))
+    }
+
+    pub fn list_unfinished_write_task_records(
+        &self,
+    ) -> Result<Vec<crate::task_records::WriteTaskRecord>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT attempt_id, task_id, attempt_seq, project_id, project_name,
+                        chat_id, requirement_id, requirement_title, bot_id, bot_name,
+                        provider, step_id, step_label, rw_mode, phase,
+                        lease_id, work_dir, write_dirs_json, request_id, pid,
+                        process_started_at, last_evidence, terminal_recorded_at, started_at, updated_at
+                 FROM write_task_records
+                 WHERE terminal_recorded_at IS NULL
+                   AND phase IN ('prepared', 'dispatching', 'running', 'unknown')
+                 ORDER BY started_at ASC, attempt_id ASC",
+            )
+            .map_err(|e| format!("prepare list_unfinished_write_task_records: {e}"))?;
+        let rows = stmt
+            .query_map([], Self::map_write_task_row)
+            .map_err(|e| format!("query list_unfinished_write_task_records: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("row list_unfinished_write_task_records: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_write_task_records(
+        &self,
+        include_recent_terminal: bool,
+        limit: usize,
+    ) -> Result<Vec<crate::task_records::WriteTaskRecord>, String> {
+        let cap = limit.clamp(1, 200) as i64;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let sql = if include_recent_terminal {
+            "SELECT attempt_id, task_id, attempt_seq, project_id, project_name,
+                    chat_id, requirement_id, requirement_title, bot_id, bot_name,
+                    provider, step_id, step_label, rw_mode, phase,
+                    lease_id, work_dir, write_dirs_json, request_id, pid,
+                    process_started_at, last_evidence, terminal_recorded_at, started_at, updated_at
+             FROM write_task_records
+             ORDER BY CASE WHEN terminal_recorded_at IS NULL THEN 0 ELSE 1 END ASC,
+                      updated_at DESC, attempt_id DESC
+             LIMIT ?1"
+        } else {
+            "SELECT attempt_id, task_id, attempt_seq, project_id, project_name,
+                    chat_id, requirement_id, requirement_title, bot_id, bot_name,
+                    provider, step_id, step_label, rw_mode, phase,
+                    lease_id, work_dir, write_dirs_json, request_id, pid,
+                    process_started_at, last_evidence, terminal_recorded_at, started_at, updated_at
+             FROM write_task_records
+             WHERE terminal_recorded_at IS NULL
+               AND phase IN ('prepared', 'dispatching', 'running', 'unknown')
+             ORDER BY updated_at DESC, attempt_id DESC
+             LIMIT ?1"
+        };
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|e| format!("prepare list_write_task_records: {e}"))?;
+        let rows = stmt
+            .query_map(params![cap], Self::map_write_task_row)
+            .map_err(|e| format!("query list_write_task_records: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("row list_write_task_records: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn transition_write_task_to_dispatching(
+        &self,
+        attempt_id: &str,
+        lease_id: &str,
+        request_id: &str,
+        updated_at: &str,
+    ) -> Result<crate::task_records::WriteTaskRecord, String> {
+        {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| "sqlite mutex poisoned".to_string())?;
+            let changed = conn
+                .execute(
+                    "UPDATE write_task_records
+                     SET phase = 'dispatching',
+                         lease_id = ?2,
+                         request_id = ?3,
+                         last_evidence = 'dispatching_persisted_before_send',
+                         updated_at = ?4
+                     WHERE attempt_id = ?1
+                       AND phase = 'prepared'
+                       AND terminal_recorded_at IS NULL",
+                    params![attempt_id, lease_id, request_id, updated_at],
+                )
+                .map_err(|e| format!("transition_write_task_to_dispatching: {e}"))?;
+            if changed == 0 {
+                return Err(format!(
+                    "write attempt '{attempt_id}' is not in 'prepared' state or was already finalized"
+                ));
+            }
+        }
+        self.get_write_task_record(attempt_id)?
+            .ok_or_else(|| format!("write attempt '{attempt_id}' disappeared after update"))
+    }
+
+    pub fn mark_write_task_running(
+        &self,
+        attempt_id: &str,
+        pid: Option<u32>,
+        process_started_at: Option<&str>,
+        updated_at: &str,
+    ) -> Result<Option<crate::task_records::WriteTaskRecord>, String> {
+        {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| "sqlite mutex poisoned".to_string())?;
+            let pid_i64 = pid.map(i64::from);
+            conn.execute(
+                "UPDATE write_task_records
+                 SET phase = 'running',
+                     pid = COALESCE(?2, pid),
+                     process_started_at = COALESCE(?3, process_started_at),
+                     last_evidence = 'execution_in_flight',
+                     updated_at = ?4
+                 WHERE attempt_id = ?1
+                   AND phase IN ('dispatching', 'running')
+                   AND terminal_recorded_at IS NULL",
+                params![attempt_id, pid_i64, process_started_at, updated_at],
+            )
+            .map_err(|e| format!("mark_write_task_running: {e}"))?;
+        }
+        self.get_write_task_record(attempt_id)
+    }
+
+    pub fn update_write_task_phase_on_startup(
+        &self,
+        attempt_id: &str,
+        new_phase: &str,
+        lease_id: Option<&str>,
+        evidence: &str,
+        terminal_recorded_at: Option<&str>,
+        updated_at: &str,
+    ) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
+        conn.execute(
+            "UPDATE write_task_records
+             SET phase = ?2,
+                 lease_id = COALESCE(?3, lease_id),
+                 last_evidence = ?4,
+                 terminal_recorded_at = COALESCE(?5, terminal_recorded_at),
+                 updated_at = ?6
+             WHERE attempt_id = ?1
+               AND terminal_recorded_at IS NULL",
+            params![
+                attempt_id,
+                new_phase,
+                lease_id,
+                evidence,
+                terminal_recorded_at,
+                updated_at
+            ],
+        )
+        .map_err(|e| format!("update_write_task_phase_on_startup: {e}"))?;
+        Ok(())
+    }
+
+    pub fn finalize_or_mark_unknown_write_attempt(
+        &self,
+        attempt_id: &str,
+        outcome_phase: &str,
+        evidence: &str,
+        allow_from_unknown: bool,
+        updated_at: &str,
+    ) -> Result<(bool, crate::task_records::WriteTaskRecord), String> {
+        let existing = self
+            .get_write_task_record(attempt_id)?
+            .ok_or_else(|| format!("write attempt '{attempt_id}' not found"))?;
+        if existing.terminal_recorded_at.is_some() {
+            return Ok((false, existing));
+        }
+        if existing.phase == "unknown" && !allow_from_unknown && outcome_phase != "unknown" {
+            // Once an attempt entered UNKNOWN (unverified), only explicit verification/resolution can record terminal state!
+            return Ok((false, existing));
+        }
+        let is_terminal = matches!(
+            outcome_phase,
+            "completed" | "failed" | "cancelled" | "aborted_pre_dispatch"
+        );
+        let term_ts: Option<&str> = if is_terminal { Some(updated_at) } else { None };
+        {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| "sqlite mutex poisoned".to_string())?;
+            let changed = conn
+                .execute(
+                    "UPDATE write_task_records
+                     SET phase = ?2,
+                         last_evidence = ?3,
+                         terminal_recorded_at = ?4,
+                         updated_at = ?5
+                     WHERE attempt_id = ?1
+                       AND terminal_recorded_at IS NULL",
+                    params![attempt_id, outcome_phase, evidence, term_ts, updated_at],
+                )
+                .map_err(|e| format!("finalize_or_mark_unknown_write_attempt: {e}"))?;
+            if changed == 0 {
+                let reloaded = self
+                    .get_write_task_record(attempt_id)?
+                    .unwrap_or(existing);
+                return Ok((false, reloaded));
+            }
+        }
+        let updated = self
+            .get_write_task_record(attempt_id)?
+            .ok_or_else(|| format!("write attempt '{attempt_id}' missing after finalize"))?;
+        Ok((true, updated))
     }
 }
 

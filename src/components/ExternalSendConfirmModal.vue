@@ -67,9 +67,11 @@ async function handleConfirm(): Promise<void> {
       <div class="mf-modal-header">
         <h3>
           {{
-            pending.crossBotQuote && pending.firstTimeBots.length === 0
-              ? t("extConfirm.quoteTitle")
-              : t("extConfirm.defaultTitle")
+            pending.requiresWriteConfirm
+              ? t("extConfirm.writeConfirmTitle")
+              : pending.crossBotQuote && pending.firstTimeBots.length === 0
+                ? t("extConfirm.quoteTitle")
+                : t("extConfirm.defaultTitle")
           }}
         </h3>
         <button type="button" class="mf-icon-btn" @click="store.cancelPendingExternalSend()">
@@ -78,6 +80,22 @@ async function handleConfirm(): Promise<void> {
       </div>
 
       <div class="mf-modal-body">
+        <div
+          v-if="pending.requiresWriteConfirm"
+          class="mf-danger-confirm-box"
+          data-testid="ext-confirm-write-scope-box"
+        >
+          <strong>{{ t("extConfirm.writeConfirmAlertTitle") }}</strong>
+          <div style="margin-top: 4px">{{ t("extConfirm.writeConfirmAlertDesc") }}</div>
+          <div
+            v-if="pending.writeDirs && pending.writeDirs.length > 0"
+            class="mf-task-dir-chips"
+            style="margin-top: 6px"
+          >
+            <code v-for="dir in pending.writeDirs" :key="dir" class="mf-task-dir-chip">{{ dir }}</code>
+          </div>
+        </div>
+
         <div v-if="pending.customAction" class="mf-danger-confirm-box">
           <strong>{{ pending.customAction.title }}:</strong>
           <div style="margin-top: 4px">{{ pending.customAction.summaryText }}</div>
@@ -165,7 +183,13 @@ async function handleConfirm(): Promise<void> {
 
         <label v-if="pending.firstTimeBots.length > 0" class="mf-checkbox-line">
           <input v-model="rememberBots" type="checkbox" />
-          <span>{{ t("extConfirm.rememberBots") }}</span>
+          <span>
+            {{
+              pending.requiresWriteConfirm || pending.crossBotQuote
+                ? t("extConfirm.rememberBasicOnlyNote")
+                : t("extConfirm.rememberBots")
+            }}
+          </span>
         </label>
       </div>
 

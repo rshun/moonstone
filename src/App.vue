@@ -8,6 +8,7 @@ import ChatHeader from "@/components/ChatHeader.vue";
 import MessageList from "@/components/MessageList.vue";
 import Composer from "@/components/Composer.vue";
 import SearchDrawer from "@/components/SearchDrawer.vue";
+import TaskDrawer from "@/components/TaskDrawer.vue";
 import GroupSettingsModal from "@/components/GroupSettingsModal.vue";
 import ProjectModal from "@/components/ProjectModal.vue";
 import ImportProjectsModal from "@/components/ImportProjectsModal.vue";
@@ -113,6 +114,30 @@ function startSidebarResize(ev: MouseEvent): void {
 }
 
 const searchOpen = ref(false);
+
+function handleToggleSearchDrawer(): void {
+  const next = !searchOpen.value;
+  searchOpen.value = next;
+  if (next && store.taskDrawerOpen) {
+    store.closeTaskDrawer();
+  }
+}
+
+function handleToggleTaskDrawer(): void {
+  if (!store.taskDrawerOpen && searchOpen.value) {
+    searchOpen.value = false;
+  }
+  store.toggleTaskDrawer();
+}
+
+watch(
+  () => store.taskDrawerOpen,
+  (isOpen) => {
+    if (isOpen && searchOpen.value) {
+      searchOpen.value = false;
+    }
+  },
+);
 const groupModalOpen = ref(false);
 const editingGroup = ref<DefaultGroupConfig | null>(null);
 
@@ -300,10 +325,37 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <div
+        v-if="store.unverifiedWriteRecords.length > 0"
+        class="mf-unverified-write-banner"
+        role="alert"
+        data-testid="unverified-write-alert-banner"
+      >
+        <div class="mf-unverified-write-banner-main">
+          <span class="mf-unverified-write-badge">{{ t("tasks.bannerBadge") }}</span>
+          <span>
+            {{
+              t("tasks.bannerDesc", {
+                count: store.unverifiedWriteRecords.length,
+              })
+            }}
+          </span>
+        </div>
+        <button
+          type="button"
+          class="mf-mini-btn primary"
+          data-testid="unverified-write-banner-btn"
+          @click="store.openTaskDrawer()"
+        >
+          {{ t("tasks.bannerReviewBtn") }}
+        </button>
+      </div>
+
       <ChatHeader
         :sidebar-collapsed="sidebarCollapsed"
         @toggle-sidebar="toggleSidebar"
-        @toggle-search="searchOpen = !searchOpen"
+        @toggle-search="handleToggleSearchDrawer"
+        @toggle-tasks="handleToggleTaskDrawer"
         @open-project-modal="openProjectModal"
         @open-quick-switch="quickSwitchOpen = true"
       />
@@ -317,6 +369,7 @@ onBeforeUnmount(() => {
           <Composer />
         </div>
         <SearchDrawer :open="searchOpen" @close="searchOpen = false" />
+        <TaskDrawer :open="store.taskDrawerOpen" @close="store.closeTaskDrawer()" />
       </div>
     </main>
 

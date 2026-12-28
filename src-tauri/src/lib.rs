@@ -31,6 +31,7 @@ mod secrets;
 mod single_instance;
 mod storage;
 mod sync;
+mod task_records;
 mod updater;
 mod usage_ledger;
 
@@ -69,8 +70,10 @@ pub struct ProjectWriteLock {
     pub conflict_path: Option<String>,
 }
 
+pub(crate) const RECOVERY_LEASE_PREFIX: &str = "recovery_lease_";
+
 #[derive(Debug, Clone)]
-enum PhysicalWriteScope {
+pub(crate) enum PhysicalWriteScope {
     Resolved {
         normalized_components: Vec<String>,
         display_path: String,
@@ -85,10 +88,10 @@ enum PhysicalWriteScope {
 }
 
 #[derive(Debug, Clone)]
-struct ProjectLockEntry {
-    lock: ProjectWriteLock,
-    leases: BTreeSet<String>,
-    scopes: Vec<PhysicalWriteScope>,
+pub(crate) struct ProjectLockEntry {
+    pub(crate) lock: ProjectWriteLock,
+    pub(crate) leases: BTreeSet<String>,
+    pub(crate) scopes: Vec<PhysicalWriteScope>,
 }
 
 fn strip_verbatim_prefix_for_lock(path: PathBuf) -> PathBuf {
@@ -126,7 +129,7 @@ fn normalize_path_components(path: &Path) -> Vec<String> {
         .collect()
 }
 
-fn resolve_physical_write_scope(raw: &str) -> PhysicalWriteScope {
+pub(crate) fn resolve_physical_write_scope(raw: &str) -> PhysicalWriteScope {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return PhysicalWriteScope::Unverifiable {
@@ -645,7 +648,7 @@ fn set_bot_cursor(state: State<AppState>, bot_id: String, last_seq_id: i64) -> R
     state.active_store()?.set_cursor(&bot_id, last_seq_id)
 }
 
-fn acquire_lock_in_registry(
+pub(crate) fn acquire_lock_in_registry(
     locks: &mut HashMap<String, ProjectLockEntry>,
     project_id: String,
     project_name: Option<String>,
@@ -664,15 +667,27 @@ fn acquire_lock_in_registry(
         .map(|p| resolve_physical_write_scope(p))
         .collect();
 
-    // P-16 / R-34: Check physical directory overlap across ALL other locked projects first.
-    // Force takeover is strictly intra-project and must NEVER usurp another project's physical lock.
+    // P-16 / R-34 / TASK-03: Check physical directory overlap across ALL other locked projects first.
+    // Force takeover is strictly intra-project and must NEVER usurp another project's physical lock or an unverified recovery lock.
     if !incoming_scopes.is_empty() {
         for (other_pid, other_entry) in locks.iter() {
             if other_pid == &project_id {
                 continue;
             }
+            let other_is_recovery = other_entry
+                .leases
+                .iter()
+                .any(|l| l.starts_with(RECOVERY_LEASE_PREFIX));
             if other_entry.scopes.is_empty() {
-                // If an active foreign project lock has unknown physical scope, fail-closed only if unverifiable
+                // If an active foreign project lock has unknown physical scope, fail-closed if recovery or unverifiable
+                if other_is_recovery {
+                    let mut holder = other_entry.lock.clone();
+                    holder.conflict_kind = Some("unverified_write_recovery".to_owned());
+                    return LockAcquireResult {
+                        acquired: false,
+                        holder: Some(holder),
+                    };
+                }
                 for sc in &incoming_scopes {
                     if let PhysicalWriteScope::Unverifiable { raw_path } = sc {
                         let mut holder = other_entry.lock.clone();
@@ -690,7 +705,11 @@ fn acquire_lock_in_registry(
                 for sc_other in &other_entry.scopes {
                     if let Some((kind, overlap_path)) = physical_scopes_overlap(sc_in, sc_other) {
                         let mut holder = other_entry.lock.clone();
-                        holder.conflict_kind = Some(kind.to_owned());
+                        holder.conflict_kind = Some(if other_is_recovery {
+                            "unverified_write_recovery".to_owned()
+                        } else {
+                            kind.to_owned()
+                        });
                         holder.conflict_path = Some(overlap_path);
                         return LockAcquireResult {
                             acquired: false,
@@ -703,6 +722,20 @@ fn acquire_lock_in_registry(
     }
 
     if let Some(existing) = locks.get(&project_id) {
+        // TASK-03 / P-05 / R-10 / R-20: Unverified write recovery protection blocks ALL writes in the same project
+        // (including same-topic re-entrant writes and intra-project `force` takeovers) until verified!
+        if existing
+            .leases
+            .iter()
+            .any(|l| l.starts_with(RECOVERY_LEASE_PREFIX))
+        {
+            let mut holder = existing.lock.clone();
+            holder.conflict_kind = Some("unverified_write_recovery".to_owned());
+            return LockAcquireResult {
+                acquired: false,
+                holder: Some(holder),
+            };
+        }
         if existing.lock.requirement_id != requirement_id && !force {
             let mut holder = existing.lock.clone();
             holder.conflict_kind = Some("same_project".to_owned());
@@ -770,6 +803,32 @@ fn acquire_lock_in_registry(
     }
 }
 
+pub(crate) fn release_lease_by_id_in_registry(
+    locks: &mut HashMap<String, ProjectLockEntry>,
+    project_id: &str,
+    lease_id: &str,
+) -> bool {
+    let clean = lease_id.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let Some(existing) = locks.get_mut(project_id) else {
+        return false;
+    };
+    let removed = existing.leases.remove(clean);
+    if !removed {
+        return false;
+    }
+    if existing.leases.is_empty() {
+        locks.remove(project_id);
+    } else if existing.lock.lease_id == clean {
+        if let Some(remaining) = existing.leases.iter().next_back() {
+            existing.lock.lease_id = remaining.clone();
+        }
+    }
+    true
+}
+
 fn release_lock_in_registry(
     locks: &mut HashMap<String, ProjectLockEntry>,
     project_id: &str,
@@ -783,6 +842,11 @@ fn release_lock_in_registry(
     let Some(existing) = locks.get_mut(project_id) else {
         return;
     };
+    // Never allow generic wildcard/unscoped release to drop an unverified write recovery lease!
+    let has_recovery_lease = existing
+        .leases
+        .iter()
+        .any(|l| l.starts_with(RECOVERY_LEASE_PREFIX));
     if existing.lock.requirement_id != requirement_id {
         return;
     }
@@ -795,7 +859,7 @@ fn release_lock_in_registry(
                 existing.lock.lease_id = remaining.clone();
             }
         }
-    } else {
+    } else if !has_recovery_lease {
         locks.remove(project_id);
     }
 }
@@ -1168,10 +1232,16 @@ pub fn run() {
                     .kind(MessageDialogKind::Warning)
                     .blocking_show();
             }
+            let mut initial_locks: HashMap<String, ProjectLockEntry> = HashMap::new();
+            if let Err(err) =
+                task_records::reconcile_unfinished_writes_on_startup(&store, &mut initial_locks)
+            {
+                eprintln!("moonstone startup write-task recovery warning: {err}");
+            }
             app.manage(AppState {
                 primary_store: Arc::new(store),
                 active_copy: Mutex::new(None),
-                locks: Mutex::new(HashMap::new()),
+                locks: Mutex::new(initial_locks),
                 cache_dir,
                 data_dir,
                 close_to_tray: AtomicBool::new(false),
@@ -1256,6 +1326,13 @@ pub fn run() {
             api_chat::probe_local_model_services,
             doc_extract::extract_local_document,
             doc_extract::extract_document_bytes,
+            task_records::prepare_write_task_attempt,
+            task_records::begin_write_task_dispatch,
+            task_records::mark_write_task_running,
+            task_records::finalize_write_task_attempt,
+            task_records::inspect_unverified_write_attempt,
+            task_records::resolve_unverified_write_attempt,
+            task_records::list_write_task_records,
             fonts::list_system_fonts,
             sync::detect_cloud_sync_dirs,
             sync::get_local_device_info,

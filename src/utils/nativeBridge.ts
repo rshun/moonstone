@@ -20,8 +20,10 @@ import type {
   ChatOutlineNode,
   ExportSnapshotManifest,
   ExtractedDocumentResult,
+  FinalizeWriteAttemptOutcome,
   LogicalStorageBreakdown,
   MessageCursor,
+  PrepareWriteTaskInput,
   RestoredCopySummary,
   StorageFootprintSummary,
   SyncOpRecord,
@@ -43,8 +45,12 @@ import type {
   SkillSummary,
   SystemFontInfo,
   SyncPullResult,
+  UnverifiedWriteInspection,
+  UnverifiedWriteResolution,
   UsageLedgerSummary,
   WindowZoomMetrics,
+  WriteTaskPhase,
+  WriteTaskRecord,
 } from "@/types/workbench";
 import {
   buildOutlineFromStoredDtos,
@@ -69,6 +75,7 @@ import {
   type StoredMessageDTO,
 } from "../services/messageHistory.ts";
 import { detectPhysicalWritePathsOverlap } from "../services/channelPermissions.ts";
+import { sanitizePrepareWriteTaskInput } from "../services/taskRecovery.ts";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -1049,6 +1056,16 @@ export async function setBotCursor(botId: string, lastSeqId: number): Promise<vo
   }
 }
 
+const RECOVERY_LEASE_PREFIX = "recovery_lease_";
+
+function browserEntryHasRecoveryLease(entry: BrowserLockEntry | undefined): boolean {
+  if (!entry) return false;
+  for (const lease of entry.leases) {
+    if (lease.startsWith(RECOVERY_LEASE_PREFIX)) return true;
+  }
+  return false;
+}
+
 export async function acquireProjectWriteLock(
   projectId: string,
   requirementId: string,
@@ -1084,11 +1101,14 @@ export async function acquireProjectWriteLock(
         aliasMap: browserPathAliasMapForTests,
       });
       if (overlap.overlaps) {
+        const isRecovery = browserEntryHasRecoveryLease(otherEntry);
         return {
           acquired: false,
           holder: {
             ...otherEntry.lock,
-            conflict_kind: overlap.kind || "overlapping_physical_scope",
+            conflict_kind: isRecovery
+              ? "unverified_write_recovery"
+              : overlap.kind || "overlapping_physical_scope",
             conflict_path: overlap.path,
           },
         };
@@ -1097,6 +1117,16 @@ export async function acquireProjectWriteLock(
   }
 
   const existing = browserLocks.get(projectId);
+  // P-05 / R-10 / R-33: Unverified recovery lock blocks ALL writes (including same-topic and force takeover)
+  if (browserEntryHasRecoveryLease(existing) && existing) {
+    return {
+      acquired: false,
+      holder: {
+        ...existing.lock,
+        conflict_kind: "unverified_write_recovery",
+      },
+    };
+  }
   if (existing && existing.lock.requirement_id !== requirementId && !force) {
     return {
       acquired: false,
@@ -1144,16 +1174,31 @@ export async function releaseProjectWriteLock(
     });
     return;
   }
+  const existing = browserLocks.get(projectId);
+  if (!existing) return;
   if (requirementId === "*") {
-    browserLocks.delete(projectId);
+    // Preserve any unverified recovery protection leases across wildcard topic/project release
+    for (const l of Array.from(existing.leases)) {
+      if (!l.startsWith(RECOVERY_LEASE_PREFIX)) {
+        existing.leases.delete(l);
+      }
+    }
+    if (existing.leases.size === 0) {
+      browserLocks.delete(projectId);
+    } else {
+      const remaining = Array.from(existing.leases);
+      existing.lock = { ...existing.lock, lease_id: remaining[remaining.length - 1] };
+    }
     return;
   }
-  const existing = browserLocks.get(projectId);
-  if (!existing || existing.lock.requirement_id !== requirementId) {
+  if (existing.lock.requirement_id !== requirementId) {
     return;
   }
   const cleanLease = leaseId?.trim();
   if (cleanLease) {
+    if (cleanLease.startsWith(RECOVERY_LEASE_PREFIX)) {
+      return;
+    }
     existing.leases.delete(cleanLease);
     if (existing.leases.size === 0) {
       browserLocks.delete(projectId);
@@ -1162,7 +1207,14 @@ export async function releaseProjectWriteLock(
       existing.lock = { ...existing.lock, lease_id: remaining[remaining.length - 1] };
     }
   } else {
-    browserLocks.delete(projectId);
+    for (const l of Array.from(existing.leases)) {
+      if (!l.startsWith(RECOVERY_LEASE_PREFIX)) {
+        existing.leases.delete(l);
+      }
+    }
+    if (existing.leases.size === 0) {
+      browserLocks.delete(projectId);
+    }
   }
 }
 
@@ -1445,7 +1497,7 @@ export async function listSystemFontsNative(refresh = false): Promise<SystemFont
   return [];
 }
 
-export async function getAppVersionNative(fallback = "1.3.4"): Promise<string> {
+export async function getAppVersionNative(fallback = "1.4.0"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -1457,7 +1509,7 @@ export async function getAppVersionNative(fallback = "1.3.4"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "1.3.4"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "1.4.0"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }
@@ -1806,6 +1858,8 @@ function resetMemoryBackupStoreForTests(): void {
   memoryBackupFaultsForTests = null;
   mockSyncPullHandlerForTests = null;
   mockSyncWritesForTests = null;
+  memoryWriteTaskRecords.clear();
+  writeTaskPersistFaultForTests = null;
 }
 
 export function setMemoryBackupFaultsForTests(
@@ -3125,4 +3179,406 @@ export async function extractDocumentFromFileNative(
     parseDurationMs: 0,
     errorDetail: "Native desktop runtime required for PDF/DOCX extraction",
   };
+}
+
+// ============================================================================
+// TASK-03: Pre-Write Minimal Execution Record Persistence & Restart Recovery
+// ============================================================================
+
+const memoryWriteTaskRecords = new Map<string, WriteTaskRecord>();
+let writeTaskPersistFaultForTests: "prepare" | "dispatch" | null = null;
+
+export function setWriteTaskPersistFaultForTests(
+  fault: "prepare" | "dispatch" | null,
+): void {
+  writeTaskPersistFaultForTests = fault;
+}
+
+function insertBrowserRecoveryLock(rec: WriteTaskRecord): void {
+  const recoveryLease = `${RECOVERY_LEASE_PREFIX}${rec.attemptId}`;
+  const effectivePaths =
+    rec.writeDirs.length > 0 ? [...rec.writeDirs] : rec.workDir ? [rec.workDir] : [];
+  const existing = browserLocks.get(rec.projectId);
+  if (existing) {
+    existing.leases.add(recoveryLease);
+    const mergedPaths = Array.from(
+      new Set([...(existing.lock.write_paths || []), ...effectivePaths]),
+    );
+    existing.lock = {
+      ...existing.lock,
+      lease_id: recoveryLease,
+      write_paths: mergedPaths,
+      conflict_kind: "unverified_write_recovery",
+    };
+    return;
+  }
+  browserLocks.set(rec.projectId, {
+    lock: {
+      project_id: rec.projectId,
+      ...(rec.projectName ? { project_name: rec.projectName } : {}),
+      requirement_id: rec.requirementId,
+      requirement_title: rec.requirementTitle,
+      acquired_at: rec.startedAt,
+      lease_id: recoveryLease,
+      write_paths: effectivePaths,
+      conflict_kind: "unverified_write_recovery",
+    },
+    leases: new Set([recoveryLease]),
+  });
+}
+
+function releaseSpecificBrowserLease(projectId: string, leaseId: string): void {
+  if (!projectId || !leaseId) return;
+  const existing = browserLocks.get(projectId);
+  if (!existing) return;
+  existing.leases.delete(leaseId);
+  if (existing.leases.size === 0) {
+    browserLocks.delete(projectId);
+    return;
+  }
+  if (existing.lock.lease_id === leaseId) {
+    const remaining = Array.from(existing.leases);
+    existing.lock = {
+      ...existing.lock,
+      lease_id: remaining[remaining.length - 1],
+      conflict_kind: browserEntryHasRecoveryLease(existing)
+        ? "unverified_write_recovery"
+        : undefined,
+    };
+  }
+}
+
+/**
+ * Simulates process termination + fresh startup recovery in Node unit tests
+ * (mirrors `task_records::reconcile_unfinished_writes_on_startup` in Rust).
+ */
+export function simulateAppRestartForWriteTasksInTests(): WriteTaskRecord[] {
+  browserLocks.clear();
+  const now = new Date().toISOString();
+  const protectedRecords: WriteTaskRecord[] = [];
+
+  for (const [attemptId, rec] of memoryWriteTaskRecords.entries()) {
+    if (
+      rec.phase === "completed" ||
+      rec.phase === "failed" ||
+      rec.phase === "cancelled" ||
+      rec.phase === "aborted_pre_dispatch"
+    ) {
+      continue;
+    }
+    if (rec.phase === "prepared") {
+      memoryWriteTaskRecords.set(attemptId, {
+        ...rec,
+        phase: "aborted_pre_dispatch",
+        leaseId: "",
+        lastEvidence: "aborted_before_dispatch_on_restart",
+        terminalRecordedAt: now,
+        updatedAt: now,
+      });
+      continue;
+    }
+    const recoveryLease = `${RECOVERY_LEASE_PREFIX}${rec.attemptId}`;
+    const evidence =
+      rec.phase === "unknown" && rec.lastEvidence
+        ? rec.lastEvidence
+        : `unverified_after_restart_from_${rec.phase}`;
+    const updated: WriteTaskRecord = {
+      ...rec,
+      phase: "unknown",
+      leaseId: recoveryLease,
+      lastEvidence: evidence,
+      updatedAt: now,
+    };
+    memoryWriteTaskRecords.set(attemptId, updated);
+    insertBrowserRecoveryLock(updated);
+    protectedRecords.push({ ...updated, writeDirs: [...updated.writeDirs] });
+  }
+
+  return protectedRecords;
+}
+
+export async function prepareWriteTaskAttemptNative(
+  rawInput: PrepareWriteTaskInput,
+): Promise<WriteTaskRecord> {
+  const input = sanitizePrepareWriteTaskInput(rawInput);
+  if (isTauriRuntime()) {
+    return tauriInvoke<WriteTaskRecord>("prepare_write_task_attempt", { input });
+  }
+  if (memoryActiveCopyId !== null) {
+    throw new Error("Write execution is disabled while viewing an isolated backup copy");
+  }
+  if (writeTaskPersistFaultForTests === "prepare") {
+    throw new Error("Simulated write task SQLite persistence failure during prepare");
+  }
+  if (memoryWriteTaskRecords.has(input.attemptId)) {
+    throw new Error(`Duplicate write task attemptId '${input.attemptId}'`);
+  }
+  const now = new Date().toISOString();
+  const record: WriteTaskRecord = {
+    attemptId: input.attemptId,
+    taskId: input.taskId,
+    attemptSeq: input.attemptSeq ?? 1,
+    projectId: input.projectId,
+    projectName: input.projectName || "",
+    chatId: input.chatId,
+    requirementId: input.requirementId,
+    requirementTitle: input.requirementTitle || "",
+    botId: input.botId,
+    botName: input.botName || "",
+    provider: input.provider || "",
+    stepId: input.stepId || "chat_write",
+    stepLabel: input.stepLabel || "",
+    rwMode: "write",
+    phase: "prepared",
+    leaseId: "",
+    workDir: input.workDir,
+    writeDirs: [...input.writeDirs],
+    requestId: "",
+    pid: null,
+    processStartedAt: null,
+    lastEvidence: "prepared_awaiting_dispatch",
+    terminalRecordedAt: null,
+    startedAt: now,
+    updatedAt: now,
+  };
+  memoryWriteTaskRecords.set(record.attemptId, record);
+  return { ...record, writeDirs: [...record.writeDirs] };
+}
+
+export async function beginWriteTaskDispatchNative(
+  attemptId: string,
+  leaseId: string,
+  requestId: string,
+): Promise<WriteTaskRecord> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<WriteTaskRecord>("begin_write_task_dispatch", {
+      attemptId,
+      leaseId,
+      requestId,
+    });
+  }
+  if (memoryActiveCopyId !== null) {
+    throw new Error("Write execution is disabled while viewing an isolated backup copy");
+  }
+  if (writeTaskPersistFaultForTests === "dispatch") {
+    throw new Error("Simulated write task SQLite persistence failure before dispatch");
+  }
+  const existing = memoryWriteTaskRecords.get(attemptId.trim());
+  if (!existing) {
+    throw new Error(`Write task attempt '${attemptId}' not found`);
+  }
+  if (existing.phase !== "prepared" || existing.terminalRecordedAt !== null) {
+    throw new Error(
+      `Write task attempt '${attemptId}' cannot transition to dispatching from '${existing.phase}'`,
+    );
+  }
+  const updated: WriteTaskRecord = {
+    ...existing,
+    phase: "dispatching",
+    leaseId: leaseId.trim(),
+    requestId: requestId.trim(),
+    lastEvidence: "dispatch_persisted_before_send",
+    updatedAt: new Date().toISOString(),
+  };
+  memoryWriteTaskRecords.set(updated.attemptId, updated);
+  return { ...updated, writeDirs: [...updated.writeDirs] };
+}
+
+export async function markWriteTaskRunningNative(
+  attemptId: string,
+  pid?: number | null,
+  processStartedAt?: string | null,
+): Promise<WriteTaskRecord | null> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<WriteTaskRecord | null>("mark_write_task_running", {
+      attemptId,
+      pid: typeof pid === "number" && pid > 0 ? pid : null,
+      processStartedAt: processStartedAt || null,
+    });
+  }
+  if (memoryActiveCopyId !== null) return null;
+  const existing = memoryWriteTaskRecords.get(attemptId.trim());
+  if (!existing) return null;
+  if (existing.phase !== "dispatching" && existing.phase !== "running") {
+    return null;
+  }
+  const updated: WriteTaskRecord = {
+    ...existing,
+    phase: "running",
+    pid: typeof pid === "number" && pid > 0 ? pid : existing.pid,
+    processStartedAt: processStartedAt || existing.processStartedAt,
+    lastEvidence: "running_stream_active",
+    updatedAt: new Date().toISOString(),
+  };
+  memoryWriteTaskRecords.set(updated.attemptId, updated);
+  return { ...updated, writeDirs: [...updated.writeDirs] };
+}
+
+export async function finalizeWriteTaskAttemptNative(
+  attemptId: string,
+  outcomePhase: Extract<WriteTaskPhase, "completed" | "failed" | "cancelled" | "unknown">,
+  evidence = "",
+): Promise<FinalizeWriteAttemptOutcome> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<FinalizeWriteAttemptOutcome>("finalize_write_task_attempt", {
+      attemptId,
+      outcomePhase,
+      evidence: evidence || null,
+    });
+  }
+  if (memoryActiveCopyId !== null) {
+    throw new Error("Write execution is disabled while viewing an isolated backup copy");
+  }
+  const existing = memoryWriteTaskRecords.get(attemptId.trim());
+  if (!existing) {
+    throw new Error(`Write task attempt '${attemptId}' not found`);
+  }
+  if (
+    existing.terminalRecordedAt !== null ||
+    existing.phase === "completed" ||
+    existing.phase === "failed" ||
+    existing.phase === "cancelled" ||
+    existing.phase === "aborted_pre_dispatch" ||
+    (existing.phase === "unknown" && outcomePhase !== "unknown")
+  ) {
+    return {
+      applied: false,
+      record: { ...existing, writeDirs: [...existing.writeDirs] },
+    };
+  }
+  const now = new Date().toISOString();
+  if (outcomePhase === "unknown") {
+    const recLease = `${RECOVERY_LEASE_PREFIX}${existing.attemptId}`;
+    if (existing.leaseId && existing.leaseId !== recLease) {
+      releaseSpecificBrowserLease(existing.projectId, existing.leaseId);
+    }
+    const updated: WriteTaskRecord = {
+      ...existing,
+      phase: "unknown",
+      leaseId: recLease,
+      lastEvidence: evidence || existing.lastEvidence || "unknown_write_outcome",
+      updatedAt: now,
+    };
+    memoryWriteTaskRecords.set(updated.attemptId, updated);
+    insertBrowserRecoveryLock(updated);
+    return {
+      applied: true,
+      record: { ...updated, writeDirs: [...updated.writeDirs] },
+    };
+  }
+
+  const updated: WriteTaskRecord = {
+    ...existing,
+    phase: outcomePhase,
+    lastEvidence: evidence || outcomePhase,
+    terminalRecordedAt: now,
+    updatedAt: now,
+  };
+  memoryWriteTaskRecords.set(updated.attemptId, updated);
+  if (existing.leaseId) {
+    releaseSpecificBrowserLease(existing.projectId, existing.leaseId);
+  }
+  releaseSpecificBrowserLease(existing.projectId, `${RECOVERY_LEASE_PREFIX}${existing.attemptId}`);
+  return {
+    applied: true,
+    record: { ...updated, writeDirs: [...updated.writeDirs] },
+  };
+}
+
+export async function inspectUnverifiedWriteAttemptNative(
+  attemptId: string,
+): Promise<UnverifiedWriteInspection> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<UnverifiedWriteInspection>("inspect_unverified_write_attempt", {
+      attemptId,
+    });
+  }
+  const existing = memoryWriteTaskRecords.get(attemptId.trim());
+  if (!existing) {
+    throw new Error(`Write task attempt '${attemptId}' not found`);
+  }
+  return {
+    attemptId: existing.attemptId,
+    phase: existing.phase,
+    pidStatus: existing.pid ? "pid_not_running" : "not_recorded",
+    workDirExists: Boolean(existing.workDir),
+    gitBranch: null,
+    gitChangedFiles: [],
+    gitFilteredSensitiveCount: 0,
+    inspectedAt: new Date().toISOString(),
+  };
+}
+
+export async function resolveUnverifiedWriteAttemptNative(
+  attemptId: string,
+  resolution: UnverifiedWriteResolution,
+  note = "",
+): Promise<FinalizeWriteAttemptOutcome> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<FinalizeWriteAttemptOutcome>("resolve_unverified_write_attempt", {
+      attemptId,
+      resolution,
+      note: note || null,
+    });
+  }
+  if (memoryActiveCopyId !== null) {
+    throw new Error("Write execution is disabled while viewing an isolated backup copy");
+  }
+  const existing = memoryWriteTaskRecords.get(attemptId.trim());
+  if (!existing) {
+    throw new Error(`Write task attempt '${attemptId}' not found`);
+  }
+  if (existing.terminalRecordedAt !== null || existing.phase !== "unknown") {
+    return {
+      applied: false,
+      record: { ...existing, writeDirs: [...existing.writeDirs] },
+    };
+  }
+  const targetPhase: WriteTaskPhase =
+    resolution === "mark_failed_and_unlock" ? "failed" : "cancelled";
+  const now = new Date().toISOString();
+  const cleanNote = note.trim();
+  const updated: WriteTaskRecord = {
+    ...existing,
+    phase: targetPhase,
+    lastEvidence: cleanNote
+      ? `manually_verified_${targetPhase}:${cleanNote}`
+      : `manually_verified_${targetPhase}`,
+    terminalRecordedAt: now,
+    updatedAt: now,
+  };
+  memoryWriteTaskRecords.set(updated.attemptId, updated);
+  if (existing.leaseId) {
+    releaseSpecificBrowserLease(existing.projectId, existing.leaseId);
+  }
+  releaseSpecificBrowserLease(existing.projectId, `${RECOVERY_LEASE_PREFIX}${existing.attemptId}`);
+  return {
+    applied: true,
+    record: { ...updated, writeDirs: [...updated.writeDirs] },
+  };
+}
+
+export async function listWriteTaskRecordsNative(
+  includeRecentTerminal = false,
+): Promise<WriteTaskRecord[]> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<WriteTaskRecord[]>("list_write_task_records", {
+      includeRecentTerminal,
+    });
+  }
+  if (memoryActiveCopyId !== null) {
+    return [];
+  }
+  const out: WriteTaskRecord[] = [];
+  for (const rec of memoryWriteTaskRecords.values()) {
+    const unfinished =
+      rec.phase === "prepared" ||
+      rec.phase === "dispatching" ||
+      rec.phase === "running" ||
+      rec.phase === "unknown";
+    if (includeRecentTerminal || unfinished) {
+      out.push({ ...rec, writeDirs: [...rec.writeDirs] });
+    }
+  }
+  return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
