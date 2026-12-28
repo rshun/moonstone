@@ -58,6 +58,10 @@ const BUDGET_LABEL_KEYS: Record<ContextBudgetPreset, I18nKey> = {
   max: "composer.budgetMax",
 };
 
+const emit = defineEmits<{
+  (e: "open-group-modal"): void;
+}>();
+
 const store = useWorkbenchStore();
 const { t, locale } = useI18n();
 const composerWrapRef = ref<HTMLElement | null>(null);
@@ -1750,7 +1754,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Group multi-bot compare selector -->
-    <div v-if="isGroupChat && store.groupBots.length > 0" class="mf-multi-target-bar">
+    <div v-if="isGroupChat" class="mf-multi-target-bar">
       <div class="mf-multi-target-left">
         <span class="mf-multi-target-label">{{ t("composer.multiCompareLabel") }}</span>
         <div
@@ -1796,8 +1800,22 @@ onBeforeUnmount(() => {
             <span aria-hidden="true">{{ isDirectBotBuild(b) ? "✏️" : "📋" }}</span>
           </button>
         </div>
-        <button type="button" class="mf-ghost-mini-btn" @click="selectAllGroupTargets">
+        <button
+          v-if="store.groupBots.length > 0"
+          type="button"
+          class="mf-ghost-mini-btn"
+          @click="selectAllGroupTargets"
+        >
           {{ selectedGroupBotIds.length === store.groupBots.length ? t("composer.clearTargets") : t("composer.selectAll") }}
+        </button>
+        <button
+          type="button"
+          class="mf-ghost-mini-btn"
+          data-testid="composer-group-members-btn"
+          :title="t('composer.manageGroupMembersTitle')"
+          @click="emit('open-group-modal')"
+        >
+          {{ t("composer.manageGroupMembersBtn") }}
         </button>
       </div>
 

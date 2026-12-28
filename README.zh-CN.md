@@ -3,7 +3,7 @@
 [English](./README.md) | **简体中文**
 
 [![Latest Release](https://img.shields.io/github/v/release/rshun/moonstone?style=flat-square&label=下载最新版)](https://github.com/rshun/moonstone/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg?style=flat-square)](./LICENSE)
 [![Built with Tauri 2](https://img.shields.io/badge/Tauri%202-Rust%20%2B%20Vue%203-24C8DB?style=flat-square)](https://v2.tauri.app/)
 
 **Moonstone**（原名 *Mayflower*）是一款基于 **Tauri 2 + Vue 3 + Rust** 构建的轻量级、本地优先跨平台桌面工作台（支持 **Windows x64 / Arm64**、**macOS Apple Silicon** 与 **Linux x86_64 `.deb` / `.rpm`**）。它将你本机已登录的**官方 AI CLI**（`Codex`、`Antigravity`、`Grok`、`OpenCode`）、**本地模型服务**（`Ollama`、`LM Studio`）以及 **OpenAI 兼容 / DeepSeek 等云端 API** 统一纳入「群组 → 工作项目 → 话题」三级工程空间——支持多模型顺序接力讨论、交叉裁决、多版本方案采纳、结构化项目记忆、发送前上下文快照预览与严格的本地安全边界。
@@ -137,4 +137,4 @@ npm run tauri:build
 
 ## 开源许可
 
-本项目基于 [MIT License](./LICENSE) 开源。
+本项目基于 [Apache License 2.0](./LICENSE) 开源。

@@ -366,7 +366,7 @@ onBeforeUnmount(() => {
             @open-project-modal="openProjectModal()"
             @open-import-projects="openImportProjects()"
           />
-          <Composer />
+          <Composer @open-group-modal="openGroupModal(store.group)" />
         </div>
         <SearchDrawer :open="searchOpen" @close="searchOpen = false" />
         <TaskDrawer :open="store.taskDrawerOpen" @close="store.closeTaskDrawer()" />

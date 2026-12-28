@@ -542,6 +542,16 @@ function statusBadgeLabel(status: RequirementStatus): string {
         </span>
         <div class="mf-header-actions mf-group-header-actions" @click.stop>
           <button
+            v-if="!bot && grp"
+            type="button"
+            class="mf-mini-btn"
+            data-testid="sidebar-group-members-btn"
+            :title="t('sidebar.groupMembersMiniTitle')"
+            @click.stop="emit('open-group-modal', grp)"
+          >
+            {{ t("sidebar.groupMembersMini") }}
+          </button>
+          <button
             v-if="bot"
             type="button"
             class="mf-mini-btn"

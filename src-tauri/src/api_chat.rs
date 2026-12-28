@@ -414,6 +414,30 @@ fn resolve_base_and_key(
     Ok((base, key))
 }
 
+#[cfg(not(windows))]
+pub(crate) fn resolve_unix_curl_binary() -> std::path::PathBuf {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("curl");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    for fallback in [
+        "/usr/bin/curl",
+        "/opt/homebrew/bin/curl",
+        "/usr/local/bin/curl",
+        "/run/current-system/sw/bin/curl",
+    ] {
+        let path = std::path::Path::new(fallback);
+        if path.is_file() {
+            return path.to_path_buf();
+        }
+    }
+    std::path::PathBuf::from("curl")
+}
+
 pub(super) fn curl_command(url: &str, key_env: &str, stream: bool) -> Result<Command, String> {
     curl_command_with_timeout(url, key_env, stream, None)
 }
@@ -437,7 +461,7 @@ pub(super) fn curl_command_with_timeout(
         c
     };
     #[cfg(not(windows))]
-    let mut cmd = Command::new("/usr/bin/curl");
+    let mut cmd = Command::new(resolve_unix_curl_binary());
     let write_out = if stream {
         "\n__MF_HTTP_STATUS__:%{http_code}"
     } else {

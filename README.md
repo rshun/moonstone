@@ -3,7 +3,7 @@
 **English** | [简体中文](./README.zh-CN.md)
 
 [![Latest Release](https://img.shields.io/github/v/release/rshun/moonstone?style=flat-square&label=Download)](https://github.com/rshun/moonstone/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg?style=flat-square)](./LICENSE)
 [![Built with Tauri 2](https://img.shields.io/badge/Tauri%202-Rust%20%2B%20Vue%203-24C8DB?style=flat-square)](https://v2.tauri.app/)
 
 **Moonstone** (formerly *Mayflower*) is a lightweight, local-first cross-platform desktop workbench built with **Tauri 2 + Vue 3 + Rust** for **Windows (`x64` & `Arm64`)**, **macOS (`Apple Silicon`)**, and **Linux (`x86_64` `.deb` & `.rpm`)**. Instead of juggling separate terminals and browser tabs, Moonstone brings your **locally authenticated official AI CLIs** (`Codex`, `Antigravity`, `Grok`, `OpenCode`), **local model servers** (`Ollama`, `LM Studio`), and **OpenAI-compatible / DeepSeek cloud APIs** into one structured **"Group → Work Project → Topic"** workspace — featuring sequential multi-AI debate, cross-model judging, multi-version reply adoption, structured project memory, immutable pre-send payload previews, and strict local security boundaries.
@@ -137,4 +137,4 @@ npm run tauri:build
 
 ## License
 
-Released under the [MIT License](./LICENSE).
+Released under the [Apache License 2.0](./LICENSE).
