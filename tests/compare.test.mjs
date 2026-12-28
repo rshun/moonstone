@@ -95,7 +95,12 @@ test("Compare columns CSS invariants: WebKit ancestor min-width clamping, non-wr
   assert.ok(workspaceBodyRule.includes("min-width: 0") && workspaceBodyRule.includes("max-width: 100%"));
   assert.ok(messageStageRule.includes("min-width: 0") && messageStageRule.includes("max-width: 100%"));
   assert.ok(messageListRule.includes("min-width: 0") && messageListRule.includes("max-width: 100%"));
-  assert.ok(groupRule.includes("width: 100%") && groupRule.includes("max-width: 100%"));
+  assert.ok(
+    groupRule.includes("width: 100%") &&
+      groupRule.includes("max-width: 100%") &&
+      groupRule.includes("flex-shrink: 0"),
+    "Compare group must set flex-shrink: 0 so Chromium/WebView2 never collapses it vertically inside column flex message list",
+  );
 
   // Single-row non-wrapping flex scroll + explicit in-flow ::after spacer prevents WebKit trailing-edge clipping
   assert.ok(

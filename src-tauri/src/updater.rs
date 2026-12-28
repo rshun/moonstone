@@ -341,6 +341,26 @@ fn fetch_latest_release_json() -> Result<String, String> {
     }
 }
 
+pub(crate) fn can_auto_install_asset(
+    valid_url: bool,
+    digest: Option<&str>,
+    target_os: &str,
+) -> bool {
+    valid_url
+        && parse_sha256_digest(digest).is_some()
+        && matches!(target_os, "windows" | "macos")
+}
+
+pub(crate) fn require_expected_sha256(expected_sha256: Option<&str>) -> Result<String, String> {
+    parse_sha256_digest(expected_sha256).ok_or_else(|| {
+        native_text!(
+            "Release asset is missing a valid SHA-256 digest. Automatic installation is blocked; please download and verify manually from GitHub Releases.",
+            "发布资产缺少有效的 SHA-256 摘要，出于安全保护已阻止自动安装，请前往 GitHub Releases 页面手动下载校验。"
+        )
+        .to_string()
+    })
+}
+
 pub fn check_latest_update_sync() -> Result<AppUpdateCheckInfo, String> {
     let current = current_app_version();
     let raw_json = fetch_latest_release_json()?;
@@ -373,8 +393,9 @@ pub fn check_latest_update_sync() -> Result<AppUpdateCheckInfo, String> {
     let (asset_name, download_url, asset_size, sha256, can_auto_install) =
         if let Some(asset) = matched_asset {
             let valid_url = validate_release_download_url(&asset.browser_download_url).is_ok();
-            let auto_supported = valid_url
-                && (cfg!(target_os = "windows") || cfg!(target_os = "macos"));
+            let parsed_sha256 = parse_sha256_digest(asset.digest.as_deref());
+            let auto_supported =
+                can_auto_install_asset(valid_url, asset.digest.as_deref(), std::env::consts::OS);
             (
                 Some(asset.name.clone()),
                 if valid_url {
@@ -383,7 +404,7 @@ pub fn check_latest_update_sync() -> Result<AppUpdateCheckInfo, String> {
                     None
                 },
                 Some(asset.size),
-                parse_sha256_digest(asset.digest.as_deref()),
+                parsed_sha256,
                 auto_supported,
             )
         } else {
@@ -564,6 +585,7 @@ pub fn download_verify_and_install_sync(
     expected_sha256: Option<String>,
 ) -> Result<(), String> {
     validate_release_download_url(&download_url)?;
+    let expected_hex = require_expected_sha256(expected_sha256.as_deref())?;
     let safe_name = sanitize_asset_filename(&asset_name)?;
 
     let updates_dir = cache_dir.join("updates");
@@ -592,15 +614,13 @@ pub fn download_verify_and_install_sync(
         native_text!("Verifying SHA-256 integrity…", "正在执行 SHA-256 完整性校验…"),
     );
 
-    if let Some(expected_hex) = parse_sha256_digest(expected_sha256.as_deref()) {
-        let actual_hex = sha256_file(&part_path)?;
-        if !actual_hex.eq_ignore_ascii_case(&expected_hex) {
-            return Err(native_format!(
-                "Installer SHA-256 mismatch (expected {}…, got {}…). Installation stopped.", "安装包 SHA-256 校验未通过（预期 {}…，实际 {}…），已中止安装",
-                &expected_hex[..12],
-                &actual_hex[..12]
-            ));
-        }
+    let actual_hex = sha256_file(&part_path)?;
+    if !actual_hex.eq_ignore_ascii_case(&expected_hex) {
+        return Err(native_format!(
+            "Installer SHA-256 mismatch (expected {}…, got {}…). Installation stopped.", "安装包 SHA-256 校验未通过（预期 {}…，实际 {}…），已中止安装",
+            &expected_hex[..12],
+            &actual_hex[..12]
+        ));
     }
 
     fs::rename(&part_path, &final_path).map_err(|e| native_format!("Cannot save verified installer: {e}", "保存验证后的更新安装包失败: {e}"))?;
@@ -1147,5 +1167,22 @@ mod tests {
             mac_dmg_msg.contains("自动关闭") || mac_dmg_msg.contains("closing current app"),
             "unexpected macOS DMG message: {mac_dmg_msg}"
         );
+    }
+
+    #[test]
+    fn missing_or_invalid_digest_blocks_auto_install_and_verify() {
+        let valid_digest =
+            "sha256:3b25b30d03c6c4d07ebf810e6fed7bb4030cd8f7aca836df652812e527db11e6";
+        assert!(can_auto_install_asset(true, Some(valid_digest), "windows"));
+        assert!(can_auto_install_asset(true, Some(valid_digest), "macos"));
+        assert!(!can_auto_install_asset(true, None, "windows"));
+        assert!(!can_auto_install_asset(true, Some(""), "macos"));
+        assert!(!can_auto_install_asset(true, Some("sha256:short"), "windows"));
+        assert!(!can_auto_install_asset(false, Some(valid_digest), "windows"));
+        assert!(!can_auto_install_asset(true, Some(valid_digest), "linux"));
+
+        assert!(require_expected_sha256(Some(valid_digest)).is_ok());
+        assert!(require_expected_sha256(None).is_err());
+        assert!(require_expected_sha256(Some("not-a-valid-hash")).is_err());
     }
 }

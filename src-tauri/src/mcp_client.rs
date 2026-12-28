@@ -413,7 +413,7 @@ impl HttpMcpSession {
             c
         };
         #[cfg(not(windows))]
-        let mut cmd = Command::new("/usr/bin/curl");
+        let mut cmd = Command::new(crate::api_chat::resolve_unix_curl_binary());
 
         let body =
             serde_json::to_string(payload).map_err(|e| native_format!("Cannot serialize MCP request: {e}", "序列化 MCP 请求失败: {e}"))?;

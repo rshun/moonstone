@@ -6361,6 +6361,7 @@ select {
   border-radius: 12px;
   border: 1px solid var(--border-strong);
   background: var(--bg-surface-2);
+  flex-shrink: 0;
   width: 100%;
   min-width: 0;
   max-width: 100%;
