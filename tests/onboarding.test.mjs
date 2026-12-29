@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createServer } from "vite";
+import { createSSRApp } from "vue";
+import { renderToString } from "vue/server-renderer";
+import { createPinia, setActivePinia } from "pinia";
 import {
   COMPATIBLE_VENDOR_PRESETS,
   ONBOARDING_CLI_PRESETS,
@@ -94,7 +98,7 @@ test("isProviderAlreadyAdded prevents duplicate imports across CLI and compatibl
   assert.equal(ONBOARDING_CLOUD_PRESETS.length, 8);
 });
 
-test("group context sharing and join-default-group both default to off/unchecked", () => {
+test("two-step AI setup wizard: Step 1 left-right split defaults to Group Chat with opt-in Direct checkbox and Next button; Step 2 guides Group Project creation", async () => {
   const storeSrc = fs.readFileSync(new URL("../src/stores/workbench.ts", import.meta.url), "utf8");
   const onboardSrc = fs.readFileSync(
     new URL("../src/components/AiOnboardingModal.vue", import.meta.url),
@@ -106,8 +110,58 @@ test("group context sharing and join-default-group both default to off/unchecked
     "shareGroupContext must default to false (opt-in)",
   );
   assert.ok(
-    onboardSrc.includes("const addToDefaultGroup = ref(false);") &&
-      !onboardSrc.includes("addToDefaultGroup.value = true"),
-    "AiOnboardingModal must default addToDefaultGroup to false",
+    onboardSrc.includes("const wizardStep = ref<1 | 2>(1);") &&
+      onboardSrc.includes("const alsoAddToDirect = ref(false);") &&
+      onboardSrc.includes("addToDefaultGroup: true"),
+    "Wizard must be 2-step, auto-add to Group Chats by default, and default alsoAddToDirect to false",
   );
+  assert.ok(
+    onboardSrc.includes('data-testid="onboard-left-model-list"') &&
+      onboardSrc.includes('data-testid="onboard-right-detail-pane"') &&
+      onboardSrc.includes('data-testid="onboard-also-direct-check"') &&
+      onboardSrc.includes('data-testid="onboard-next-step-btn"') &&
+      onboardSrc.includes('data-testid="onboard-step-2-pane"') &&
+      onboardSrc.includes('data-testid="onboard-create-group-project-btn"'),
+    "Wizard template must render left model list, right detail pane, bottom-left Direct checkbox, bottom-right Next button, and Step 2 group project creation pane",
+  );
+
+  const vite = await createServer({
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const bridge = await vite.ssrLoadModule("/src/utils/nativeBridge.ts");
+    const { setLocale } = await vite.ssrLoadModule("/src/i18n/index.ts");
+    const { useWorkbenchStore } = await vite.ssrLoadModule("/src/stores/workbench.ts");
+    const { default: AiOnboardingModal } = await vite.ssrLoadModule(
+      "/src/components/AiOnboardingModal.vue",
+    );
+
+    bridge.resetFallbackMessageStoreForTests();
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const store = useWorkbenchStore();
+    await store.bootstrap();
+    store.openOnboardingWizard();
+
+    for (const loc of ["en", "zh-CN"]) {
+      setLocale(loc);
+      const html = await renderToString(createSSRApp(AiOnboardingModal).use(pinia));
+      assert.ok(html.includes('data-testid="onboard-left-model-list"'));
+      assert.ok(html.includes('data-testid="onboard-right-detail-pane"'));
+      assert.ok(html.includes('data-testid="onboard-also-direct-check"'));
+      assert.ok(html.includes('data-testid="onboard-next-step-btn"'));
+      assert.ok(
+        html.includes(
+          loc === "en" ? "Also add these AIs to Direct chats" : "同时将本次添加的 AI 加入私聊",
+        ),
+      );
+      if (loc === "en") {
+        assert.doesNotMatch(html, /\p{Script=Han}/u);
+      }
+    }
+    setLocale("zh-CN");
+  } finally {
+    await vite.close();
+  }
 });

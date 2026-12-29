@@ -18,6 +18,7 @@ test("workbench components render in both languages with the same store", async 
     setActivePinia(pinia);
     const store = useWorkbenchStore();
     store.appUpdateModalOpen = true;
+    store.onboardingModalOpen = true;
     store.appUpdateInfo = {
       current_version: store.appVersion, latest_version: "2.0.0", published_at: "2026-12-01",
     };
@@ -247,6 +248,7 @@ test("workbench components render in both languages with the same store", async 
       { name: "TaskDrawer", props: { open: true } },
       { name: "ChatHeader", props: {} },
       { name: "AppUpdateModal", props: {} },
+      { name: "AiOnboardingModal", props: {} },
       { name: "SafetyGateModal", props: {} },
       { name: "TopicOutlinePopover", props: { open: true } },
       { name: "SidebarModelPickerModal", props: { open: true } },

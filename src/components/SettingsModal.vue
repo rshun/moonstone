@@ -579,9 +579,31 @@ const customMcpLabelInput = ref("");
 const customMcpFormat = ref<"auto" | "json" | "toml">("auto");
 const probingServer = reactive<Record<string, boolean>>({});
 const expandedMcpTools = reactive<Record<string, boolean>>({});
-const zoomPercentDraft = ref<string>("100");
-const fontSizeDraft = ref<string>("14");
-const aiTimeoutDraft = ref<string>("");
+const zoomPercentDraft = ref<string | number>("100");
+const fontSizeDraft = ref<string | number>("14");
+const aiTimeoutDraft = ref<string | number>("");
+let zoomInputTimer: ReturnType<typeof setTimeout> | null = null;
+let fontSizeInputTimer: ReturnType<typeof setTimeout> | null = null;
+let aiTimeoutInputTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearSettingsDraftTimers(): void {
+  if (zoomInputTimer !== null) {
+    clearTimeout(zoomInputTimer);
+    zoomInputTimer = null;
+  }
+  if (fontSizeInputTimer !== null) {
+    clearTimeout(fontSizeInputTimer);
+    fontSizeInputTimer = null;
+  }
+  if (aiTimeoutInputTimer !== null) {
+    clearTimeout(aiTimeoutInputTimer);
+    aiTimeoutInputTimer = null;
+  }
+}
+
+function normalizeNumberInputDraft(raw: string | number | null | undefined): string {
+  return raw === null || raw === undefined ? "" : String(raw).trim();
+}
 
 // Shortcuts tab state
 const editingShortcutId = ref<string | null>(null);
@@ -791,7 +813,7 @@ const priceDraftOutput = ref("0");
 // Cloud Sync tab state (FR-SYNC-01)
 const syncDirDraft = ref("");
 const syncDevRootsDraft = ref("");
-const syncIntervalDraft = ref("");
+const syncIntervalDraft = ref<string | number>("");
 const syncCandidates = ref<CloudSyncCandidate[]>([]);
 const detectingCloudDirs = ref(false);
 const syncPassphraseDraft = ref("");
@@ -952,8 +974,8 @@ async function handlePickSyncDir(): Promise<void> {
   syncActionNotice.value = t("sync.noticeSavedConfig");
 }
 
-function parseOptionalPositiveMinutes(raw: string): number | undefined {
-  const trimmed = raw.trim();
+function parseOptionalPositiveMinutes(raw: string | number | null | undefined): number | undefined {
+  const trimmed = normalizeNumberInputDraft(raw);
   if (!trimmed) return undefined;
   const num = Number(trimmed);
   if (!Number.isFinite(num) || num <= 0) return undefined;
@@ -994,13 +1016,41 @@ async function resetSyncIntervalDefault(): Promise<void> {
   await store.configureSync({ syncIntervalMinutes: undefined });
 }
 
+function handleAiTimeoutDraftInput(): void {
+  if (aiTimeoutInputTimer !== null) clearTimeout(aiTimeoutInputTimer);
+  aiTimeoutInputTimer = setTimeout(() => {
+    aiTimeoutInputTimer = null;
+    const trimmed = normalizeNumberInputDraft(aiTimeoutDraft.value);
+    if (!trimmed) {
+      if (store.aiTimeoutMinutes !== undefined) {
+        void store.setAiTimeoutMinutes(undefined);
+      }
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 120) return;
+    const rounded = Math.round(parsed);
+    if (store.aiTimeoutMinutes !== rounded) {
+      void store.setAiTimeoutMinutes(rounded);
+    }
+  }, 300);
+}
+
 async function commitAiTimeout(): Promise<void> {
+  if (aiTimeoutInputTimer !== null) {
+    clearTimeout(aiTimeoutInputTimer);
+    aiTimeoutInputTimer = null;
+  }
   const mins = parseOptionalPositiveMinutes(aiTimeoutDraft.value);
   await store.setAiTimeoutMinutes(mins);
   aiTimeoutDraft.value = store.aiTimeoutMinutes ? String(store.aiTimeoutMinutes) : "";
 }
 
 async function resetAiTimeoutDefault(): Promise<void> {
+  if (aiTimeoutInputTimer !== null) {
+    clearTimeout(aiTimeoutInputTimer);
+    aiTimeoutInputTimer = null;
+  }
   aiTimeoutDraft.value = "";
   await store.setAiTimeoutMinutes(undefined);
 }
@@ -1205,29 +1255,110 @@ watch(
 watch(
   () => store.effectiveUiZoom,
   (zoom) => {
-    zoomPercentDraft.value = String(Math.round(zoom * 100));
+    const targetPct = Math.round(zoom * 100);
+    const curTrimmed = normalizeNumberInputDraft(zoomPercentDraft.value);
+    if (!curTrimmed || Number(curTrimmed) !== targetPct) {
+      zoomPercentDraft.value = String(targetPct);
+    }
   },
 );
 
 watch(
   () => store.messageFontSize,
   (px) => {
-    fontSizeDraft.value = String(px);
+    const curTrimmed = normalizeNumberInputDraft(fontSizeDraft.value);
+    if (!curTrimmed || Number(curTrimmed) !== px) {
+      fontSizeDraft.value = String(px);
+    }
   },
 );
 
-async function commitZoomInput(): Promise<void> {
-  const parsed = Number(zoomPercentDraft.value.trim());
+watch(
+  () => store.aiTimeoutMinutes,
+  (mins) => {
+    const curTrimmed = normalizeNumberInputDraft(aiTimeoutDraft.value);
+    if (!mins) {
+      if (curTrimmed !== "") aiTimeoutDraft.value = "";
+      return;
+    }
+    if (!curTrimmed || Number(curTrimmed) !== mins) {
+      aiTimeoutDraft.value = String(mins);
+    }
+  },
+);
+
+watch(activeTab, (_nextTab, prevTab) => {
+  if (prevTab === "general") {
+    void commitZoomInput(false);
+    void commitFontSizeInput();
+    void commitAiTimeout();
+  } else if (prevTab === "sync") {
+    void commitSyncInterval();
+  }
+});
+
+function handleZoomDraftInput(): void {
+  if (zoomInputTimer !== null) clearTimeout(zoomInputTimer);
+  zoomInputTimer = setTimeout(() => {
+    zoomInputTimer = null;
+    const trimmed = normalizeNumberInputDraft(zoomPercentDraft.value);
+    if (!trimmed) return;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 85 || parsed > 150) return;
+    const rounded = Math.round(parsed);
+    if (store.uiZoomMode === "manual" && Math.round(store.uiZoomScale * 100) === rounded) return;
+    if (store.uiZoomMode === "auto" && Math.round(store.effectiveUiZoom * 100) === rounded) return;
+    void store.setManualUiZoomPercent(rounded);
+  }, 360);
+}
+
+async function commitZoomInput(forceManual = false): Promise<void> {
+  if (zoomInputTimer !== null) {
+    clearTimeout(zoomInputTimer);
+    zoomInputTimer = null;
+  }
+  const currentPct = Math.round(store.effectiveUiZoom * 100);
+  const trimmed = normalizeNumberInputDraft(zoomPercentDraft.value);
+  if (!trimmed) {
+    zoomPercentDraft.value = String(currentPct);
+    return;
+  }
+  const parsed = Number(trimmed);
   if (!Number.isFinite(parsed)) {
-    zoomPercentDraft.value = String(Math.round(store.effectiveUiZoom * 100));
+    zoomPercentDraft.value = String(currentPct);
+    return;
+  }
+  if (!forceManual && store.uiZoomMode === "auto" && Math.round(parsed) === currentPct) {
+    zoomPercentDraft.value = String(currentPct);
     return;
   }
   await store.setManualUiZoomPercent(parsed);
   zoomPercentDraft.value = String(Math.round(store.effectiveUiZoom * 100));
 }
 
+function handleFontSizeDraftInput(): void {
+  if (fontSizeInputTimer !== null) clearTimeout(fontSizeInputTimer);
+  fontSizeInputTimer = setTimeout(() => {
+    fontSizeInputTimer = null;
+    const trimmed = normalizeNumberInputDraft(fontSizeDraft.value);
+    if (!trimmed) return;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 12 || parsed > 24) return;
+    void store.setMessageFontSize(Math.round(parsed));
+  }, 300);
+}
+
 async function commitFontSizeInput(): Promise<void> {
-  const parsed = Number(fontSizeDraft.value.trim());
+  if (fontSizeInputTimer !== null) {
+    clearTimeout(fontSizeInputTimer);
+    fontSizeInputTimer = null;
+  }
+  const trimmed = normalizeNumberInputDraft(fontSizeDraft.value);
+  if (!trimmed) {
+    fontSizeDraft.value = String(store.messageFontSize);
+    return;
+  }
+  const parsed = Number(trimmed);
   if (!Number.isFinite(parsed)) {
     fontSizeDraft.value = String(store.messageFontSize);
     return;
@@ -1439,9 +1570,24 @@ async function handleProbeMcp(srv: McpServerSummary): Promise<void> {
   }
 }
 
+function flushPendingSettingsDrafts(): void {
+  if (activeTab.value === "general") {
+    void commitZoomInput(false);
+    void commitFontSizeInput();
+    void commitAiTimeout();
+  } else if (activeTab.value === "sync") {
+    void commitSyncInterval();
+  }
+}
+
+function closeSettingsModal(): void {
+  flushPendingSettingsDrafts();
+  emit("close");
+}
+
 function handleKeydown(ev: KeyboardEvent): void {
   if (props.open && ev.key === "Escape" && !editingShortcutId.value) {
-    emit("close");
+    closeSettingsModal();
   }
 }
 
@@ -1450,17 +1596,18 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  clearSettingsDraftTimers();
   stopModalResize();
   document.removeEventListener("keydown", handleKeydown);
 });
 </script>
 
 <template>
-  <div v-if="open" class="mf-modal-backdrop" @click.self="emit('close')">
+  <div v-if="open" class="mf-modal-backdrop" @click.self="closeSettingsModal">
     <div ref="settingsModalRef" class="mf-modal mf-settings-modal" :style="modalResizeStyle">
       <div class="mf-modal-header">
         <h3>⚙️ {{ t("settings.title") }}</h3>
-        <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
+        <button type="button" class="mf-icon-btn" @click="closeSettingsModal">✕</button>
       </div>
 
       <div class="mf-settings-layout">
@@ -1766,11 +1913,14 @@ onBeforeUnmount(() => {
                       type="number"
                       min="85"
                       max="150"
-                      step="5"
+                      step="1"
                       class="mf-zoom-number-input"
+                      data-testid="settings-zoom-input"
                       :aria-label="t('settings.zoom')"
-                      @keydown.enter.prevent="commitZoomInput"
-                      @blur="commitZoomInput"
+                      @input="handleZoomDraftInput"
+                      @change="commitZoomInput(true)"
+                      @keydown.enter.prevent="commitZoomInput(true)"
+                      @blur="commitZoomInput(false)"
                     />
                     <span class="mf-zoom-unit">%</span>
                   </label>
@@ -1808,7 +1958,10 @@ onBeforeUnmount(() => {
                       max="24"
                       step="1"
                       class="mf-zoom-number-input"
+                      data-testid="settings-fontsize-input"
                       :aria-label="t('settings.fontSize')"
+                      @input="handleFontSizeDraftInput"
+                      @change="commitFontSizeInput"
                       @keydown.enter.prevent="commitFontSizeInput"
                       @blur="commitFontSizeInput"
                     />
@@ -1912,9 +2065,12 @@ onBeforeUnmount(() => {
                       max="120"
                       step="1"
                       class="mf-zoom-number-input"
+                      data-testid="settings-ai-timeout-input"
                       style="width: 64px"
                       :placeholder="t('settings.aiTimeoutPlaceholder')"
                       :aria-label="t('settings.aiTimeoutLabel')"
+                      @input="handleAiTimeoutDraftInput"
+                      @change="commitAiTimeout"
                       @keydown.enter.prevent="commitAiTimeout"
                       @blur="commitAiTimeout"
                     />
@@ -2824,6 +2980,7 @@ onBeforeUnmount(() => {
                       :disabled="store.syncStatus === 'syncing'"
                       :placeholder="t('sync.intervalPlaceholder')"
                       :aria-label="t('sync.intervalLabel')"
+                      @change="commitSyncInterval"
                       @keydown.enter.prevent="commitSyncInterval"
                       @blur="commitSyncInterval"
                     />
@@ -3887,7 +4044,13 @@ onBeforeUnmount(() => {
                           <button
                             type="button"
                             class="mf-mini-btn"
+                            data-testid="engine-model-direct-toggle"
                             :class="{ primary: getEnabledEntryForModel(activeModelEngine, mKey)?.inSidebar !== false }"
+                            :title="
+                              getEnabledEntryForModel(activeModelEngine, mKey)?.inSidebar !== false
+                                ? t('engines.inSidebarOnTitle')
+                                : t('engines.inSidebarOffTitle')
+                            "
                             @click="
                               store.setModelSidebarVisible(
                                 getEnabledEntryForModel(activeModelEngine, mKey)!.id,
@@ -4275,7 +4438,13 @@ onBeforeUnmount(() => {
                           <button
                             type="button"
                             class="mf-mini-btn"
+                            data-testid="engine-api-direct-toggle"
                             :class="{ primary: getEnabledEntryForModel(activeApiEngine, mKey)?.inSidebar !== false }"
+                            :title="
+                              getEnabledEntryForModel(activeApiEngine, mKey)?.inSidebar !== false
+                                ? t('engines.inSidebarOnTitle')
+                                : t('engines.inSidebarOffTitle')
+                            "
                             @click="
                               store.setModelSidebarVisible(
                                 getEnabledEntryForModel(activeApiEngine, mKey)!.id,
@@ -4418,7 +4587,7 @@ onBeforeUnmount(() => {
 
       <div class="mf-modal-footer">
         <div class="mf-spacer" />
-        <button type="button" class="mf-btn primary" @click="emit('close')">{{ t("common.close") }}</button>
+        <button type="button" class="mf-btn primary" @click="closeSettingsModal">{{ t("common.close") }}</button>
       </div>
 
       <div

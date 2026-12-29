@@ -34,15 +34,6 @@ const aiFilterWrapRef = ref<HTMLElement | null>(null);
 const outlineOpen = ref(false);
 const outlineWrapRef = ref<HTMLElement | null>(null);
 
-const activeApiBot = computed(() => (store.activeBot?.api ? store.activeBot : null));
-const activeBotIsOpenCodeBuild = computed(
-  () =>
-    Boolean(
-      activeApiBot.value?.api &&
-        isDirect(activeApiBot.value.api.provider) &&
-        activeApiBot.value.api.directMode === "build",
-    ),
-);
 const isTopicView = computed(() => store.activeTarget?.kind === "requirement");
 const groupApiBots = computed(() =>
   !store.isPrivate && store.activeTarget?.kind === "requirement"
@@ -294,17 +285,10 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
-        <div v-if="store.activeBot.api" class="mf-header-sub">
-          <span v-if="store.activeBot.remoteMissing" class="mf-engine-warn-tag" style="margin-right: 6px">
+        <div v-if="store.activeBot.remoteMissing" class="mf-header-sub">
+          <span class="mf-engine-warn-tag">
             {{ t("engines.remoteMissingBadge") }}
           </span>
-          {{
-            activeBotIsOpenCodeBuild
-              ? t("header.dmSubBuild")
-              : isDirect(store.activeBot.api.provider)
-                ? t("header.dmSubDirect")
-                : t("header.dmSubApi")
-          }}
         </div>
       </template>
 

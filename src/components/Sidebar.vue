@@ -407,15 +407,6 @@ function statusBadgeLabel(status: RequirementStatus): string {
           </svg>
         </span>
         <span>Moonstone</span>
-        <button
-          v-if="store.appUpdateInfo?.update_available"
-          type="button"
-          class="mf-update-pill"
-          :title="t('sidebar.hasUpdateTooltip', { ver: store.appUpdateInfo.latest_version })"
-          @click="store.openAppUpdateModal()"
-        >
-          {{ t("sidebar.hasUpdatePill") }}
-        </button>
       </div>
       <div class="mf-brand-actions">
         <button
@@ -914,19 +905,43 @@ function statusBadgeLabel(status: RequirementStatus): string {
     </div>
 
     <div class="mf-sidebar-footer">
-      <button
-        type="button"
-        class="mf-settings-trigger-btn"
-        :title="t('sidebar.settingsTooltip')"
-        @click="emit('open-settings')"
-      >
-        <span>⚙️ {{ t("sidebar.settings") }}</span>
-        <span
+      <div class="mf-sidebar-footer-left">
+        <button
+          type="button"
+          class="mf-settings-trigger-btn"
+          :title="t('sidebar.settingsTooltip')"
+          @click="emit('open-settings')"
+        >
+          <span>⚙️ {{ t("sidebar.settings") }}</span>
+        </button>
+        <button
           v-if="store.appUpdateInfo?.update_available"
-          class="mf-update-dot"
-          :title="t('sidebar.hasUpdateTooltip', { ver: store.appUpdateInfo.latest_version })"
-        />
-      </button>
+          type="button"
+          class="mf-settings-update-btn"
+          :class="{ updating: store.installingAppUpdate }"
+          data-testid="sidebar-settings-update-btn"
+          :aria-label="t('sidebar.autoUpdateIconTooltip', { ver: store.appUpdateInfo.latest_version })"
+          :title="t('sidebar.autoUpdateIconTooltip', { ver: store.appUpdateInfo.latest_version })"
+          @click="void store.triggerOneClickAppUpdate()"
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 16V4" />
+            <path d="m7 9 5-5 5 5" />
+            <path d="M5 20h14" />
+          </svg>
+          <span class="mf-settings-update-dot" aria-hidden="true" />
+        </button>
+      </div>
       <button
         v-if="store.syncConfig.enabled"
         type="button"

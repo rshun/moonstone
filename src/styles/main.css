@@ -4025,13 +4025,6 @@ select {
 /* ==========================================================================
    v0.3.8 Streaming, Reasoning, Context Divider, Multi-Target & Quick Switch
    ========================================================================== */
-.mf-sidebar-footer-left {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
 .mf-auto-update-btn {
   padding: 2px 6px;
   font-size: 10.5px;
@@ -4671,6 +4664,54 @@ select {
   background: var(--bg-surface-hover);
   border-color: var(--accent);
   color: var(--accent-text);
+}
+
+.mf-sidebar-footer-left {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mf-settings-update-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 29px;
+  height: 29px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft-strong);
+  color: var(--accent-text);
+  cursor: pointer;
+  flex-shrink: 0;
+  box-shadow: var(--shadow-btn);
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.mf-settings-update-btn:hover {
+  transform: translateY(-1px);
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.mf-settings-update-btn.updating {
+  cursor: progress;
+  opacity: 0.85;
+}
+
+.mf-settings-update-dot {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg-surface-2);
 }
 
 .mf-update-dot {
@@ -6813,16 +6854,57 @@ select {
   color: var(--danger-text);
 }
 
-/* v0.9.3: First-Run AI Onboarding Wizard */
+/* v0.9.3 / v1.4.2: Two-Step AI Onboarding Wizard (Left-Right Model Split & Step 2 Group Project) */
 .mf-onboard-modal {
-  width: min(760px, calc(100vw - 32px));
+  width: min(860px, calc(100vw - 32px));
   max-height: min(86vh, 760px);
   display: flex;
   flex-direction: column;
 }
 
+.mf-onboard-title-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.mf-onboard-steps-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mf-onboard-step-pill {
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.mf-onboard-step-pill.active {
+  background: var(--accent-soft-strong);
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+  color: var(--accent-text);
+}
+
+.mf-onboard-step-pill.done {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+  color: var(--text-primary);
+}
+
+.mf-onboard-step-arrow {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .mf-onboard-sub {
-  margin-top: 3px;
+  margin-top: 4px;
   font-size: 12px;
 }
 
@@ -6838,6 +6920,164 @@ select {
   flex-direction: column;
   gap: 14px;
   overflow-y: auto;
+}
+
+.mf-onboard-split-body {
+  overflow: hidden;
+  padding-top: 12px;
+  padding-bottom: 12px;
+}
+
+.mf-onboard-master-detail {
+  display: grid;
+  grid-template-columns: 256px minmax(0, 1fr);
+  gap: 14px;
+  min-height: 410px;
+  max-height: min(60vh, 510px);
+}
+
+@media (max-width: 720px) {
+  .mf-onboard-master-detail {
+    grid-template-columns: 1fr;
+    max-height: none;
+  }
+}
+
+.mf-onboard-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  overflow-y: auto;
+}
+
+.mf-onboard-list-group-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  padding: 6px 8px 3px;
+  letter-spacing: 0.02em;
+}
+
+.mf-onboard-list-group-label:first-child {
+  padding-top: 2px;
+}
+
+.mf-onboard-list-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background 0.13s ease, border-color 0.13s ease;
+}
+
+.mf-onboard-list-item:hover {
+  background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+}
+
+.mf-onboard-list-item.checked {
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+
+.mf-onboard-list-item.active {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.mf-onboard-detail-pane {
+  padding: 16px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.mf-onboard-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.mf-onboard-detail-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.mf-onboard-detail-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.mf-onboard-avatar.sm {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  font-size: 14px;
+}
+
+.mf-onboard-avatar.lg {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  font-size: 20px;
+}
+
+.mf-onboard-step2-lead {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  background: var(--accent-soft);
+}
+
+.mf-onboard-step2-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.mf-onboard-member-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.mf-onboard-member-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
 }
 
 .mf-onboard-section {
