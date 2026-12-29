@@ -266,3 +266,151 @@ test("v1.3.3: Sidebar private '+ Add' opens Settings -> Models directly and macO
     /async function startAppAutoUpdate\(\)[\s\S]*?await saveState\(\);[\s\S]*?downloadAndInstallAppUpdateNative\(/,
   );
 });
+
+test("v1.4.2 regressions: manual number inputs tolerate numeric v-model, silent update icon next to Settings auto-updates, models auto-join group until Direct toggled, DM header & noisy toasts suppressed", async () => {
+  const settingsSrc = fs.readFileSync(new URL("../src/components/SettingsModal.vue", import.meta.url), "utf8");
+  assert.equal(
+    /zoomPercentDraft\.value\.trim\(\)|fontSizeDraft\.value\.trim\(\)|aiTimeoutDraft\.value\.trim\(\)|syncIntervalDraft\.value\.trim\(\)/.test(
+      settingsSrc,
+    ),
+    false,
+    "type=number v-model drafts in SettingsModal must never call .trim() directly on numeric values",
+  );
+  assert.ok(settingsSrc.includes("normalizeNumberInputDraft("));
+
+  const vite = await createServer({
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const bridge = await vite.ssrLoadModule("/src/utils/nativeBridge.ts");
+    const { setLocale } = await vite.ssrLoadModule("/src/i18n/index.ts");
+    const { useWorkbenchStore } = await vite.ssrLoadModule("/src/stores/workbench.ts");
+    const { default: Sidebar } = await vite.ssrLoadModule("/src/components/Sidebar.vue");
+    const { default: ChatHeader } = await vite.ssrLoadModule("/src/components/ChatHeader.vue");
+
+    bridge.resetFallbackMessageStoreForTests();
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const store = useWorkbenchStore();
+    await store.bootstrap();
+
+    // 1. Zoom, font size, and AI timeout manual updates work, persist, and emit zero noisy toasts
+    store.toastMessage = "";
+    await store.setManualUiZoomPercent(125);
+    assert.equal(store.uiZoomMode, "manual");
+    assert.equal(Math.round(store.uiZoomScale * 100), 125);
+    assert.equal(store.toastMessage, "", "manual zoom must not pop up toast");
+
+    await store.adjustUiZoom(0.05);
+    assert.equal(store.toastMessage, "", "adjustUiZoom must not pop up toast");
+
+    await store.resetUiZoomAuto();
+    assert.equal(store.uiZoomMode, "auto");
+    assert.equal(store.toastMessage, "", "resetUiZoomAuto must not pop up toast");
+
+    await store.setMessageFontSize(17);
+    assert.equal(store.messageFontSize, 17);
+    assert.equal(store.toastMessage, "", "setMessageFontSize must not pop up toast");
+
+    await store.setAiTimeoutMinutes(25);
+    assert.equal(store.aiTimeoutMinutes, 25);
+
+    // Verify persistence round-trip for zoom, font size, and AI timeout
+    const piniaReload = createPinia();
+    setActivePinia(piniaReload);
+    const storeReload = useWorkbenchStore();
+    await storeReload.bootstrap();
+    assert.equal(storeReload.messageFontSize, 17);
+    assert.equal(storeReload.aiTimeoutMinutes, 25);
+    await storeReload.setAiTimeoutMinutes(undefined);
+    assert.equal(storeReload.aiTimeoutMinutes, undefined);
+
+    // 2. Enabling a model auto-adds it to default group (Group Chats), keeps it hidden from Direct until toggled
+    const enableRes = await store.toggleEngineModelEnabled("antigravity", "carbon", true);
+    assert.equal(enableRes.ok, true);
+    const addedBot = enableRes.entry;
+    assert.ok(addedBot);
+    assert.equal(
+      store.groups[0].botIds.includes(addedBot.id),
+      true,
+      "newly enabled model must automatically join default group",
+    );
+    assert.equal(
+      store.sidebarBots.some((b) => b.id === addedBot.id),
+      false,
+      "newly enabled model must not show in Direct list before clicking Show in Direct",
+    );
+    await store.setModelSidebarVisible(addedBot.id, true);
+    assert.equal(
+      store.sidebarBots.some((b) => b.id === addedBot.id),
+      true,
+      "clicking Show in Direct must immediately show model in Direct list",
+    );
+
+    // 3. Switching Plan/Build mode emits no toast
+    setLocale("en");
+    const proj = await store.saveProject({
+      groupId: "default",
+      name: "SilentModeProj",
+      icon: "📁",
+      workDir: "C:/Dev/mayflower",
+      background: "",
+      writeDirs: [],
+    });
+    const req = await store.createRequirement(proj.id, "Mode Topic");
+    await store.selectRequirement(req.id);
+    store.toastMessage = "";
+    const switched = await store.setDirectBotMode(addedBot.id, "build");
+    assert.equal(switched, true);
+    assert.equal(store.toastMessage, "", "switching Plan/Build mode must not show a toast");
+    await store.setDirectBotMode(addedBot.id, "plan");
+    assert.equal(store.toastMessage, "", "switching back to Plan mode must not show a toast");
+
+    // 4. Private DM header omits "本机 CLI 只读/Plan 模式..." boilerplate subtitle
+    await store.selectDM(addedBot.id);
+    for (const loc of ["zh-CN", "en"]) {
+      setLocale(loc);
+      const dmHeaderHtml = await renderToString(createSSRApp(ChatHeader).use(pinia));
+      assert.equal(dmHeaderHtml.includes("只读/Plan 模式"), false);
+      assert.equal(dmHeaderHtml.includes("read-only/Plan mode"), false);
+      if (loc === "en") {
+        assert.doesNotMatch(dmHeaderHtml, /\p{Script=Han}/u);
+      }
+    }
+
+    // 5. Update indicator icon renders on the right side of Settings in Sidebar footer and one-click triggers auto-update
+    store.appUpdateInfo = {
+      current_version: "1.4.1",
+      latest_version: "1.4.2",
+      tag_name: "v1.4.2",
+      release_name: "Moonstone v1.4.2",
+      release_notes: "Bugfixes",
+      release_url: "https://github.com/rshun/moonstone/releases/tag/v1.4.2",
+      published_at: "2026-12-29T10:00:00Z",
+      update_available: true,
+      asset_name: "",
+      download_url: "",
+      asset_size: 0,
+      sha256: null,
+      can_auto_install: false,
+    };
+    store.appUpdateModalOpen = false;
+    for (const loc of ["en", "zh-CN"]) {
+      setLocale(loc);
+      const sidebarHtml = await renderToString(createSSRApp(Sidebar).use(pinia));
+      assert.ok(
+        sidebarHtml.includes('data-testid="sidebar-settings-update-btn"'),
+        "Sidebar footer must render update icon button on the right side of Settings",
+      );
+      if (loc === "en") {
+        assert.doesNotMatch(sidebarHtml, /\p{Script=Han}/u);
+      }
+    }
+    await store.triggerOneClickAppUpdate();
+    assert.equal(store.appUpdateModalOpen, true);
+    setLocale("zh-CN");
+  } finally {
+    await vite.close();
+  }
+});

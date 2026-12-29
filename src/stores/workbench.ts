@@ -837,7 +837,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.4.1");
+  const appVersion = ref<string>("1.4.2");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1160,14 +1160,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     uiZoomScale.value = next;
     await syncUiZoom();
     await saveState();
-    showToast(msgText("zoomCtrl0ForAutomaticScaling", Math.round(effectiveUiZoom.value * 100)), 1800);
   }
 
   async function resetUiZoomAuto(): Promise<void> {
     uiZoomMode.value = "auto";
     await syncUiZoom();
     await saveState();
-    showToast(msgText("automaticScalingRestored", Math.round(effectiveUiZoom.value * 100)), 2000);
   }
 
   function applyMessageFontSizeToDom(): void {
@@ -1185,7 +1183,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     uiZoomScale.value = clampedPct / 100;
     await syncUiZoom();
     await saveState();
-    showToast(msgText("zoomCtrl0ForAutomaticScaling", Math.round(effectiveUiZoom.value * 100)), 1800);
   }
 
   async function setMessageFontSize(px: number): Promise<void> {
@@ -1197,7 +1194,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     messageFontSize.value = next;
     applyMessageFontSizeToDom();
     await saveState();
-    showToast(msgText("messageFontSizeSetToPx", next), 1600);
   }
 
   async function setMessageFontFamily(selection: string): Promise<void> {
@@ -1870,7 +1866,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void refreshSyncPassphraseStatus();
     }
     rescheduleSyncPollTimer();
-    void getAppVersionNative("1.4.1").then((ver) => {
+    void getAppVersionNative("1.4.2").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     if (typeof window !== "undefined") {
@@ -5603,7 +5599,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const res = enableEngineSubModel(engine, modelKey, bots.value, options);
       engineProviders.value[eIdx] = res.engine;
       bots.value = res.bots;
-      if (options?.addToDefaultGroup) {
+      if (options?.addToDefaultGroup !== false) {
         const defaultGrp = groups.value[0];
         if (defaultGrp && !defaultGrp.botIds.includes(res.entry.id)) {
           defaultGrp.botIds.push(res.entry.id);
@@ -5748,7 +5744,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         host: "127.0.0.1",
       };
       bots.value.push(created);
-      const shouldAddGroup = options?.addToDefaultGroup === true;
+      const shouldAddGroup = options?.addToDefaultGroup !== false;
       const targetGrp = groups.value[0] || group.value;
       if (shouldAddGroup && !targetGrp.botIds.includes(created.id)) {
         targetGrp.botIds.push(created.id);
@@ -7232,11 +7228,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   async function setAiTimeoutMinutes(minutes: number | null | undefined): Promise<void> {
-    if (minutes === null || minutes === undefined || !Number.isFinite(minutes) || minutes <= 0) {
-      aiTimeoutMinutes.value = undefined;
-    } else {
-      aiTimeoutMinutes.value = Math.min(120, Math.max(1, Math.round(minutes)));
-    }
+    const next =
+      minutes === null || minutes === undefined || !Number.isFinite(minutes) || minutes <= 0
+        ? undefined
+        : Math.min(120, Math.max(1, Math.round(minutes)));
+    if (aiTimeoutMinutes.value === next) return;
+    aiTimeoutMinutes.value = next;
     await saveState();
   }
 
@@ -7569,9 +7566,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       api: { ...currentApi, directMode: nextMode },
     };
     await saveState();
-    const modeLabel =
-      nextMode === "build" ? t("composer.opencodeBuildShort") : t("composer.opencodePlanShort");
-    showToast(t("composer.opencodeModeSwitched", { name: bots.value[idx].name, mode: modeLabel }), 2000);
     return true;
   }
 
@@ -10781,20 +10775,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       if (info.current_version) {
         appVersion.value = info.current_version;
       }
-      const previouslyNotifiedVer = appUpdateInfo.value?.update_available
-        ? appUpdateInfo.value.latest_version
-        : null;
       appUpdateInfo.value = info;
       appUpdateLastStatus.value = info.update_available ? "available" : "latest";
 
       if (info.update_available) {
         if (!silent) {
           appUpdateModalOpen.value = true;
-        } else if (previouslyNotifiedVer !== info.latest_version) {
-          showToast(
-            msgText("moonstoneVAvailableSelectCheckForUpdates", info.latest_version),
-            4800,
-          );
         }
       } else if (!silent) {
         showToast(msgText("youHaveTheLatestVersionV", appVersion.value));
@@ -10819,6 +10805,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   function openAppUpdateModal(): void {
     appUpdateError.value = null;
     appUpdateModalOpen.value = true;
+  }
+
+  async function triggerOneClickAppUpdate(): Promise<void> {
+    const info = appUpdateInfo.value;
+    if (!info || !info.update_available) return;
+    appUpdateError.value = null;
+    appUpdateModalOpen.value = true;
+    if (!installingAppUpdate.value) {
+      await startAppAutoUpdate();
+    }
   }
 
   function closeAppUpdateModal(): void {
@@ -12668,6 +12664,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     openExtensionPath,
     checkAppUpdate,
     openAppUpdateModal,
+    triggerOneClickAppUpdate,
     closeAppUpdateModal,
     openAppReleasePage,
     startAppAutoUpdate,
