@@ -382,11 +382,19 @@ onBeforeUnmount(() => {
       :open="projectModalOpen"
       :editing-project="editingProject"
       @close="projectModalOpen = false"
+      @switch-to-import="
+        projectModalOpen = false;
+        openImportProjects('scan');
+      "
     />
     <ImportProjectsModal
       :open="importModalOpen"
       :initial-tab="importModalTab"
       @close="importModalOpen = false"
+      @switch-to-new="
+        importModalOpen = false;
+        openProjectModal();
+      "
     />
     <LightboxModal />
     <QuickSwitchModal :open="quickSwitchOpen" @close="quickSwitchOpen = false" />

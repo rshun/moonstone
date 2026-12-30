@@ -73,6 +73,7 @@ const lastSelectedAnchorId = ref<string | null>(null);
 const batchConfirmKind = ref<"selected" | "all" | null>(null);
 const singleDeleteConfirmId = ref<string | null>(null);
 const expandedDocKeys = ref<Record<string, boolean>>({});
+const expandedQuoteIds = ref<Record<string, boolean>>({});
 const copiedDocKey = ref<string | null>(null);
 let copiedDocTimer: number | null = null;
 const canScrollTop = ref(false);
@@ -576,6 +577,24 @@ function centerMessageNodeInContainer(msgId: string, smooth = false): boolean {
   } else {
     el.scrollTop = targetScrollTop;
   }
+  const compareGrid = node.closest<HTMLElement>(".mf-compare-grid");
+  if (compareGrid) {
+    const gridRect = compareGrid.getBoundingClientRect();
+    const targetLeft = Math.max(
+      0,
+      Math.round(
+        nodeRect.left -
+          gridRect.left +
+          compareGrid.scrollLeft -
+          Math.max(12, (compareGrid.clientWidth - nodeRect.width) / 2),
+      ),
+    );
+    if (smooth && typeof compareGrid.scrollTo === "function") {
+      compareGrid.scrollTo({ left: targetLeft, behavior: "smooth" });
+    } else {
+      compareGrid.scrollLeft = targetLeft;
+    }
+  }
   updateScrollIndicators();
   return true;
 }
@@ -734,6 +753,96 @@ function groupTintStyle(
     "--bot-rgb": tint.rgb,
     "--bot-hex": tint.hex,
   };
+}
+
+const activeMessageById = computed(() => {
+  const map = new Map<string, ChatMessage>();
+  for (const m of store.activeMessages) {
+    map.set(m.id, m);
+  }
+  return map;
+});
+
+interface QuoteDisplayInfo {
+  sender: string;
+  versionTag: string;
+  isSelection: boolean;
+  isQuoteOnly: boolean;
+  isSourceDeleted: boolean;
+  canJump: boolean;
+  previewText: string;
+  fullText: string;
+  canExpand: boolean;
+}
+
+function resolveQuoteDisplay(msg: ChatMessage): QuoteDisplayInfo | null {
+  const q = msg.replyTo;
+  if (!q) return null;
+  const sourceMsg = q.messageId ? activeMessageById.value.get(q.messageId) : undefined;
+  let fullText = "";
+  const hasSelection = Boolean(q.selectedText?.trim());
+  if (hasSelection) {
+    fullText = q.selectedText!.trim();
+  } else if (sourceMsg) {
+    let rawSource = sourceMsg.text || "";
+    if (q.versionId) {
+      const matchedVer = getMessageVersions(sourceMsg).find((v) => v.versionId === q.versionId);
+      if (matchedVer) rawSource = matchedVer.text;
+    } else if (sourceMsg.senderType === "bot") {
+      rawSource = getViewingVersion(sourceMsg, store.viewingVersionByMsgId[sourceMsg.id]).version.text;
+    }
+    const stripped = stripAttachmentTextBlocks(rawSource).trim() || rawSource.trim();
+    fullText = sourceMsg.senderType === "bot" ? botReplyText(stripped) : stripped;
+  } else {
+    fullText = (q.excerpt || "").trim();
+  }
+  const previewBase = (hasSelection ? q.selectedText! : fullText || q.excerpt || "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const previewText = previewBase || (q.excerpt || "").trim() || t("msg.attachmentPlaceholder");
+  const canExpand = Boolean(
+    fullText &&
+      (fullText.length > 100 ||
+        fullText.includes("\n") ||
+        fullText.includes("```") ||
+        fullText !== previewText),
+  );
+  const isSourceDeleted = Boolean(q.sourceDeleted);
+  return {
+    sender: quoteSender(q.senderName || sourceMsg?.senderName || ""),
+    versionTag: typeof q.versionIndex === "number" ? `v${q.versionIndex + 1}` : "",
+    isSelection: hasSelection,
+    isQuoteOnly: Boolean(q.quoteOnly),
+    isSourceDeleted,
+    canJump: Boolean(q.messageId && !isSourceDeleted),
+    previewText,
+    fullText: fullText || previewText,
+    canExpand,
+  };
+}
+
+function isQuoteExpanded(msgId: string): boolean {
+  return Boolean(expandedQuoteIds.value[msgId]);
+}
+
+function toggleQuoteExpanded(msgId: string): void {
+  expandedQuoteIds.value = {
+    ...expandedQuoteIds.value,
+    [msgId]: !expandedQuoteIds.value[msgId],
+  };
+  void nextTick(() => scheduleRichHydrate());
+}
+
+async function jumpToQuotedMessage(msg: ChatMessage): Promise<void> {
+  const targetId = msg.replyTo?.messageId;
+  if (!targetId || !store.activeChatId) return;
+  stickToBottom.value = false;
+  await store.locateMessageInChat(
+    store.activeChatId,
+    targetId,
+    captureCurrentReturnAnchor(),
+    { bypassViewCheck: !isFilterActive.value },
+  );
 }
 
 const filteredMessages = computed(() =>
@@ -1632,11 +1741,30 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <template v-if="isCompareGridMode">
-      <template v-for="item in compareDisplayItems" :key="item.kind === 'compare_group' ? item.key : item.message.id">
-        <div v-if="item.kind === 'compare_group'" class="mf-compare-group">
+    <template v-for="item in compareDisplayItems" :key="item.kind === 'compare_group' ? item.key : item.message.id">
+      <div v-if="item.kind === 'compare_group'" class="mf-compare-group">
           <div class="mf-compare-bar">
-            <span>{{ t("msg.compareBanner", { count: item.replies.length }) }}</span>
+            <div style="display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0">
+              <span>{{ t("msg.compareBanner", { count: item.replies.length }) }}</span>
+              <button
+                v-if="item.triggerUserMessage && resolveQuoteDisplay(item.triggerUserMessage)"
+                type="button"
+                class="mf-quote-btn"
+                data-testid="compare-bar-quote-pill"
+                :title="resolveQuoteDisplay(item.triggerUserMessage)!.previewText"
+                @click.stop="
+                  resolveQuoteDisplay(item.triggerUserMessage)!.canJump
+                    ? void jumpToQuotedMessage(item.triggerUserMessage!)
+                    : toggleQuoteExpanded(item.triggerUserMessage!.id)
+                "
+              >
+                {{
+                  t("msg.compareQuoteBadge", {
+                    sender: resolveQuoteDisplay(item.triggerUserMessage)!.sender,
+                  })
+                }}
+              </button>
+            </div>
             <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
               <button
                 type="button"
@@ -1733,6 +1861,68 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
               </div>
+              <div
+                v-if="resolveQuoteDisplay(msg)"
+                class="mf-quote-box"
+                :class="{ 'is-expandable': resolveQuoteDisplay(msg)!.canExpand, 'is-expanded': isQuoteExpanded(msg.id) }"
+                data-testid="message-quote-card"
+                @click.stop
+              >
+                <div class="mf-quote-head">
+                  <div class="mf-quote-meta">
+                    <span class="mf-quote-sender">↩ {{ resolveQuoteDisplay(msg)!.sender }}</span>
+                    <span v-if="resolveQuoteDisplay(msg)!.versionTag" class="mf-quote-tag">
+                      {{ resolveQuoteDisplay(msg)!.versionTag }}
+                    </span>
+                    <span v-if="resolveQuoteDisplay(msg)!.isSelection" class="mf-quote-tag">
+                      {{ t("msg.quoteSelectionTag") }}
+                    </span>
+                    <span v-if="resolveQuoteDisplay(msg)!.isQuoteOnly" class="mf-quote-tag">
+                      {{ t("msg.quoteOnlyTag") }}
+                    </span>
+                    <span v-if="resolveQuoteDisplay(msg)!.isSourceDeleted" class="mf-quote-tag">
+                      {{ t("msg.quoteDeletedTag") }}
+                    </span>
+                  </div>
+                  <div class="mf-quote-actions">
+                    <button
+                      v-if="resolveQuoteDisplay(msg)!.canExpand"
+                      type="button"
+                      class="mf-quote-btn"
+                      data-testid="quote-expand-toggle-btn"
+                      @click.stop="toggleQuoteExpanded(msg.id)"
+                    >
+                      {{ isQuoteExpanded(msg.id) ? t("msg.quoteCollapseBtn") : t("msg.quoteExpandBtn") }}
+                    </button>
+                    <button
+                      v-if="resolveQuoteDisplay(msg)!.canJump"
+                      type="button"
+                      class="mf-quote-btn"
+                      data-testid="quote-jump-source-btn"
+                      :title="t('msg.quoteJumpTitle')"
+                      @click.stop="void jumpToQuotedMessage(msg)"
+                    >
+                      {{ t("msg.quoteJumpBtn") }}
+                    </button>
+                  </div>
+                </div>
+                <div
+                  v-if="isQuoteExpanded(msg.id)"
+                  class="mf-quote-expanded-body"
+                  data-testid="quote-expanded-body"
+                >
+                  <!-- eslint-disable-next-line vue/no-v-html -->
+                  <div class="mf-markdown" v-html="renderMarkdown(resolveQuoteDisplay(msg)!.fullText)" />
+                </div>
+                <div
+                  v-else
+                  class="mf-quote-text"
+                  @click.stop="resolveQuoteDisplay(msg)!.canExpand && toggleQuoteExpanded(msg.id)"
+                >
+                  {{ resolveQuoteDisplay(msg)!.previewText }}
+                </div>
+              </div>
+
               <div v-if="undoConfirmMsgId === msg.id" class="mf-undo-adopt-bar" @click.stop>
                 <span>
                   {{
@@ -2017,143 +2207,11 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
-        </div>
-        <div
-          v-else
-          :data-msg-id="item.message.id"
-          class="mf-msg-row"
-          :class="[`mf-msg-${item.message.senderType}`, { 'mf-msg-divider-row': item.message.kind === 'context_divider', 'mf-msg-excluded': Boolean(item.message.excludeFromContext), highlighted: store.highlightedMessageId === item.message.id }]"
-        >
-          <div v-if="item.message.kind === 'context_divider'" class="mf-context-divider">
-            <span class="mf-context-divider-line" />
-            <span class="mf-context-divider-label">{{ item.message.summary ? `📋 ${item.message.text}` : `🧹 ${item.message.text}` }}</span>
-            <span class="mf-context-divider-line" />
-          </div>
-          <div v-else class="mf-bubble">
-            <div class="mf-bubble-meta">
-              <span class="mf-sender-name">{{ senderLabel(item.message) }}</span>
-              <span class="mf-msg-time">{{ formatTime(item.message.createdAt) }}</span>
-            </div>
-            <!-- eslint-disable-next-line vue/no-v-html -->
-            <div v-if="item.message.text" class="mf-markdown" v-html="renderMarkdown(item.message.text)" />
-            <div
-              v-if="activeBuildDiff(item.message)"
-              class="mf-build-diff-card"
-              @click.stop
-            >
-              <div class="mf-build-diff-head">
-                <span class="mf-build-diff-title">
-                  📝 {{ buildDiffCardTitleText(activeBuildDiff(item.message)!) }}
-                </span>
-                <div class="mf-build-diff-actions">
-                  <button
-                    v-if="activeBuildDiff(item.message)!.files.length > 0"
-                    type="button"
-                    class="mf-mini-btn"
-                    @click="toggleBuildDiffExpanded(buildDiffStateKey(item.message))"
-                  >
-                    {{
-                      isBuildDiffExpanded(buildDiffStateKey(item.message))
-                        ? t("msg.collapse")
-                        : t("msg.buildDiffViewBtn")
-                    }}
-                  </button>
-                  <button
-                    v-if="
-                      activeBuildDiff(item.message)!.files.length > 0 ||
-                      activeBuildDiff(item.message)!.outcome === 'head_or_branch_changed'
-                    "
-                    type="button"
-                    class="mf-mini-btn primary"
-                    :title="t('msg.buildDiffReviewTitle')"
-                    @click="sendBuildDiffForReview(item.message)"
-                  >
-                    🔍 {{ t("msg.buildDiffReviewBtn") }}
-                  </button>
-                </div>
-              </div>
-              <div
-                v-if="(activeBuildDiff(item.message)!.outOfScopeCount ?? 0) > 0"
-                class="mf-build-diff-alert danger"
-              >
-                {{
-                  t("msg.buildDiffOutOfScopeAlert", {
-                    count: activeBuildDiff(item.message)!.outOfScopeCount ?? 0,
-                  })
-                }}
-              </div>
-              <div
-                v-if="
-                  activeBuildDiff(item.message)!.beforeHeadOid !== undefined &&
-                  activeBuildDiff(item.message)!.afterHeadOid !== undefined &&
-                  activeBuildDiff(item.message)!.beforeHeadOid !== activeBuildDiff(item.message)!.afterHeadOid
-                "
-                class="mf-build-diff-alert warn"
-              >
-                {{
-                  t("msg.buildDiffHeadChangeBanner", {
-                    before: formatShortOid(activeBuildDiff(item.message)!.beforeHeadOid),
-                    after: formatShortOid(activeBuildDiff(item.message)!.afterHeadOid),
-                  })
-                }}
-              </div>
-              <div v-if="activeBuildDiff(item.message)!.files.length > 0" class="mf-build-diff-files">
-                <label
-                  v-for="f in activeBuildDiff(item.message)!.files"
-                  :key="f.relPath"
-                  class="mf-build-diff-file-chip"
-                  :class="{
-                    'is-unchanged': f.category === 'preexisting_unchanged',
-                    'is-out-of-scope': Boolean(f.outOfScope),
-                  }"
-                  :title="f.relPath"
-                >
-                  <input
-                    type="checkbox"
-                    :checked="isBuildDiffFileSelected(item.message, f)"
-                    @change="toggleBuildDiffFileSelected(item.message, f)"
-                  />
-                  <span class="mf-build-diff-chip-path">{{ f.relPath }}</span>
-                  <span
-                    v-if="buildDiffCategoryLabel(f)"
-                    class="mf-build-diff-badge"
-                    :class="buildDiffCategoryClass(f)"
-                  >
-                    {{ buildDiffCategoryLabel(f) }}
-                  </span>
-                </label>
-              </div>
-              <div
-                v-if="
-                  isBuildDiffExpanded(buildDiffStateKey(item.message)) &&
-                  activeBuildDiff(item.message)!.files.length > 0
-                "
-                class="mf-build-diff-body"
-              >
-                <div
-                  v-for="f in activeBuildDiff(item.message)!.files"
-                  :key="`diff_${f.relPath}`"
-                  class="mf-build-diff-file-block"
-                >
-                  <div class="mf-build-diff-file-name">{{ f.relPath }}</div>
-                  <pre class="mf-build-diff-pre"><code>{{ f.content }}</code></pre>
-                </div>
-              </div>
-              <div
-                v-if="activeBuildDiff(item.message)!.kind === 'snapshot_v2'"
-                class="mf-build-diff-audit-note"
-              >
-                {{ t("msg.buildDiffAuditNote") }}
-              </div>
-            </div>
-          </div>
-        </div>
-      </template>
-    </template>
+      </div>
 
-    <template v-else>
+      <template v-else>
     <div
-      v-for="msg in renderedMessages"
+      v-for="msg in [item.message]"
       :key="msg.id"
       :data-msg-id="msg.id"
       class="mf-msg-row"
@@ -2468,9 +2526,66 @@ onBeforeUnmount(() => {
           </template>
         </div>
 
-        <div v-if="msg.replyTo" class="mf-quote-box">
-          <div class="mf-quote-sender">{{ quoteSender(msg.replyTo.senderName) }}</div>
-          <div class="mf-quote-text">{{ msg.replyTo.excerpt }}</div>
+        <div
+          v-if="resolveQuoteDisplay(msg)"
+          class="mf-quote-box"
+          :class="{ 'is-expandable': resolveQuoteDisplay(msg)!.canExpand, 'is-expanded': isQuoteExpanded(msg.id) }"
+          data-testid="message-quote-card"
+          @click.stop
+        >
+          <div class="mf-quote-head">
+            <div class="mf-quote-meta">
+              <span class="mf-quote-sender">↩ {{ resolveQuoteDisplay(msg)!.sender }}</span>
+              <span v-if="resolveQuoteDisplay(msg)!.versionTag" class="mf-quote-tag">
+                {{ resolveQuoteDisplay(msg)!.versionTag }}
+              </span>
+              <span v-if="resolveQuoteDisplay(msg)!.isSelection" class="mf-quote-tag">
+                {{ t("msg.quoteSelectionTag") }}
+              </span>
+              <span v-if="resolveQuoteDisplay(msg)!.isQuoteOnly" class="mf-quote-tag">
+                {{ t("msg.quoteOnlyTag") }}
+              </span>
+              <span v-if="resolveQuoteDisplay(msg)!.isSourceDeleted" class="mf-quote-tag">
+                {{ t("msg.quoteDeletedTag") }}
+              </span>
+            </div>
+            <div class="mf-quote-actions">
+              <button
+                v-if="resolveQuoteDisplay(msg)!.canExpand"
+                type="button"
+                class="mf-quote-btn"
+                data-testid="quote-expand-toggle-btn"
+                @click.stop="toggleQuoteExpanded(msg.id)"
+              >
+                {{ isQuoteExpanded(msg.id) ? t("msg.quoteCollapseBtn") : t("msg.quoteExpandBtn") }}
+              </button>
+              <button
+                v-if="resolveQuoteDisplay(msg)!.canJump"
+                type="button"
+                class="mf-quote-btn"
+                data-testid="quote-jump-source-btn"
+                :title="t('msg.quoteJumpTitle')"
+                @click.stop="void jumpToQuotedMessage(msg)"
+              >
+                {{ t("msg.quoteJumpBtn") }}
+              </button>
+            </div>
+          </div>
+          <div
+            v-if="isQuoteExpanded(msg.id)"
+            class="mf-quote-expanded-body"
+            data-testid="quote-expanded-body"
+          >
+            <!-- eslint-disable-next-line vue/no-v-html -->
+            <div class="mf-markdown" v-html="renderMarkdown(resolveQuoteDisplay(msg)!.fullText)" />
+          </div>
+          <div
+            v-else
+            class="mf-quote-text"
+            @click.stop="resolveQuoteDisplay(msg)!.canExpand && toggleQuoteExpanded(msg.id)"
+          >
+            {{ resolveQuoteDisplay(msg)!.previewText }}
+          </div>
         </div>
 
         <div v-if="undoConfirmMsgId === msg.id" class="mf-undo-adopt-bar" @click.stop>
@@ -3143,6 +3258,7 @@ onBeforeUnmount(() => {
       </div>
       </template>
     </div>
+      </template>
     </template>
 
     <!-- Real-time Progress & Streaming Cards -->

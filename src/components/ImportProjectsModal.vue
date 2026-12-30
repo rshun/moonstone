@@ -2,20 +2,57 @@
 import { computed, ref, watch } from "vue";
 import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
+import { displayBotModeLabel } from "@/services/apiChat";
 import {
   dedupeProjectName,
   extractRepoHint,
   parseTransferBundle,
   type ParsedProjectImport,
 } from "@/services/transfer";
-import type { DiscoveredAiProject } from "@/types/workbench";
+import type { BotConfig, DiscoveredAiProject } from "@/types/workbench";
 import { isTauriRuntime, pickAndReadJsonDocument, pickLocalDirectory } from "@/utils/nativeBridge";
 
 const props = defineProps<{ open: boolean; initialTab?: "scan" | "bundle" }>();
-const emit = defineEmits<{ (e: "close"): void }>();
+const emit = defineEmits<{
+  (e: "close"): void;
+  (e: "switch-to-new"): void;
+}>();
 
 const store = useWorkbenchStore();
-const { t, displayGroupName } = useI18n();
+const { t, locale, displayGroupName } = useI18n();
+
+const privateCandidateBots = computed<BotConfig[]>(() => {
+  const base = store.sidebarBots.length > 0 ? [...store.sidebarBots] : [...store.enabledModels];
+  if (store.projectScope.startsWith("dm:")) {
+    const curId = store.projectScope.slice(3);
+    const curBot = store.bots.find((b) => b.id === curId);
+    if (curBot && !base.some((b) => b.id === curBot.id)) {
+      base.unshift(curBot);
+    }
+  }
+  return base;
+});
+
+async function handlePrivateBotChange(botId: string): Promise<void> {
+  if (!botId) return;
+  const target = store.bots.find((b) => b.id === botId);
+  if (target && target.inSidebar === false) {
+    await store.setModelSidebarVisible(botId, true);
+  }
+  await store.selectDM(botId);
+  selectedPaths.value = new Set(
+    Array.from(selectedPaths.value).filter((k) => !existingDirSet.value.has(k)),
+  );
+  if (parsedBundle.value) {
+    const conflict = store.scopedProjects.some(
+      (p) => p.name.trim().toLowerCase() === parsedBundle.value!.project.name.trim().toLowerCase(),
+    );
+    nameMode.value = conflict ? "auto_rename" : "custom";
+    customProjectName.value = conflict
+      ? dedupeProjectName(parsedBundle.value.project.name, existingProjectNames.value)
+      : parsedBundle.value.project.name;
+  }
+}
 
 const modalTab = ref<"scan" | "bundle">("scan");
 const loading = ref(false);
@@ -276,7 +313,38 @@ watch(
           <h3>{{ t("importModal.title", { scope: store.isPrivate ? (store.activeBot?.name || "AI") : displayGroupName(store.group) }) }}</h3>
           <div class="mf-ops-subtitle">{{ t("importModal.subtitle") }}</div>
         </div>
-        <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
+        <div style="display: inline-flex; align-items: center; gap: 8px">
+          <button
+            type="button"
+            class="mf-mini-btn"
+            data-testid="import-modal-switch-new-btn"
+            @click="emit('switch-to-new')"
+          >
+            {{ t("importModal.switchToNewBtn") }}
+          </button>
+          <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
+        </div>
+      </div>
+
+      <div
+        v-if="store.isPrivate && privateCandidateBots.length > 0"
+        class="mf-modal-private-bot-inline"
+      >
+        <label for="import-private-bot-select" style="font-size: 12px; font-weight: 650">
+          {{ t("importModal.privateBotLabel") }}
+        </label>
+        <select
+          id="import-private-bot-select"
+          class="mf-input"
+          data-testid="import-modal-bot-select"
+          style="flex: 1; min-width: 200px; max-width: 340px"
+          :value="store.projectScope.startsWith('dm:') ? store.projectScope.slice(3) : (privateCandidateBots[0]?.id || '')"
+          @change="void handlePrivateBotChange(($event.target as HTMLSelectElement).value)"
+        >
+          <option v-for="b in privateCandidateBots" :key="b.id" :value="b.id">
+            {{ b.avatar || "🤖" }} {{ b.name }}{{ b.api ? ` (${displayBotModeLabel(b.api, locale)})` : "" }}
+          </option>
+        </select>
       </div>
 
       <div class="mf-settings-tabs" role="tablist">

@@ -409,6 +409,73 @@ test("v1.4.2 regressions: manual number inputs tolerate numeric v-model, silent 
     }
     await store.triggerOneClickAppUpdate();
     assert.equal(store.appUpdateModalOpen, true);
+
+    // 6. Style B Private Sidebar: 0-project single-row models, unified '+ Project' & '+ Model' top buttons, and target-model selector + bidirectional switch in ProjectModal & ImportProjectsModal
+    const secondRes = await store.toggleEngineModelEnabled("codex", "o3", true, { inSidebar: true });
+    assert.equal(secondRes.ok, true);
+    const secondBot = secondRes.entry;
+    assert.ok(secondBot);
+
+    const { default: ProjectModal } = await vite.ssrLoadModule("/src/components/ProjectModal.vue");
+    const { default: ImportProjectsModal } = await vite.ssrLoadModule(
+      "/src/components/ImportProjectsModal.vue",
+    );
+
+    setLocale("en");
+    await store.selectDM(addedBot.id);
+    await store.saveProject({
+      name: "DirectEngineWork",
+      icon: "🚀",
+      workDir: "",
+      background: "",
+      writeDirs: [],
+    });
+    await store.selectDM(secondBot.id);
+
+    for (const loc of ["en", "zh-CN"]) {
+      setLocale(loc);
+      const sbHtml = await renderToString(createSSRApp(Sidebar).use(pinia));
+      assert.ok(
+        sbHtml.includes('data-testid="sidebar-private-new-proj-btn"') &&
+          sbHtml.includes('data-testid="sidebar-private-add-btn"'),
+        "Private header must display unified '+ Project' and '+ Model' buttons",
+      );
+      assert.equal(
+        sbHtml.includes(loc === "en" ? ">Direct Projects<" : ">私聊项目<"),
+        false,
+        "Sidebar must never render repeated per-model 'Direct Projects' sub-header bars",
+      );
+      assert.ok(
+        sbHtml.includes("mf-collapse-btn") && sbHtml.includes("mf-collapse-spacer"),
+        "Only private models with projects show fold chevron; 0-project models render clean spacer",
+      );
+      assert.ok(sbHtml.includes('data-testid="sidebar-bot-row-new-proj-btn"'));
+
+      const pmHtml = await renderToString(
+        createSSRApp(ProjectModal, { open: true }).use(pinia),
+      );
+      assert.ok(
+        pmHtml.includes('data-testid="project-modal-bot-select"') &&
+          pmHtml.includes('data-testid="project-modal-switch-import-btn"'),
+        "ProjectModal in Direct scope must render target-model selector and Switch-to-Import button",
+      );
+
+      const imHtml = await renderToString(
+        createSSRApp(ImportProjectsModal, { open: true, initialTab: "bundle" }).use(pinia),
+      );
+      assert.ok(
+        imHtml.includes('data-testid="import-modal-bot-select"') &&
+          imHtml.includes('data-testid="import-modal-switch-new-btn"'),
+        "ImportProjectsModal in Direct scope must render target-model selector and Switch-to-New button",
+      );
+
+      if (loc === "en") {
+        assert.doesNotMatch(sbHtml, /\p{Script=Han}/u);
+        assert.doesNotMatch(pmHtml, /\p{Script=Han}/u);
+        assert.doesNotMatch(imHtml, /\p{Script=Han}/u);
+      }
+    }
+
     setLocale("zh-CN");
   } finally {
     await vite.close();

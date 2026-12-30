@@ -5,10 +5,14 @@ import { useWorkbenchStore } from "@/stores/workbench";
 import type { BotConfig, ProjectItem } from "@/types/workbench";
 import { pickLocalDirectory } from "@/utils/nativeBridge";
 import { ICON_CATEGORIES, projectIcon } from "@/utils/icons";
+import { displayBotModeLabel } from "@/services/apiChat";
 import { evaluateChannelWriteScope, isSameOrAncestorPath } from "@/services/channelPermissions";
 
 const props = defineProps<{ open: boolean; editingProject?: ProjectItem | null }>();
-const emit = defineEmits<{ (e: "close"): void }>();
+const emit = defineEmits<{
+  (e: "close"): void;
+  (e: "switch-to-import"): void;
+}>();
 
 const ICON_CAT_KEY: Record<string, I18nKey> = {
   dev: "iconCat.dev",
@@ -28,7 +32,7 @@ const ICON_CAT_KEY: Record<string, I18nKey> = {
 };
 
 const store = useWorkbenchStore();
-const { t, displayGroupName } = useI18n();
+const { t, locale, displayGroupName } = useI18n();
 
 const name = ref("");
 const nameInput = ref<HTMLInputElement | null>(null);
@@ -41,6 +45,29 @@ const archived = ref(false);
 const confirmingDelete = ref(false);
 
 const targetScope = computed(() => props.editingProject?.groupId ?? store.projectScope);
+const isCreatingPrivateProject = computed(
+  () => !props.editingProject && targetScope.value.startsWith("dm:"),
+);
+const privateCandidateBots = computed<BotConfig[]>(() => {
+  const base = store.sidebarBots.length > 0 ? [...store.sidebarBots] : [...store.enabledModels];
+  if (targetScope.value.startsWith("dm:")) {
+    const curId = targetScope.value.slice(3);
+    const curBot = store.bots.find((b) => b.id === curId);
+    if (curBot && !base.some((b) => b.id === curBot.id)) {
+      base.unshift(curBot);
+    }
+  }
+  return base;
+});
+
+async function handlePrivateBotChange(botId: string): Promise<void> {
+  if (!botId) return;
+  const target = store.bots.find((b) => b.id === botId);
+  if (target && target.inSidebar === false) {
+    await store.setModelSidebarVisible(botId, true);
+  }
+  await store.selectDM(botId);
+}
 const scopedAllBots = computed<BotConfig[]>(() => {
   if (targetScope.value.startsWith("dm:")) {
     const botId = targetScope.value.slice(3);
@@ -196,12 +223,46 @@ async function handleSave(): Promise<void> {
           {{ editingProject ? t("projectModal.titleEdit") : t("projectModal.titleNew") }} ·
           {{ store.isPrivate ? (store.activeBot?.name || "AI") : displayGroupName(store.group) }}
         </h3>
-        <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
+        <div style="display: inline-flex; align-items: center; gap: 8px">
+          <button
+            v-if="!editingProject"
+            type="button"
+            class="mf-mini-btn"
+            data-testid="project-modal-switch-import-btn"
+            @click="emit('switch-to-import')"
+          >
+            {{ t("projectModal.switchToImportBtn") }}
+          </button>
+          <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
+        </div>
       </div>
 
       <div class="mf-modal-body mf-project-modal-body">
         <div class="mf-project-modal-grid">
           <div class="mf-project-col-left">
+            <div
+              v-if="isCreatingPrivateProject && privateCandidateBots.length > 0"
+              class="mf-modal-private-bot-bar"
+            >
+              <label for="project-private-bot-select" style="font-size: 12px; font-weight: 650">
+                {{ t("projectModal.privateBotLabel") }}
+              </label>
+              <select
+                id="project-private-bot-select"
+                class="mf-input"
+                data-testid="project-modal-bot-select"
+                :value="targetScope.slice(3)"
+                @change="void handlePrivateBotChange(($event.target as HTMLSelectElement).value)"
+              >
+                <option v-for="b in privateCandidateBots" :key="b.id" :value="b.id">
+                  {{ b.avatar || "🤖" }} {{ b.name }}{{ b.api ? ` (${displayBotModeLabel(b.api, locale)})` : "" }}
+                </option>
+              </select>
+              <div class="mf-muted" style="font-size: 11.5px">
+                {{ t("projectModal.privateBotHint") }}
+              </div>
+            </div>
+
             <div class="mf-field">
               <label for="project-name">{{ t("projectModal.iconAndName") }}</label>
               <div class="mf-project-title-row">

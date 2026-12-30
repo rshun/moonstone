@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "@/i18n";
+import { stripAttachmentTextBlocks } from "@/services/apiChat";
+import { getViewingVersion } from "@/services/replyVersions";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { ChatMessage } from "@/types/workbench";
 
@@ -204,11 +206,17 @@ function handleReplyMessage(): void {
   const cur = menu.value;
   if (!cur || cur.kind !== "general" || !cur.msg) return;
   const msg = cur.msg;
+  const sel = cur.selectedText.trim();
   closeMenu();
+  const vm = getViewingVersion(msg, store.viewingVersionByMsgId[msg.id]);
+  const cleanText = stripAttachmentTextBlocks(vm.version.text).trim() || vm.version.text.trim();
+  const excerptSource = sel.length >= 2 ? sel : cleanText;
   store.replyDraft = {
     messageId: msg.id,
-    senderName: msg.senderName,
-    excerpt: msg.text.replace(/\s+/g, " ").slice(0, 140) || t("msg.attachmentPlaceholder"),
+    senderName: vm.version.senderName || msg.senderName,
+    excerpt: excerptSource.replace(/\s+/g, " ").slice(0, 140) || t("msg.attachmentPlaceholder"),
+    ...(sel.length >= 2 ? { selectedText: sel.slice(0, 6000) } : {}),
+    ...(vm.total > 1 ? { versionId: vm.version.versionId, versionIndex: vm.index } : {}),
   };
 }
 
