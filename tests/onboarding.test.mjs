@@ -125,6 +125,19 @@ test("two-step AI setup wizard: Step 1 left-right split defaults to Group Chat w
     "Wizard template must render left model list, right detail pane, bottom-left Direct checkbox, bottom-right Next button, and Step 2 group project creation pane",
   );
 
+  const cssSrc = fs.readFileSync(new URL("../src/styles/main.css", import.meta.url), "utf8");
+  const masterDetailRule = cssSrc.match(/\.mf-onboard-master-detail\s*\{[\s\S]*?\}/)?.[0] || "";
+  const modelListRule = cssSrc.match(/\.mf-onboard-model-list\s*\{[\s\S]*?\}/)?.[0] || "";
+  assert.ok(
+    masterDetailRule.includes("grid-template-rows: minmax(0, 1fr)") &&
+      masterDetailRule.includes("min-height: 0"),
+    ".mf-onboard-master-detail must clamp grid row height with minmax(0, 1fr) and min-height: 0",
+  );
+  assert.ok(
+    modelListRule.includes("min-height: 0") && modelListRule.includes("overflow-y: auto"),
+    ".mf-onboard-model-list must set min-height: 0 and overflow-y: auto so lower Cloud APIs scroll into view",
+  );
+
   const vite = await createServer({
     server: { middlewareMode: true, hmr: false, watch: null },
     optimizeDeps: { noDiscovery: true },

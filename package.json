@@ -1,8 +1,35 @@
 {
   "name": "moonstone",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "private": true,
-  "description": "Cross-platform multi-AI desktop workbench (Tauri 2 + Vue 3)",
+  "license": "Apache-2.0",
+  "description": "Local-first multi-AI & multi-LLM desktop workbench (Tauri 2 + Vue 3 + Rust) for AI coding CLIs, Ollama, LM Studio, MCP, and cloud LLM APIs",
+  "homepage": "https://github.com/rshun/moonstone",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rshun/moonstone.git"
+  },
+  "keywords": [
+    "ai",
+    "llm",
+    "multi-ai",
+    "multi-agent",
+    "mcp",
+    "model-context-protocol",
+    "ollama",
+    "lm-studio",
+    "claude",
+    "openai",
+    "codex",
+    "gemini",
+    "deepseek",
+    "openrouter",
+    "tauri",
+    "rust",
+    "vue3",
+    "local-first",
+    "desktop-app"
+  ],
   "type": "module",
   "scripts": {
     "dev": "vite",

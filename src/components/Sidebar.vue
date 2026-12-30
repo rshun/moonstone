@@ -53,7 +53,8 @@ const renameReqTitle = ref("");
 type SidebarContextMenuState =
   | { kind: "topic"; x: number; y: number; req: RequirementItem; isPrivate: boolean }
   | { kind: "group"; x: number; y: number; group: DefaultGroupConfig }
-  | { kind: "private-bots"; x: number; y: number };
+  | { kind: "private-bots"; x: number; y: number }
+  | { kind: "private-bot-item"; x: number; y: number; bot: BotConfig; scope: string };
 
 const contextMenu = ref<SidebarContextMenuState | null>(null);
 const contextMenuRef = ref<HTMLElement | null>(null);
@@ -83,6 +84,12 @@ function openPrivateBotsContextMenu(ev: MouseEvent): void {
   const pos = clampMenuCoords(ev.clientX, ev.clientY);
   confirmingDeleteGroupId.value = null;
   contextMenu.value = { kind: "private-bots", x: pos.x, y: pos.y };
+}
+
+function openPrivateBotItemContextMenu(ev: MouseEvent, bot: BotConfig, scope: string): void {
+  const pos = clampMenuCoords(ev.clientX, ev.clientY);
+  confirmingDeleteGroupId.value = null;
+  contextMenu.value = { kind: "private-bot-item", x: pos.x, y: pos.y, bot, scope };
 }
 
 function closeContextMenu(): void {
@@ -191,6 +198,29 @@ async function openInScope(
   if (store.projectScope !== scope) return;
   if (action === "import") emit("open-import-projects", importTab);
   else emit("open-project-modal", project);
+}
+
+function resolvePreferredPrivateBot(): BotConfig | null {
+  if (store.activeBot && store.sidebarBots.some((b) => b.id === store.activeBot!.id)) {
+    return store.activeBot;
+  }
+  return store.sidebarBots[0] ?? store.enabledModels[0] ?? null;
+}
+
+async function handleTopPrivateAction(
+  action: "new" | "import",
+  importTab: "scan" | "bundle" = "scan",
+): Promise<void> {
+  const targetBot = resolvePreferredPrivateBot();
+  if (!targetBot) {
+    store.showToast(t("sidebar.needModelBeforePrivateProj"));
+    emit("open-settings", "models");
+    return;
+  }
+  if (targetBot.inSidebar === false) {
+    await store.setModelSidebarVisible(targetBot.id, true);
+  }
+  await openInScope(dmChatId(targetBot.id), action, undefined, importTab);
 }
 
 function reqsForProject(projectId: string): RequirementItem[] {
@@ -467,7 +497,17 @@ function statusBadgeLabel(status: RequirementStatus): string {
           <button
             type="button"
             class="mf-mini-btn"
+            data-testid="sidebar-private-new-proj-btn"
+            :title="t('sidebar.privateNewProjTitle')"
+            @click="void handleTopPrivateAction('new')"
+          >
+            {{ t("sidebar.newProjMini") }}
+          </button>
+          <button
+            type="button"
+            class="mf-mini-btn"
             data-testid="sidebar-private-add-btn"
+            :title="t('sidebar.addModelBtnTitle')"
             @click="emit('open-settings', 'models')"
           >
             {{ t("sidebar.addBtn") }}
@@ -486,11 +526,19 @@ function statusBadgeLabel(status: RequirementStatus): string {
             active: store.activeBot?.id === bot.id,
           }"
           @click="store.selectDM(bot.id)"
+          @contextmenu.prevent="openPrivateBotItemContextMenu($event, bot, scope)"
         >
-          <button class="mf-collapse-btn" type="button" :aria-expanded="!foldedBots[scope]"
-            :aria-label="`${bot.name} ${t('sidebar.privateProjects')}`" @click.stop="foldedBots[scope] = !foldedBots[scope]">
+          <button
+            v-if="projects.length > 0 || hasArchived"
+            class="mf-collapse-btn"
+            type="button"
+            :aria-expanded="!foldedBots[scope]"
+            :aria-label="`${bot.name} ${t('sidebar.privateProjects')}`"
+            @click.stop="foldedBots[scope] = !foldedBots[scope]"
+          >
             {{ foldedBots[scope] ? "▸" : "▾" }}
           </button>
+          <span v-else class="mf-collapse-spacer" aria-hidden="true" />
           <BotAvatar class="mf-avatar" :bot-id="bot.id">
             <span :class="botStatusDotClass(bot.id)" />
           </BotAvatar>
@@ -508,6 +556,15 @@ function statusBadgeLabel(status: RequirementStatus): string {
             <button
               type="button"
               class="mf-row-action"
+              data-testid="sidebar-bot-row-new-proj-btn"
+              :title="t('sidebar.botRowNewProjTitle')"
+              @click="void openInScope(scope, 'new')"
+            >
+              +
+            </button>
+            <button
+              type="button"
+              class="mf-row-action"
               :title="t('sidebar.hideFromSidebarTitle')"
               @click="store.setModelSidebarVisible(bot.id, false)"
             >
@@ -515,16 +572,18 @@ function statusBadgeLabel(status: RequirementStatus): string {
             </button>
           </div>
         </div>
-      <div v-if="!bot || !foldedBots[scope]" :class="{ 'mf-private-projects': bot }">
       <div
-        class="mf-section-header"
-        :class="{ clickable: !bot }"
-        :title="!bot ? t('sidebar.groupHeaderTitle') : undefined"
-        @click="grp && store.toggleGroupFolded(grp.id)"
-        @contextmenu.prevent="grp && openGroupContextMenu($event, grp)"
+        v-if="!bot || ((projects.length > 0 || hasArchived) && !foldedBots[scope])"
+        :class="{ 'mf-private-projects': Boolean(bot) }"
       >
-        <span v-if="bot" class="mf-group-name">{{ t("sidebar.privateProjects") }}</span>
-        <span v-else-if="grp" class="mf-group-title">
+      <div
+        v-if="!bot && grp"
+        class="mf-section-header clickable"
+        :title="t('sidebar.groupHeaderTitle')"
+        @click="store.toggleGroupFolded(grp.id)"
+        @contextmenu.prevent="openGroupContextMenu($event, grp)"
+      >
+        <span class="mf-group-title">
           <span class="mf-section-chevron">{{ store.isGroupFolded(grp.id) ? "▸" : "▾" }}</span>
           <span class="mf-group-name" :title="displayGroupName(grp)">👥 {{ displayGroupName(grp) }}</span>
           <span v-if="store.isGroupFolded(grp.id) && groupUnreadCount(grp.id) > 0" class="mf-unread-pill">
@@ -533,7 +592,6 @@ function statusBadgeLabel(status: RequirementStatus): string {
         </span>
         <div class="mf-header-actions mf-group-header-actions" @click.stop>
           <button
-            v-if="!bot && grp"
             type="button"
             class="mf-mini-btn"
             data-testid="sidebar-group-members-btn"
@@ -541,15 +599,6 @@ function statusBadgeLabel(status: RequirementStatus): string {
             @click.stop="emit('open-group-modal', grp)"
           >
             {{ t("sidebar.groupMembersMini") }}
-          </button>
-          <button
-            v-if="bot"
-            type="button"
-            class="mf-mini-btn"
-            :title="t('sidebar.importMiniTitle')"
-            @click.stop="openInScope(scope, 'import', undefined, 'scan')"
-          >
-            {{ t("sidebar.importMini") }}
           </button>
           <button
             type="button"
@@ -1128,6 +1177,37 @@ function statusBadgeLabel(status: RequirementStatus): string {
             type="button"
             class="mf-context-menu-item"
             @click="
+              void handleTopPrivateAction('new');
+              closeContextMenu();
+            "
+          >
+            <span>{{ t("sidebar.menu.privateNewProject") }}</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void handleTopPrivateAction('import', 'scan');
+              closeContextMenu();
+            "
+          >
+            <span>{{ t("sidebar.menu.privateScanProjects") }}</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void handleTopPrivateAction('import', 'bundle');
+              closeContextMenu();
+            "
+          >
+            <span>{{ t("sidebar.menu.privateImportBundle") }}</span>
+          </button>
+          <div class="mf-context-menu-sep" />
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
               emit('open-settings', 'models');
               closeContextMenu();
             "
@@ -1144,6 +1224,53 @@ function statusBadgeLabel(status: RequirementStatus): string {
             "
           >
             <span>{{ t("onboard.sidebarBtn") }}</span>
+          </button>
+        </template>
+
+        <template v-else-if="contextMenu.kind === 'private-bot-item'">
+          <div class="mf-context-menu-head">
+            {{ contextMenu.bot.avatar || "🤖" }} {{ contextMenu.bot.name }}
+          </div>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void openInScope(contextMenu.scope, 'new');
+              closeContextMenu();
+            "
+          >
+            <span>{{ t("sidebar.menu.privateNewProject") }}</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void openInScope(contextMenu.scope, 'import', undefined, 'scan');
+              closeContextMenu();
+            "
+          >
+            <span>{{ t("sidebar.menu.privateScanProjects") }}</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void openInScope(contextMenu.scope, 'import', undefined, 'bundle');
+              closeContextMenu();
+            "
+          >
+            <span>{{ t("sidebar.menu.privateImportBundle") }}</span>
+          </button>
+          <div class="mf-context-menu-sep" />
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void store.setModelSidebarVisible(contextMenu.bot.id, false);
+              closeContextMenu();
+            "
+          >
+            <span>{{ t("sidebar.menu.privateHideBot") }}</span>
           </button>
         </template>
 

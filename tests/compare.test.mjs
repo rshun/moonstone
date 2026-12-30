@@ -264,6 +264,130 @@ test("Multi-AI compare chips display clickable Build/Plan icons for Direct CLI m
     assert.equal(dmCompHtml.includes("mf-opencode-mode-btn"), true);
     assert.doesNotMatch(dmCompHtml, /\p{Script=Han}/u);
 
+    // In 1-on-1 private Topic: top header omits redundant "Direct · model · Recent messages in this topic only" subtitle
+    const privProj = await store.saveProject({
+      name: "PrivateTopicProj",
+      icon: "📁",
+      workDir: "",
+      background: "",
+      writeDirs: [],
+    });
+    const privReq = await store.createRequirement(privProj.id, "Private Topic");
+    await store.selectRequirement(privReq.id);
+    for (const loc of ["zh-CN", "en"]) {
+      setLocale(loc);
+      const privHeaderHtml = await renderToString(createSSRApp(ChatHeader).use(pinia));
+      assert.equal(privHeaderHtml.includes("仅发送本话题近期对话"), false);
+      assert.equal(privHeaderHtml.includes("Recent messages in this topic only"), false);
+      if (loc === "en") {
+        assert.doesNotMatch(privHeaderHtml, /\p{Script=Han}/u);
+      }
+    }
+
+    // In Group Chat (both Timeline Mode and Compare Grid Mode ON): quoting an AI reply renders collapsible + jump-to-source quote card in MessageList and expandable quote bar in Composer
+    const { default: MessageList } = await vite.ssrLoadModule("/src/components/MessageList.vue");
+    await store.selectRequirement(req.id);
+    await store.toggleCompareView();
+    assert.equal(store.isCompareViewActive(store.activeChatId), true);
+    const gChatId = store.activeChatId;
+    store.messagesByChat[gChatId] = [
+      {
+        id: "m_u_1",
+        chatId: gChatId,
+        senderType: "user",
+        senderName: "You",
+        text: "Propose cache architecture",
+        createdAt: "2026-12-30T10:00:00Z",
+      },
+      {
+        id: "m_b_1",
+        chatId: gChatId,
+        botId: codexBuild.id,
+        senderType: "bot",
+        senderName: "Codex",
+        text: "### Plan A\n1. Use write-through cache\n2. Add bounded TTL eviction\n```ts\nconst ttlMs = 60_000;\n```",
+        createdAt: "2026-12-30T10:00:05Z",
+      },
+      {
+        id: "m_b_2",
+        chatId: gChatId,
+        botId: dsApi.id,
+        senderType: "bot",
+        senderName: "DeepSeek",
+        text: "### Plan B\nUse read-through cache with singleflight",
+        createdAt: "2026-12-30T10:00:06Z",
+      },
+      {
+        id: "m_u_followup",
+        chatId: gChatId,
+        senderType: "user",
+        senderName: "You",
+        text: "Let us evaluate TTL eviction under burst writes",
+        replyTo: {
+          messageId: "m_b_1",
+          senderName: "Codex",
+          excerpt: "Plan A 1. Use write-through cache 2. Add bounded TTL eviction",
+          selectedText: "2. Add bounded TTL eviction\n```ts\nconst ttlMs = 60_000;\n```",
+          quoteOnly: true,
+        },
+        createdAt: "2026-12-30T10:01:00Z",
+      },
+      {
+        id: "m_b_3",
+        chatId: gChatId,
+        botId: codexBuild.id,
+        senderType: "bot",
+        senderName: "Codex",
+        text: "Use striped locks for TTL buckets",
+        createdAt: "2026-12-30T10:01:05Z",
+      },
+      {
+        id: "m_b_4",
+        chatId: gChatId,
+        botId: dsApi.id,
+        senderType: "bot",
+        senderName: "DeepSeek",
+        text: "Combine probabilistic early expiration with bounded queues",
+        createdAt: "2026-12-30T10:01:06Z",
+      },
+    ];
+    store.replyDraft = {
+      messageId: "m_b_1",
+      senderName: "Codex",
+      excerpt: "Plan A 1. Use write-through cache",
+    };
+
+    for (const loc of ["en", "zh-CN"]) {
+      setLocale(loc);
+      const listHtml = await renderToString(createSSRApp(MessageList).use(pinia));
+      assert.ok(
+        listHtml.includes('data-testid="message-quote-card"'),
+        "Group compare view must render quoted content card on follow-up user message",
+      );
+      assert.ok(
+        listHtml.includes('data-testid="quote-expand-toggle-btn"'),
+        "Multi-line / long quote in group chat must render expand/collapse toggle button",
+      );
+      assert.ok(
+        listHtml.includes('data-testid="quote-jump-source-btn"'),
+        "Quote card in group chat must render jump-to-source button",
+      );
+      assert.ok(
+        listHtml.includes('data-testid="compare-bar-quote-pill"'),
+        "Compare group header bar must also show clickable Re: sender pill when replying to a quote",
+      );
+
+      const compQuoteHtml = await renderToString(createSSRApp(Composer).use(pinia));
+      assert.ok(
+        compQuoteHtml.includes('data-testid="composer-quote-expand-btn"'),
+        "Composer reply bar must offer expand preview button for multi-line quoted messages",
+      );
+      if (loc === "en") {
+        assert.doesNotMatch(listHtml, /\p{Script=Han}/u);
+        assert.doesNotMatch(compQuoteHtml, /\p{Script=Han}/u);
+      }
+    }
+
     setLocale("zh-CN");
   } finally {
     await vite.close();

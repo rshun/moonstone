@@ -3,7 +3,8 @@ import { quoteSender } from "@/i18n/messages";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n, type I18nKey } from "@/i18n";
-import { isDirect } from "@/services/apiChat";
+import { isDirect, stripAttachmentTextBlocks } from "@/services/apiChat";
+import { getMessageVersions, getViewingVersion } from "@/services/replyVersions";
 import {
   formatConfirmedDocPromptBody,
   isPdfOrDocxFile,
@@ -668,6 +669,40 @@ async function restoreDraftForChat(chatId: string): Promise<void> {
   }
   restoringChatDraft = false;
 }
+
+const replyBarExpanded = ref(false);
+
+const draftQuoteFullText = computed(() => {
+  const draft = store.replyDraft;
+  if (!draft) return "";
+  if (draft.selectedText?.trim()) return draft.selectedText.trim();
+  const sourceMsg = draft.messageId
+    ? store.activeMessages.find((m) => m.id === draft.messageId)
+    : undefined;
+  if (sourceMsg) {
+    let raw = sourceMsg.text || "";
+    if (draft.versionId) {
+      const matched = getMessageVersions(sourceMsg).find((v) => v.versionId === draft.versionId);
+      if (matched) raw = matched.text;
+    } else if (sourceMsg.senderType === "bot") {
+      raw = getViewingVersion(sourceMsg, store.viewingVersionByMsgId[sourceMsg.id]).version.text;
+    }
+    return stripAttachmentTextBlocks(raw).trim() || raw.trim();
+  }
+  return (draft.excerpt || "").trim();
+});
+
+const canExpandDraftQuote = computed(() => {
+  const text = draftQuoteFullText.value;
+  return Boolean(text && (text.length > 90 || text.includes("\n")));
+});
+
+watch(
+  () => `${store.replyDraft?.messageId ?? ""}:${store.replyDraft?.selectedText ?? ""}`,
+  () => {
+    replyBarExpanded.value = false;
+  },
+);
 
 watch(
   [
@@ -1845,20 +1880,33 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Reply Quote Bar -->
-    <div v-if="store.replyDraft" class="mf-reply-bar">
-      <div class="mf-reply-bar-body">
-        <span class="mf-reply-bar-label">{{ t("composer.quotePrefix", { name: quoteSender(store.replyDraft.senderName) }) }}</span>
-        <span class="mf-reply-bar-text">{{ store.replyDraft.excerpt }}</span>
+    <div v-if="store.replyDraft" class="mf-reply-bar" :class="{ 'is-expanded': replyBarExpanded && canExpandDraftQuote }">
+      <div class="mf-reply-bar-top">
+        <div class="mf-reply-bar-body">
+          <span class="mf-reply-bar-label">{{ t("composer.quotePrefix", { name: quoteSender(store.replyDraft.senderName) }) }}</span>
+          <span v-if="store.replyDraft.selectedText?.trim()" class="mf-quote-tag">{{ t("msg.quoteSelectionTag") }}</span>
+          <span v-if="!replyBarExpanded || !canExpandDraftQuote" class="mf-reply-bar-text">{{ store.replyDraft.excerpt }}</span>
+        </div>
+        <button
+          v-if="canExpandDraftQuote"
+          type="button"
+          class="mf-quote-btn"
+          data-testid="composer-quote-expand-btn"
+          @click="replyBarExpanded = !replyBarExpanded"
+        >
+          {{ replyBarExpanded ? t("msg.quoteCollapseBtn") : t("msg.quoteExpandBtn") }}
+        </button>
+        <label
+          v-if="hasApiOrDirectBot"
+          class="mf-quote-only-toggle"
+          :title="t('composer.quoteOnlyTitle')"
+        >
+          <input v-model="store.replyDraft.quoteOnly" type="checkbox" />
+          <span>{{ t("composer.quoteOnly") }}</span>
+        </label>
+        <button type="button" class="mf-icon-btn" @click="store.replyDraft = null">✕</button>
       </div>
-      <label
-        v-if="hasApiOrDirectBot"
-        class="mf-quote-only-toggle"
-        :title="t('composer.quoteOnlyTitle')"
-      >
-        <input v-model="store.replyDraft.quoteOnly" type="checkbox" />
-        <span>{{ t("composer.quoteOnly") }}</span>
-      </label>
-      <button type="button" class="mf-icon-btn" @click="store.replyDraft = null">✕</button>
+      <pre v-if="replyBarExpanded && canExpandDraftQuote" class="mf-reply-bar-expanded-body">{{ draftQuoteFullText }}</pre>
     </div>
 
     <div

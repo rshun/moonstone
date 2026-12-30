@@ -412,14 +412,9 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
-        <div v-if="store.activeBot?.api" class="mf-header-sub">
-          <span v-if="store.activeBot.remoteMissing" class="mf-engine-warn-tag" style="margin-right: 6px">
+        <div v-if="store.activeBot?.remoteMissing" class="mf-header-sub">
+          <span class="mf-engine-warn-tag">
             {{ t("engines.remoteMissingBadge") }}
-          </span>
-          <span>
-            {{ displayBotModeLabel(store.activeBot.api, locale) }} ·
-            {{ displayBotModelLabel(store.activeBot.api, locale) }} ·
-            {{ t("header.topicSubRecent") }}
           </span>
         </div>
       </template>
