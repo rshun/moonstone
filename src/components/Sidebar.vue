@@ -49,6 +49,8 @@ const newReqTitle = ref("");
 const newReqIcon = ref("💬");
 const renamingReqId = ref<string | null>(null);
 const renameReqTitle = ref("");
+const renamingBotId = ref<string | null>(null);
+const renameBotTitle = ref("");
 
 type SidebarContextMenuState =
   | { kind: "topic"; x: number; y: number; req: RequirementItem; isPrivate: boolean }
@@ -383,6 +385,38 @@ async function confirmCreateRequirement(projectId: string): Promise<void> {
   await store.selectRequirement(req.id);
 }
 
+function startRenameBot(bot: BotConfig): void {
+  closeContextMenu();
+  renamingBotId.value = bot.id;
+  renameBotTitle.value = bot.name;
+}
+
+async function confirmRenameBot(botId: string): Promise<void> {
+  if (renamingBotId.value !== botId) return;
+  const draft = renameBotTitle.value;
+  renamingBotId.value = null;
+  const prev = store.bots.find((b) => b.id === botId)?.name || "";
+  const ok = await store.renameBot(botId, draft);
+  if (ok) {
+    const next = store.bots.find((b) => b.id === botId)?.name || "";
+    if (next && next !== prev) {
+      store.showToast(t("sidebar.toastBotRenamed", { name: next }));
+    }
+  }
+}
+
+async function handleResetBotName(botId: string): Promise<void> {
+  closeContextMenu();
+  const prev = store.bots.find((b) => b.id === botId)?.name || "";
+  const ok = await store.resetBotDefaultName(botId);
+  if (ok) {
+    const next = store.bots.find((b) => b.id === botId)?.name || "";
+    if (next && next !== prev) {
+      store.showToast(t("sidebar.toastBotNameReset", { name: next }));
+    }
+  }
+}
+
 function startRenameReq(req: RequirementItem): void {
   confirmingDeleteReqId.value = null;
   renamingReqId.value = req.id;
@@ -544,8 +578,29 @@ function statusBadgeLabel(status: RequirementStatus): string {
           </BotAvatar>
           <div class="mf-bot-info">
             <div class="mf-bot-name-row">
-              <span class="mf-bot-name">{{ bot.name }}</span>
-              <span class="mf-bot-port">{{ bot.api ? displayBotModeLabel(bot.api, locale) : "" }}</span>
+              <input
+                v-if="renamingBotId === bot.id"
+                v-model="renameBotTitle"
+                type="text"
+                class="mf-inline-input mf-bot-rename-input"
+                data-testid="sidebar-bot-rename-input"
+                autofocus
+                @click.stop
+                @dblclick.stop
+                @keydown.enter.prevent="void confirmRenameBot(bot.id)"
+                @keydown.esc.stop="renamingBotId = null"
+                @blur="void confirmRenameBot(bot.id)"
+              />
+              <template v-else>
+                <span
+                  class="mf-bot-name"
+                  :title="t('sidebar.renameBotTitle')"
+                  @dblclick.stop="startRenameBot(bot)"
+                >
+                  {{ bot.name }}
+                </span>
+                <span class="mf-bot-port">{{ bot.api ? displayBotModeLabel(bot.api, locale) : "" }}</span>
+              </template>
             </div>
             <div class="mf-bot-sub" :title="botStatusLabel(bot.id)">{{ botStatusLabel(bot.id) }}</div>
           </div>
@@ -741,6 +796,19 @@ function statusBadgeLabel(status: RequirementStatus): string {
             >
               <span>🧠</span>
               <span>{{ t("sidebar.projActionMemory") }}</span>
+            </button>
+            <button
+              type="button"
+              class="mf-proj-menu-item"
+              data-testid="sidebar-proj-move-btn"
+              @click="
+                openProjectMenuId = null;
+                confirmingDeleteProjId = null;
+                store.openMoveProjectModal(proj);
+              "
+            >
+              <span>⇄</span>
+              <span>{{ t("sidebar.projActionMove") }}</span>
             </button>
             <button
               type="button"
@@ -1065,7 +1133,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
             </span>
           </button>
           <button
-            v-if="!contextMenu.isPrivate"
+            v-if="!contextMenu.isPrivate || store.isGroupContextShared(contextMenu.req.chatId)"
             type="button"
             class="mf-context-menu-item"
             @click="
@@ -1073,7 +1141,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>{{ t("sidebar.menu.topicShare") }}</span>
+            <span>{{ contextMenu.isPrivate ? t("sidebar.menu.privateTopicShare") : t("sidebar.menu.topicShare") }}</span>
             <span class="mf-context-menu-state">
               {{ store.isGroupContextShared(contextMenu.req.chatId) ? t("common.on") : t("common.off") }}
             </span>
@@ -1231,6 +1299,24 @@ function statusBadgeLabel(status: RequirementStatus): string {
           <div class="mf-context-menu-head">
             {{ contextMenu.bot.avatar || "🤖" }} {{ contextMenu.bot.name }}
           </div>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            data-testid="sidebar-menu-rename-bot-btn"
+            @click="startRenameBot(contextMenu.bot)"
+          >
+            <span>{{ t("sidebar.menu.privateRenameBot") }}</span>
+          </button>
+          <button
+            v-if="store.isBotNameCustomized(contextMenu.bot.id)"
+            type="button"
+            class="mf-context-menu-item"
+            data-testid="sidebar-menu-reset-bot-name-btn"
+            @click="void handleResetBotName(contextMenu.bot.id)"
+          >
+            <span>{{ t("sidebar.menu.privateResetBotName") }}</span>
+          </button>
+          <div class="mf-context-menu-sep" />
           <button
             type="button"
             class="mf-context-menu-item"

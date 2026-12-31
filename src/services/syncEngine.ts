@@ -1315,7 +1315,14 @@ export function mergeSyncStates(input: {
       }
       const existing = projectMap.get(rp.id);
       if (!existing || isoNewerOrEqual(rp.updatedAt, existing.updatedAt)) {
-        if (!existing || existing.updatedAt !== rp.updatedAt || existing.name !== rp.name || existing.background !== rp.background || existing.archived !== rp.archived) {
+        if (
+          !existing ||
+          existing.updatedAt !== rp.updatedAt ||
+          existing.groupId !== rp.groupId ||
+          existing.name !== rp.name ||
+          existing.background !== rp.background ||
+          existing.archived !== rp.archived
+        ) {
           changed = true;
         }
         const bound = nextLocalPaths[rp.id];
@@ -1346,7 +1353,13 @@ export function mergeSyncStates(input: {
       }
       const existing = reqMap.get(rr.id);
       if (!existing || isoNewerOrEqual(rr.updatedAt, existing.updatedAt)) {
-        if (!existing || existing.updatedAt !== rr.updatedAt || existing.title !== rr.title || existing.status !== rr.status) {
+        if (
+          !existing ||
+          existing.updatedAt !== rr.updatedAt ||
+          existing.groupId !== rr.groupId ||
+          existing.title !== rr.title ||
+          existing.status !== rr.status
+        ) {
           changed = true;
         }
         reqMap.set(rr.id, { ...rr });

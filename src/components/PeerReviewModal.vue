@@ -67,7 +67,7 @@ const availableModelsForChat = computed<
     store.activeChatId ||
     "";
   let pool: BotConfig[] = store.enabledModels;
-  if (chatId.startsWith("grp:")) {
+  if (chatId && !store.isChatPrivate(chatId)) {
     const grp =
       store.groups.find((g) => `grp:${g.id}` === chatId) ||
       (() => {

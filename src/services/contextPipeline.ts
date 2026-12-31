@@ -414,7 +414,8 @@ export function buildContextPlan(
     });
   }
 
-  const shareGroup = Boolean(opts?.shareGroupContext) && !opts?.isPrivate;
+  const isBareDmChat = Boolean(opts?.isPrivate) && chatId.startsWith("dm:") && !chatId.includes(":req:");
+  const shareGroup = Boolean(opts?.shareGroupContext) && !isBareDmChat;
   const { anchorIndex, anchorSummary: rawAnchorSummary, anchorMessage } = findActiveContextAnchor(scoped);
   const sliceAfterAnchor = scoped.slice(anchorIndex + 1);
 
