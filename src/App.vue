@@ -11,6 +11,7 @@ import SearchDrawer from "@/components/SearchDrawer.vue";
 import TaskDrawer from "@/components/TaskDrawer.vue";
 import GroupSettingsModal from "@/components/GroupSettingsModal.vue";
 import ProjectModal from "@/components/ProjectModal.vue";
+import MoveProjectModal from "@/components/MoveProjectModal.vue";
 import ImportProjectsModal from "@/components/ImportProjectsModal.vue";
 import LightboxModal from "@/components/LightboxModal.vue";
 import AppUpdateModal from "@/components/AppUpdateModal.vue";
@@ -387,6 +388,7 @@ onBeforeUnmount(() => {
         openImportProjects('scan');
       "
     />
+    <MoveProjectModal />
     <ImportProjectsModal
       :open="importModalOpen"
       :initial-tab="importModalTab"

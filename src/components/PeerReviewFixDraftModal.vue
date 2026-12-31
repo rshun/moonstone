@@ -142,7 +142,7 @@ const liveDraftPreview = computed(() => {
     chatMessages: store.activeMessages,
     includeOriginalQuestion: includeOriginalQuestion.value,
     userExtraNote: userExtraNote.value,
-    isGroupChat: !session.chatId.startsWith("dm:"),
+    isGroupChat: !store.isChatPrivate(session.chatId),
     existingComposerText: existingComposerText.value,
     locale: locale.value,
   });

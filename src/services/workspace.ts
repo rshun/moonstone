@@ -400,17 +400,121 @@ export function reorderById<T extends { id: string }>(
   return next;
 }
 
+export interface ResolvedChatScopeInfo {
+  isPrivate: boolean;
+  isTopicChat: boolean;
+  scope: string;
+  ownerBotId: string | null;
+  groupId: string | null;
+  requirement?: Pick<RequirementItem, "chatId" | "groupId"> & Partial<RequirementItem>;
+}
+
+export function resolveChatScopeInfo<
+  T extends Pick<RequirementItem, "chatId" | "groupId">,
+>(chatId: string, requirements: ReadonlyArray<T>): ResolvedChatScopeInfo {
+  if (!chatId) {
+    return {
+      isPrivate: false,
+      isTopicChat: false,
+      scope: "",
+      ownerBotId: null,
+      groupId: null,
+    };
+  }
+  const req = requirements.find((r) => r.chatId === chatId);
+  if (req) {
+    const scope = req.groupId;
+    const isPrivate = scope.startsWith("dm:");
+    return {
+      isPrivate,
+      isTopicChat: true,
+      scope,
+      ownerBotId: isPrivate ? scope.slice("dm:".length) : null,
+      groupId: isPrivate ? null : scope,
+      requirement: req,
+    };
+  }
+  if (chatId.startsWith("grp:") || chatId.includes(":req:")) {
+    if (chatId.startsWith("dm:")) {
+      const dmRest = chatId.slice("dm:".length);
+      const ownerBotId = dmRest.split(":proj:")[0] || dmRest;
+      return {
+        isPrivate: true,
+        isTopicChat: true,
+        scope: `dm:${ownerBotId}`,
+        ownerBotId,
+        groupId: null,
+      };
+    }
+    const parts = chatId.split(":");
+    const gid = chatId.startsWith("grp:") && parts.length >= 4 ? parts[1] : null;
+    return {
+      isPrivate: false,
+      isTopicChat: true,
+      scope: gid || "",
+      ownerBotId: null,
+      groupId: gid,
+    };
+  }
+  if (chatId.startsWith("dm:")) {
+    const ownerBotId = chatId.slice("dm:".length);
+    return {
+      isPrivate: true,
+      isTopicChat: false,
+      scope: chatId,
+      ownerBotId,
+      groupId: null,
+    };
+  }
+  return {
+    isPrivate: false,
+    isTopicChat: false,
+    scope: chatId,
+    ownerBotId: null,
+    groupId: null,
+  };
+}
+
+export function hasProjectNameConflict(
+  candidateName: string,
+  existingNames: ReadonlyArray<string>,
+): boolean {
+  const clean = candidateName.trim().toLowerCase();
+  if (!clean) return false;
+  return existingNames.some((n) => n.trim().toLowerCase() === clean);
+}
+
+export function suggestMovedProjectName(
+  baseName: string,
+  existingNames: ReadonlyArray<string>,
+  fallback = "Project",
+): { conflict: boolean; suggestedName: string } {
+  const clean = baseName.trim() || fallback;
+  const used = new Set(existingNames.map((s) => s.trim().toLowerCase()).filter(Boolean));
+  if (!used.has(clean.toLowerCase())) {
+    return { conflict: false, suggestedName: clean };
+  }
+  const stemMatch = clean.match(/^(.*?)\s*\((\d+)\)$/);
+  const stem = stemMatch && stemMatch[1].trim() ? stemMatch[1].trim() : clean;
+  let idx = 2;
+  while (used.has(`${stem} (${idx})`.toLowerCase())) {
+    idx += 1;
+  }
+  return { conflict: true, suggestedName: `${stem} (${idx})` };
+}
+
 export function resolveChatGroupId(
   chatId: string,
   requirements: ReadonlyArray<Pick<RequirementItem, "chatId" | "groupId">>,
   groups: ReadonlyArray<Pick<DefaultGroupConfig, "id">>,
   fallbackGroupId?: string,
 ): string | null {
-  if (!chatId || chatId.startsWith("dm:")) return null;
+  if (!chatId) return null;
   const req = requirements.find((r) => r.chatId === chatId);
-  if (req?.groupId && !req.groupId.startsWith("dm:")) {
-    return req.groupId;
+  if (req) {
+    return req.groupId.startsWith("dm:") ? null : req.groupId;
   }
+  if (chatId.startsWith("dm:")) return null;
   if (chatId.startsWith("grp:")) {
     const parts = chatId.split(":");
     if (parts.length >= 4 && groups.some((g) => g.id === parts[1])) {
@@ -1023,8 +1127,11 @@ export function validateChatDispatchTarget(params: {
     return { ok: false, reason: "wrong_bot_kind", bot };
   }
 
-  const isPrivate = chatId.startsWith("dm:");
-  const isTopicChat = chatId.startsWith("grp:") || chatId.includes(":req:");
+  const isTopicChat =
+    requirements.some((r) => r.chatId === chatId) ||
+    chatId.startsWith("grp:") ||
+    chatId.includes(":req:");
+  let isPrivate = chatId.startsWith("dm:");
   let groupId: string | null = null;
   let req: RequirementItem | undefined;
   let proj: ProjectItem | undefined;
@@ -1035,16 +1142,13 @@ export function validateChatDispatchTarget(params: {
     if (!req || !proj || req.projectId !== proj.id || proj.groupId !== req.groupId) {
       return { ok: false, reason: "invalid_topic_context", bot };
     }
+    isPrivate = req.groupId.startsWith("dm:");
     if (isPrivate) {
-      const dmRest = chatId.slice("dm:".length);
-      const ownerBotId = dmRest.split(":proj:")[0] || dmRest;
-      if (ownerBotId !== bot.id || req.groupId !== `dm:${bot.id}`) {
+      const ownerBotId = req.groupId.slice("dm:".length);
+      if (ownerBotId !== bot.id) {
         return { ok: false, reason: "not_member", bot };
       }
     } else {
-      if (req.groupId.startsWith("dm:")) {
-        return { ok: false, reason: "invalid_topic_context", bot };
-      }
       groupId = req.groupId;
       const grp = groups.find((g) => g.id === groupId);
       if (!grp || !grp.botIds.includes(bot.id)) {

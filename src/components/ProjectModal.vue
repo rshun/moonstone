@@ -45,6 +45,15 @@ const archived = ref(false);
 const confirmingDelete = ref(false);
 
 const targetScope = computed(() => props.editingProject?.groupId ?? store.projectScope);
+const modalScopeLabel = computed(() => {
+  const scope = targetScope.value;
+  if (scope.startsWith("dm:")) {
+    const bot = store.bots.find((b) => b.id === scope.slice(3));
+    return bot?.name || store.activeBot?.name || "AI";
+  }
+  const grp = store.groups.find((g) => g.id === scope) ?? store.group;
+  return displayGroupName(grp);
+});
 const isCreatingPrivateProject = computed(
   () => !props.editingProject && targetScope.value.startsWith("dm:"),
 );
@@ -221,7 +230,7 @@ async function handleSave(): Promise<void> {
       <div class="mf-modal-header">
         <h3>
           {{ editingProject ? t("projectModal.titleEdit") : t("projectModal.titleNew") }} ·
-          {{ store.isPrivate ? (store.activeBot?.name || "AI") : displayGroupName(store.group) }}
+          {{ modalScopeLabel }}
         </h3>
         <div style="display: inline-flex; align-items: center; gap: 8px">
           <button
@@ -382,6 +391,17 @@ async function handleSave(): Promise<void> {
 
       <div class="mf-modal-footer">
         <template v-if="editingProject">
+          <button
+            type="button"
+            class="mf-btn"
+            data-testid="project-modal-move-btn"
+            @click="
+              store.openMoveProjectModal(editingProject);
+              emit('close');
+            "
+          >
+            {{ t("projectModal.moveBtn") }}
+          </button>
           <button
             type="button"
             class="mf-btn"

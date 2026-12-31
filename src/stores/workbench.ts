@@ -180,6 +180,7 @@ import {
   describeDispatchRecipient,
   evaluateChannelWriteScope,
   findRegenerateTriggerUserMessage,
+  hasProjectNameConflict,
   isBotBusyInChat,
   isChatTargetStillAlive,
   migrateActiveTargetOnGroupDelete,
@@ -190,9 +191,11 @@ import {
   remapForkedTurnAdoptions,
   reorderById,
   resolveChatGroupId,
+  resolveChatScopeInfo,
   resolveLiveDispatchableBot,
   resolveTopicForkOriginLink,
   sanitizeTopicForkOrigin,
+  suggestMovedProjectName,
   summarizeForkPointExcerpt,
   tryReserveSequentialQueue,
   validateChatDispatchTarget,
@@ -211,8 +214,10 @@ import {
   enableEngineSubModel,
   ensureAndMigrateEngines,
   findBotForEngineModel,
+  formatEngineModelDisplayName,
   isSharedSecretReferenced,
   listOwnedPrivateProjects,
+  normalizeModelKeyForEngine,
   replaceEngineSubModel,
   syncBotsWithEngine,
 } from "@/services/engines";
@@ -837,7 +842,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.4.3");
+  const appVersion = ref<string>("1.4.4");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1250,9 +1255,21 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   const activeChatId = computed(() => activeTarget.value?.chatId || "");
 
+  function getChatScopeInfo(chatId: string) {
+    return resolveChatScopeInfo(chatId, requirements.value);
+  }
+
+  function isChatPrivate(chatId: string): boolean {
+    return resolveChatScopeInfo(chatId, requirements.value).isPrivate;
+  }
+
   const projectScope = computed(() => {
     const target = activeTarget.value;
     if (target?.kind === "dm") return dmChatId(target.botId);
+    if (target?.kind === "requirement") {
+      const liveReq = requirements.value.find((r) => r.id === target.requirementId);
+      if (liveReq?.groupId) return liveReq.groupId;
+    }
     if (target?.groupId) return target.groupId;
     return groups.value.some((g) => g.id === activeGroupScope.value)
       ? activeGroupScope.value
@@ -1866,7 +1883,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void refreshSyncPassphraseStatus();
     }
     rescheduleSyncPollTimer();
-    void getAppVersionNative("1.4.3").then((ver) => {
+    void getAppVersionNative("1.4.4").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     if (typeof window !== "undefined") {
@@ -2932,7 +2949,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           items: projectMemories.value,
           projectId: proj.id,
           botId: pickedBot.id,
-          isPrivate: cid.startsWith("dm:"),
+          isPrivate: isChatPrivate(cid),
           isTopicChat: Boolean(req),
           shareGroupContext: isGroupContextShared(cid),
           explicitMemoryIds: opts?.selectedMemoryIds,
@@ -2947,7 +2964,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       projectBackground: projectBackground || undefined,
       projectMemorySection: memSel?.formattedSection || undefined,
       shareGroupContext: isGroupContextShared(cid),
-      isPrivate: cid.startsWith("dm:"),
+      isPrivate: isChatPrivate(cid),
       peerPolicy: opts?.overridePeerPolicy ?? getEffectivePeerReplyPolicy(cid),
       budgetPreset: contextBudgetPreset.value,
       draftMessage: opts?.draftMessage,
@@ -2998,7 +3015,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           items: projectMemories.value,
           projectId: proj.id,
           botId: pickedBot.id,
-          isPrivate: cid.startsWith("dm:"),
+          isPrivate: isChatPrivate(cid),
           isTopicChat: Boolean(req),
           shareGroupContext: isGroupContextShared(cid),
           includeProjectBg: includeBg,
@@ -3011,7 +3028,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       projectBackground: projectBackground || undefined,
       projectMemorySection: memSel?.formattedSection || undefined,
       shareGroupContext: isGroupContextShared(cid),
-      isPrivate: cid.startsWith("dm:"),
+      isPrivate: isChatPrivate(cid),
       peerPolicy: opts?.overridePeerPolicy ?? getEffectivePeerReplyPolicy(cid),
       budgetPreset: contextBudgetPreset.value,
       draftMessage: opts?.draftMessage,
@@ -3206,10 +3223,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       return;
     }
     const history = getContextSourceMessagesSync(chatId);
+    const scopeInfo = getChatScopeInfo(chatId);
     const tempShared = createSharedPreviewMaterials({
       chatId,
-      isPrivate: chatId.startsWith("dm:"),
-      isTopicChat: !chatId.startsWith("dm:"),
+      isPrivate: scopeInfo.isPrivate,
+      isTopicChat: scopeInfo.isTopicChat,
       rawUserText: "",
       projectBgEnabled: isChatProjectBackgroundEnabled(chatId),
       shareGroupContext: isGroupContextShared(chatId),
@@ -3321,7 +3339,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }): Promise<SendSnapshotBundle | null> {
     const cid = params.chatId || activeChatId.value;
     if (!cid) return null;
-    const privateChat = cid.startsWith("dm:");
+    const scopeInfo = getChatScopeInfo(cid);
+    const privateChat = scopeInfo.isPrivate;
     const req = requirements.value.find((r) => r.chatId === cid);
     const proj = req ? projects.value.find((p) => p.id === req.projectId) ?? null : null;
     const workDir = proj?.workDir?.trim() || "";
@@ -3334,7 +3353,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const candidates = cid === activeChatId.value
         ? chatBots.value
         : privateChat
-          ? bots.value.filter((b) => dmChatId(b.id) === cid)
+          ? bots.value.filter((b) => b.id === scopeInfo.ownerBotId)
           : (() => {
               const gid = resolveGroupIdForChat(cid);
               const grp = groups.value.find((g) => g.id === gid);
@@ -3770,13 +3789,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       );
     };
 
+    const chatIsPrivate = resolveChatScopeInfo(chatId, requirements?.value ?? []).isPrivate;
     const nonFrozenMemSel =
       !frozenSnap && proj
         ? resolveProjectMemorySelection({
             items: projectMemories.value,
             projectId: proj.id,
             botId: bot.id,
-            isPrivate: chatId.startsWith("dm:"),
+            isPrivate: chatIsPrivate,
             isTopicChat: Boolean(req),
             shareGroupContext,
             includeProjectBg: Boolean(effectiveProjBg),
@@ -3803,7 +3823,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         : nonFrozenAnchorConflicts.length > 0,
       latestImages: effectiveImages,
       shareGroupContext,
-      isPrivate: chatId.startsWith("dm:"),
+      isPrivate: chatIsPrivate,
       peerPolicy,
       budgetPreset,
       cutoffMessageId: opts?.cutoffMessageId,
@@ -5652,6 +5672,45 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await saveState();
   }
 
+  function getDefaultBotDisplayName(botId: string): string {
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot) return "";
+    if (!bot.api) return bot.name;
+    const engine = engineProviders.value.find((e) => e.id === bot.providerId);
+    if (engine) {
+      const modelKey = normalizeModelKeyForEngine(engine.provider, bot.api.model);
+      return formatEngineModelDisplayName(engine, modelKey);
+    }
+    return bot.api.model ? `${bot.api.provider} · ${bot.api.model}` : bot.name;
+  }
+
+  function isBotNameCustomized(botId: string): boolean {
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot) return false;
+    const defName = getDefaultBotDisplayName(botId);
+    return Boolean(defName && bot.name.trim() !== defName.trim());
+  }
+
+  async function renameBot(botId: string, newName: string): Promise<boolean> {
+    const idx = bots.value.findIndex((b) => b.id === botId);
+    if (idx < 0) return false;
+    const clean = newName.trim() || getDefaultBotDisplayName(botId).trim();
+    if (!clean) return false;
+    if (bots.value[idx].name === clean) return true;
+    bots.value[idx] = {
+      ...bots.value[idx],
+      name: clean,
+    };
+    await saveState();
+    return true;
+  }
+
+  async function resetBotDefaultName(botId: string): Promise<boolean> {
+    const defName = getDefaultBotDisplayName(botId).trim();
+    if (!defName) return false;
+    return renameBot(botId, defName);
+  }
+
   async function setModelSidebarVisible(botId: string, visible: boolean): Promise<void> {
     const idx = bots.value.findIndex((b) => b.id === botId);
     if (idx < 0) return;
@@ -6433,7 +6492,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           : msgText("sendMessagesFromThisTopicToFor", targetMsgs.length, writerBot.name, modeLabel);
       pendingExternalSend.value = {
         chatId: params.chatId,
-        isGroup: !params.chatId.startsWith("dm:"),
+        isGroup: !resolveChatScopeInfo(params.chatId, requirements?.value ?? []).isPrivate,
         rawText: "",
         stagedFiles: [],
         forceLockOverride: false,
@@ -6992,7 +7051,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   function isGroupContextShared(chatId: string): boolean {
-    if (!chatId || chatId.startsWith("dm:")) return false;
+    if (!chatId) return false;
+    const scopeInfo = getChatScopeInfo(chatId);
+    if (scopeInfo.isPrivate) {
+      return Boolean(scopeInfo.isTopicChat && shareGroupContextByChat[chatId] === true);
+    }
     if (typeof shareGroupContextByChat[chatId] === "boolean") {
       return shareGroupContextByChat[chatId];
     }
@@ -7001,7 +7064,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   async function toggleChatGroupContext(chatId: string): Promise<void> {
-    if (!chatId || chatId.startsWith("dm:")) return;
+    if (!chatId) return;
+    const scopeInfo = getChatScopeInfo(chatId);
+    if (scopeInfo.isPrivate && !scopeInfo.isTopicChat) return;
     const next = !isGroupContextShared(chatId);
     shareGroupContextByChat[chatId] = next;
     await saveState();
@@ -7804,6 +7869,251 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void syncRequirementContext(r.id);
     }
     return saved;
+  }
+
+  const moveProjectModalTarget = ref<ProjectItem | null>(null);
+
+  function openMoveProjectModal(project: ProjectItem): void {
+    moveProjectModalTarget.value = project;
+  }
+
+  function closeMoveProjectModal(): void {
+    moveProjectModalTarget.value = null;
+  }
+
+  function getScopeProjectNames(scope: string, excludeProjectId?: string): string[] {
+    return projects.value
+      .filter((p) => !p.deletedAt && p.groupId === scope && p.id !== excludeProjectId)
+      .map((p) => p.name);
+  }
+
+  function isProjectBusyForMove(projectId: string): boolean {
+    if (!projectId) return false;
+    if (projectLocks[projectId]) return true;
+    const projReqs = requirements.value.filter((r) => r.projectId === projectId && !r.deletedAt);
+    const chatIdSet = new Set(projReqs.map((r) => r.chatId));
+    if (chatIdSet.size === 0) return false;
+    for (const cid of chatIdSet) {
+      if (sequentialQueues.has(cid) || meetingReportPending[cid]) return true;
+    }
+    if (Object.values(progressByKey).some((p) => chatIdSet.has(p.chatId))) return true;
+    if (
+      Array.from(apiPending.keys()).some((k) => {
+        const sepIdx = k.indexOf(":");
+        return sepIdx >= 0 && chatIdSet.has(k.slice(sepIdx + 1));
+      })
+    ) {
+      return true;
+    }
+    if (pendingExternalSend.value && chatIdSet.has(pendingExternalSend.value.chatId)) {
+      return true;
+    }
+    if (
+      pendingPeerReviewStage1.value &&
+      chatIdSet.has(pendingPeerReviewStage1.value.request.chatId)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  async function moveProjectToScope(params: {
+    projectId: string;
+    targetScope: string;
+    newName?: string;
+    shareHistory?: boolean;
+    resetReadOnly?: boolean;
+  }): Promise<{
+    ok: boolean;
+    reason?:
+      | "project_not_found"
+      | "same_scope"
+      | "target_invalid"
+      | "project_busy"
+      | "name_conflict"
+      | "empty_name";
+    project?: ProjectItem;
+    suggestedName?: string;
+  }> {
+    const idx = projects.value.findIndex((p) => p.id === params.projectId && !p.deletedAt);
+    if (idx < 0) {
+      return { ok: false, reason: "project_not_found" };
+    }
+    const proj = projects.value[idx];
+    const prevScope = proj.groupId;
+    const targetScope = (params.targetScope || "").trim();
+    if (!targetScope) {
+      return { ok: false, reason: "target_invalid" };
+    }
+    if (targetScope === prevScope) {
+      return { ok: false, reason: "same_scope" };
+    }
+
+    const targetIsPrivate = targetScope.startsWith("dm:");
+    let targetBotIdx = -1;
+    let targetGroup: DefaultGroupConfig | undefined;
+    if (targetIsPrivate) {
+      const targetBotId = targetScope.slice("dm:".length);
+      targetBotIdx = bots.value.findIndex((b) => b.id === targetBotId && b.enabled !== false);
+      if (targetBotIdx < 0) {
+        return { ok: false, reason: "target_invalid" };
+      }
+    } else {
+      targetGroup = groups.value.find((g) => g.id === targetScope);
+      if (!targetGroup) {
+        return { ok: false, reason: "target_invalid" };
+      }
+    }
+
+    if (isProjectBusyForMove(proj.id)) {
+      return { ok: false, reason: "project_busy" };
+    }
+
+    const desiredName = (params.newName !== undefined ? params.newName : proj.name).trim();
+    if (!desiredName) {
+      return { ok: false, reason: "empty_name" };
+    }
+    const existingNames = getScopeProjectNames(targetScope, proj.id);
+    if (hasProjectNameConflict(desiredName, existingNames)) {
+      const { suggestedName } = suggestMovedProjectName(desiredName, existingNames);
+      return { ok: false, reason: "name_conflict", suggestedName };
+    }
+
+    const now = new Date().toISOString();
+    if (targetIsPrivate && targetBotIdx >= 0) {
+      if (bots.value[targetBotIdx].inSidebar === false) {
+        bots.value[targetBotIdx] = {
+          ...bots.value[targetBotIdx],
+          inSidebar: true,
+        };
+      }
+      if (dmGroupFolded.value) {
+        dmGroupFolded.value = false;
+      }
+    } else if (!targetIsPrivate) {
+      groupFoldedById[targetScope] = false;
+      activeGroupScope.value = targetScope;
+    }
+
+    const nextWriteDirs = params.resetReadOnly ? [] : [...(proj.writeDirs || [])];
+    const updatedProj: ProjectItem = {
+      ...proj,
+      groupId: targetScope,
+      name: desiredName,
+      writeDirs: nextWriteDirs,
+      updatedAt: now,
+    };
+    projects.value[idx] = updatedProj;
+    if (localProjectPaths[proj.id] || updatedProj.workDir) {
+      localProjectPaths[proj.id] = {
+        workDir: updatedProj.workDir,
+        writeDirs: [...nextWriteDirs],
+      };
+    }
+
+    const movedReqs: RequirementItem[] = [];
+    requirements.value = requirements.value.map((r) => {
+      if (r.projectId !== proj.id) return r;
+      const nextReq: RequirementItem = {
+        ...r,
+        groupId: targetScope,
+        updatedAt: now,
+      };
+      movedReqs.push(nextReq);
+      return nextReq;
+    });
+
+    const enableHistoryRelay = params.shareHistory !== false;
+    for (const r of movedReqs) {
+      if (enableHistoryRelay) {
+        shareGroupContextByChat[r.chatId] = true;
+      } else if (targetIsPrivate) {
+        delete shareGroupContextByChat[r.chatId];
+      } else {
+        shareGroupContextByChat[r.chatId] = false;
+      }
+    }
+
+    const allowedTargetBotIds = targetIsPrivate
+      ? new Set([targetScope.slice("dm:".length)])
+      : new Set(targetGroup?.botIds ?? []);
+    if (projectModelOverrides[proj.id]) {
+      for (const bid of Object.keys(projectModelOverrides[proj.id])) {
+        if (!allowedTargetBotIds.has(bid)) {
+          delete projectModelOverrides[proj.id][bid];
+        }
+      }
+      if (Object.keys(projectModelOverrides[proj.id]).length === 0) {
+        delete projectModelOverrides[proj.id];
+      }
+    }
+    for (const r of movedReqs) {
+      if (topicModelOverrides[r.chatId]) {
+        for (const bid of Object.keys(topicModelOverrides[r.chatId])) {
+          if (!allowedTargetBotIds.has(bid)) {
+            delete topicModelOverrides[r.chatId][bid];
+          }
+        }
+        if (Object.keys(topicModelOverrides[r.chatId]).length === 0) {
+          delete topicModelOverrides[r.chatId];
+        }
+      }
+      if (topicReasoningOverrides[r.chatId]) {
+        for (const bid of Object.keys(topicReasoningOverrides[r.chatId])) {
+          if (!allowedTargetBotIds.has(bid)) {
+            delete topicReasoningOverrides[r.chatId][bid];
+          }
+        }
+        if (Object.keys(topicReasoningOverrides[r.chatId]).length === 0) {
+          delete topicReasoningOverrides[r.chatId];
+        }
+      }
+    }
+
+    const prevOwnerBotId = prevScope.startsWith("dm:") ? prevScope.slice("dm:".length) : null;
+    const nextOwnerBotId = targetIsPrivate ? targetScope.slice("dm:".length) : null;
+    if (prevOwnerBotId) {
+      projectMemories.value = projectMemories.value.map((mem) => {
+        if (
+          mem.projectId !== proj.id ||
+          mem.deletedAt ||
+          !Array.isArray(mem.allowedBotIds) ||
+          mem.allowedBotIds.length !== 1 ||
+          mem.allowedBotIds[0] !== prevOwnerBotId
+        ) {
+          return mem;
+        }
+        return {
+          ...mem,
+          allowedBotIds: nextOwnerBotId ? [nextOwnerBotId] : undefined,
+          updatedAt: now,
+        };
+      });
+    }
+
+    const firstAliveReq = movedReqs.find((r) => !r.deletedAt);
+    if (
+      activeTarget.value?.kind === "requirement" &&
+      activeTarget.value.projectId === proj.id
+    ) {
+      activeTarget.value = {
+        ...activeTarget.value,
+        groupId: targetScope,
+      };
+    } else if (firstAliveReq) {
+      await selectRequirement(firstAliveReq.id);
+    } else {
+      await selectProjectHome(targetScope);
+    }
+
+    await saveState();
+    scheduleSyncPush();
+
+    for (const r of movedReqs) {
+      void syncRequirementContext(r.id);
+    }
+
+    return { ok: true, project: updatedProj };
   }
 
   async function updateProjectIcon(projectId: string, icon: string): Promise<void> {
@@ -9332,11 +9642,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   function getAvailableModelsForChat(chatId: string): BotConfig[] {
     if (!chatId) return [];
-    if (chatId.startsWith("dm:")) {
-      const botId = chatId.slice(3);
-      const found = bots.value.find(
-        (b) => b.id === botId && b.enabled !== false && !b.remoteMissing && Boolean(b.api),
-      );
+    const scopeInfo = getChatScopeInfo(chatId);
+    if (scopeInfo.isPrivate) {
+      const botId = scopeInfo.ownerBotId;
+      const found = botId
+        ? bots.value.find(
+            (b) => b.id === botId && b.enabled !== false && !b.remoteMissing && Boolean(b.api),
+          )
+        : undefined;
       return found ? [found] : [];
     }
     const grpId = resolveChatGroupId(chatId, requirements.value, groups.value, group.value.id);
@@ -9381,7 +9694,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       return { ok: false, reason: "empty_selection" };
     }
 
-    const isGroup = !session.chatId.startsWith("dm:");
+    const isGroup = !isChatPrivate(session.chatId);
     const existingStoredDraft = chatDraftsByChat[session.chatId];
     const effectiveExistingText =
       params.liveComposerText !== undefined
@@ -9497,7 +9810,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (!params.confirmedExternal) {
       pendingExternalSend.value = {
         chatId: params.chatId,
-        isGroup: !params.chatId.startsWith("dm:"),
+        isGroup: !resolveChatScopeInfo(params.chatId, requirements?.value ?? []).isPrivate,
         rawText: "",
         stagedFiles: [],
         forceLockOverride: false,
@@ -11482,7 +11795,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       projectId: target.projectId,
       targetBotIds: botIds,
       query: params.query,
-      isPrivate: target.chatId.startsWith("dm:"),
+      isPrivate: isChatPrivate(target.chatId),
       isTopicChat: true,
       shareGroupContext: isGroupContextShared(target.chatId),
       deletedTombstones: deletedMemoryTombstones,
@@ -12601,6 +12914,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     deleteCustomCompatibleEngine,
     toggleEngineModelEnabled,
     softDisableModelEntry,
+    getChatScopeInfo,
+    isChatPrivate,
+    getDefaultBotDisplayName,
+    isBotNameCustomized,
+    renameBot,
+    resetBotDefaultName,
     setModelSidebarVisible,
     refreshEngineModels,
     replaceDeprecatedModel,
@@ -12635,6 +12954,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     onboardingModalOpen,
     openOnboardingWizard,
     dismissOnboardingWizard,
+    moveProjectModalTarget,
+    openMoveProjectModal,
+    closeMoveProjectModal,
+    getScopeProjectNames,
+    isProjectBusyForMove,
+    moveProjectToScope,
     saveProject,
     updateProjectIcon,
     toggleProjectArchive,
