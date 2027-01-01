@@ -1,3 +1,4 @@
+import { isPeerReviewCardMessage } from "./replyVersions.ts";
 import type { ChatMessage, UiLocale } from "@/types/workbench";
 
 export type CompareDisplayItem =
@@ -29,7 +30,7 @@ export function groupMessagesForDisplay(
     m.kind === "context_divider" ||
     m.senderType !== "bot" ||
     m.summaryMode === "meeting_report" ||
-    m.senderAvatar === "🎭" ||
+    isPeerReviewCardMessage(m) ||
     Boolean(isStandaloneCard?.(m));
 
   const out: CompareDisplayItem[] = [];

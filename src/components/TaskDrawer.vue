@@ -25,6 +25,7 @@ const { t, locale } = useI18n();
 const confirmedUnlockByAttempt = reactive<Record<string, boolean>>({});
 const rememberBasicByApproval = reactive<Record<string, boolean>>({});
 const skipWriteByApproval = reactive<Record<string, boolean>>({});
+const skipCrossQuoteByApproval = reactive<Record<string, boolean>>({});
 const busyActionByKey = reactive<Record<string, boolean>>({});
 
 const writeRecordByAttemptId = computed(() => {
@@ -118,12 +119,17 @@ async function handleApprove(app: SharedApprovalItem): Promise<void> {
     const skipWrite = Boolean(
       app.canSkipWriteConfirm && (skipWriteByApproval[app.approvalId] ?? false),
     );
+    const skipCrossQuote = Boolean(
+      app.canSkipCrossQuoteConfirm && (skipCrossQuoteByApproval[app.approvalId] ?? false),
+    );
     await store.approveSharedApproval(app.approvalId, {
       rememberBasicSend: remember,
       skipWriteConfirm: skipWrite,
+      skipCrossQuoteConfirm: skipCrossQuote,
     });
     delete rememberBasicByApproval[app.approvalId];
     delete skipWriteByApproval[app.approvalId];
+    delete skipCrossQuoteByApproval[app.approvalId];
   } finally {
     delete busyActionByKey[key];
   }
@@ -133,6 +139,7 @@ function handleReject(app: SharedApprovalItem): void {
   store.rejectSharedApproval(app.approvalId);
   delete rememberBasicByApproval[app.approvalId];
   delete skipWriteByApproval[app.approvalId];
+  delete skipCrossQuoteByApproval[app.approvalId];
 }
 </script>
 
@@ -319,6 +326,21 @@ function handleReject(app: SharedApprovalItem): void {
               "
             />
             <span>{{ t("tasks.skipWriteConfirmFutureCheckbox") }}</span>
+          </label>
+          <label
+            v-if="lookupApproval(item)!.canSkipCrossQuoteConfirm"
+            class="mf-checkbox-line mf-task-checkbox"
+          >
+            <input
+              type="checkbox"
+              data-testid="task-drawer-skip-cross-quote-checkbox"
+              :checked="skipCrossQuoteByApproval[lookupApproval(item)!.approvalId] ?? false"
+              @change="
+                skipCrossQuoteByApproval[lookupApproval(item)!.approvalId] =
+                  ($event.target as HTMLInputElement).checked
+              "
+            />
+            <span>{{ t("tasks.skipCrossQuoteConfirmFutureCheckbox") }}</span>
           </label>
           <label
             v-if="lookupApproval(item)!.canRememberBasicSend"

@@ -665,7 +665,8 @@ test("cold delete, newer message protection and patch replay across pulls", () =
     remoteOps, messagesByChat, bots: [], deletedMessageTombstones: {},
   });
   assert.deepEqual(merge([del]).deletedIdsByChat, { c: ["m"] });
-  assert.deepEqual(merge([del], { c: [{ ...message, updatedAt }] }).deletedIdsByChat, {});
+  // P-02 / BUG-04: Deletion tombstones unconditionally win over offline edits (Delete-Wins)
+  assert.deepEqual(merge([del], { c: [{ ...message, updatedAt }] }).deletedIdsByChat, { c: ["m"] });
   const waiting = merge([patch]).deferredPatches;
   assert.deepEqual(waiting, [patch]);
   const retry = merge([...JSON.parse(JSON.stringify(waiting)), add]);
@@ -905,7 +906,8 @@ test("P1-03: reconcileConcurrentMessageUpdate preserves local edits made during 
   const deletedTombstones = { m_conc: "2026-12-20T10:03:00.000Z" };
   assert.equal(isSuppressedByDeletionTombstone(remoteMerged, deletedTombstones), true);
   assert.equal(isSuppressedByDeletionTombstone(reconciled, deletedTombstones), true);
-  assert.equal(isSuppressedByDeletionTombstone(remoteMerged, { m_conc: "2026-12-20T09:59:00.000Z" }), false);
+  assert.equal(isSuppressedByDeletionTombstone(remoteMerged, { m_conc: "2026-12-20T09:59:00.000Z" }), true);
+  assert.equal(isSuppressedByDeletionTombstone(remoteMerged, {}), false);
 
   const wbSrc = fs.readFileSync(new URL("../src/stores/workbench.ts", import.meta.url), "utf8");
   assert.match(wbSrc, /if \(isSuppressedByDeletionTombstone\(candidate, deletedMessageTombstones\)\) \{\s*await deletePersistedMessagesByIds/);

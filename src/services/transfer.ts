@@ -17,7 +17,11 @@ import type {
   TopicExportBundle,
 } from "@/types/workbench";
 import type { DegradedMessageRecord } from "./messageHistory.ts";
-import { getMessageVersions, legacyVersionIdForMessage } from "./replyVersions.ts";
+import {
+  getMessageVersions,
+  isPeerReviewCardMessage,
+  legacyVersionIdForMessage,
+} from "./replyVersions.ts";
 import { remapSingleAdoptionRecordForFork, sanitizeTopicForkOrigin } from "./workspace.ts";
 
 export interface BotHandleLookup {
@@ -616,7 +620,9 @@ export function materializeImportedMessages(params: {
       ...(matchedBot
         ? {
             botId: matchedBot.id,
-            senderAvatar: matchedBot.avatar || raw.senderAvatar,
+            senderAvatar: isPeerReviewCardMessage(raw)
+              ? raw.senderAvatar
+              : matchedBot.avatar || raw.senderAvatar,
             senderColor: matchedBot.color || raw.senderColor,
           }
         : {}),

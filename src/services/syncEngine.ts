@@ -1,11 +1,18 @@
 import { msgText } from "../i18n/messages.ts";
+import { isDirect, isDirectModelDefault, validateDirectModel } from "./apiChat.ts";
 import { mergePeerReviewsForSync } from "./peerReview.ts";
 import { mergeProjectMemoriesForSync } from "./projectMemory.ts";
-import { mergeReplyVersionsUnion, mergeTurnAdoptionRecord } from "./replyVersions.ts";
+import {
+  isPeerReviewCardMessage,
+  mergeReplyVersionsUnion,
+  mergeTurnAdoptionRecord,
+  type KnownPeerReviewIdLookup,
+} from "./replyVersions.ts";
 import type {
   BotConfig,
   ChatMessage,
   LocalProjectPathBinding,
+  ModelOverrideSyncMeta,
   PeerReplyContextPolicy,
   PeerReviewSessionRecord,
   ProjectItem,
@@ -59,6 +66,7 @@ const KNOWN_V1_OP_TOP_KEYS = new Set<string>([
 
 const KNOWN_V1_PATCH_KEYS = new Set<string>([
   "excludeFromContext",
+  "manualExcludeFromContext",
   "summary",
   "summaryMode",
   "useAsContextAnchor",
@@ -92,6 +100,12 @@ const KNOWN_V1_MESSAGE_KEYS = new Set<string>([
   "attachments",
   "reactions",
   "excludeFromContext",
+  "manualExcludeFromContext",
+  "replyVersions",
+  "activeVersionId",
+  "activeVersionUpdatedAt",
+  "activeVersionOpId",
+  "adoptionRecord",
   "summary",
   "summaryMode",
   "summarySourceIds",
@@ -423,18 +437,32 @@ export async function prepareSyncOutboxBatch(
     passphrase: string;
     allowIncompatibleInIsolatedSpace?: boolean;
     capabilitySpec?: SyncCapabilitySpec;
+    maxBatchSize?: number;
   },
-): Promise<{ sentOpIds: string[]; outLines: string[]; heldLocalOnlyOpIds: string[] }> {
+): Promise<{
+  sentOpIds: string[];
+  outLines: string[];
+  heldLocalOnlyOpIds: string[];
+  hasMoreSendable: boolean;
+}> {
   const sentOpIds: string[] = [];
   const outLines: string[] = [];
   const heldLocalOnlyOpIds: string[] = [];
   const seenBatchIds = new Set<string>();
+  const batchCap =
+    typeof opts.maxBatchSize === "number" && Number.isFinite(opts.maxBatchSize) && opts.maxBatchSize > 0
+      ? Math.floor(opts.maxBatchSize)
+      : 0;
+  let hasMoreSendable = false;
+
   for (const op of outbox) {
     if (!opts.isStillValid()) {
       throw new SyncEpochAbortedError();
     }
     if (op.opId && seenBatchIds.has(op.opId)) {
-      sentOpIds.push(op.opId);
+      if (!hasMoreSendable) {
+        sentOpIds.push(op.opId);
+      }
       continue;
     }
     // SYNC-01: Block writing incompatible v2/unknown structures into the legacy v1 sync folder
@@ -446,6 +474,10 @@ export async function prepareSyncOutboxBatch(
         continue;
       }
     }
+    if (batchCap > 0 && outLines.length >= batchCap) {
+      hasMoreSendable = true;
+      continue;
+    }
     if (op.opId) seenBatchIds.add(op.opId);
     const opWithDev: SyncOpRecord = { ...op, deviceId: opts.deviceId };
     const rawLine = JSON.stringify(opWithDev);
@@ -453,7 +485,7 @@ export async function prepareSyncOutboxBatch(
     sentOpIds.push(op.opId);
     outLines.push(encoded);
   }
-  return { sentOpIds, outLines, heldLocalOnlyOpIds };
+  return { sentOpIds, outLines, heldLocalOnlyOpIds, hasMoreSendable };
 }
 
 export function syncOutboxForSpace(queues: Map<string, SyncOpRecord[]>, key: string): SyncOpRecord[] {
@@ -553,12 +585,10 @@ export function shouldPausePlaintextUpload(input: {
 }
 
 export function isSuppressedByDeletionTombstone(
-  msg: Pick<ChatMessage, "id" | "createdAt" | "updatedAt">,
+  msg: Pick<ChatMessage, "id" | "createdAt" | "updatedAt" | "deletedAt">,
   deletedMessageTombstones: Record<string, string>,
 ): boolean {
-  const tomb = deletedMessageTombstones[msg.id];
-  if (!tomb) return false;
-  return isoNewerOrEqual(tomb, msg.updatedAt || msg.createdAt);
+  return Boolean(msg.deletedAt || deletedMessageTombstones[msg.id]);
 }
 
 export function assertStreamPositionInvariants(pos: SyncStreamPosition): void {
@@ -1138,6 +1168,104 @@ export function sanitizeMessageForSync(
   };
 }
 
+function normalizeSyncBotHandle(raw?: string): string {
+  return (raw || "").trim().replace(/^@+/, "").toLowerCase();
+}
+
+function remapOverridesToHandlesForSync(
+  source: Record<string, Record<string, string>> | undefined,
+  handleByBotId: Record<string, string>,
+): Record<string, Record<string, string>> {
+  if (!source) return {};
+  const out: Record<string, Record<string, string>> = {};
+  for (const [scopeId, botMap] of Object.entries(source)) {
+    if (!scopeId || !botMap || typeof botMap !== "object") continue;
+    const mapped: Record<string, string> = {};
+    for (const [botId, rawModel] of Object.entries(botMap)) {
+      if (typeof rawModel !== "string") continue;
+      const key = normalizeSyncBotHandle(handleByBotId[botId]) || botId;
+      if (key) {
+        mapped[key] = rawModel;
+      }
+    }
+    if (Object.keys(mapped).length > 0) {
+      out[scopeId] = mapped;
+    }
+  }
+  return out;
+}
+
+function remapOverrideMetaToHandlesForSync(
+  source: Record<string, Record<string, ModelOverrideSyncMeta>> | undefined,
+  handleByBotId: Record<string, string>,
+): Record<string, Record<string, ModelOverrideSyncMeta>> {
+  if (!source) return {};
+  const out: Record<string, Record<string, ModelOverrideSyncMeta>> = {};
+  for (const [scopeId, botMap] of Object.entries(source)) {
+    if (!scopeId || !botMap || typeof botMap !== "object") continue;
+    const mapped: Record<string, ModelOverrideSyncMeta> = {};
+    for (const [botId, meta] of Object.entries(botMap)) {
+      if (!meta || typeof meta !== "object" || typeof meta.updatedAt !== "string") continue;
+      const key = normalizeSyncBotHandle(handleByBotId[botId]) || botId;
+      if (key) {
+        mapped[key] = meta.deleted
+          ? { updatedAt: meta.updatedAt, deleted: true }
+          : { updatedAt: meta.updatedAt };
+      }
+    }
+    if (Object.keys(mapped).length > 0) {
+      out[scopeId] = mapped;
+    }
+  }
+  return out;
+}
+
+function validateSyncedModelOverrideForBot(bot: BotConfig, rawModel: unknown): string | null {
+  if (!bot.api || bot.remoteMissing || typeof rawModel !== "string") return null;
+  const trimmed = rawModel.trim();
+  if (isDirect(bot.api.provider)) {
+    const normalized =
+      trimmed === "__cli_default__" || isDirectModelDefault(trimmed) ? "" : trimmed;
+    if (validateDirectModel(normalized)) return null;
+    const knownList = bot.api.cachedModels;
+    if (
+      normalized !== "" &&
+      Array.isArray(knownList) &&
+      knownList.length > 0 &&
+      !knownList.includes(normalized) &&
+      bot.api.model !== normalized
+    ) {
+      return null;
+    }
+    return normalized;
+  }
+  if (!trimmed || trimmed.length > 200 || trimmed.startsWith("-") || !/^[\x21-\x7e]+$/.test(trimmed)) {
+    return null;
+  }
+  const knownList = bot.api.cachedModels;
+  if (
+    Array.isArray(knownList) &&
+    knownList.length > 0 &&
+    !knownList.includes(trimmed) &&
+    bot.api.model !== trimmed
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function extractTopicIdsFromChatId(chatId: string): { projectId?: string; requirementId?: string } {
+  const m1 = /:proj:([^:]+):req:([^:]+)$/.exec(chatId);
+  if (m1) {
+    return { projectId: m1[1], requirementId: m1[2] };
+  }
+  const m2 = /^req:[^:]+:([^:]+):([^:]+)$/.exec(chatId);
+  if (m2) {
+    return { projectId: m2[1], requirementId: m2[2] };
+  }
+  return {};
+}
+
 export function buildSyncStateSnapshot(input: {
   deviceId: string;
   updatedAt?: string;
@@ -1150,12 +1278,16 @@ export function buildSyncStateSnapshot(input: {
   shareGroupContextByChat?: Record<string, boolean>;
   projectModelOverrides?: Record<string, Record<string, string>>;
   topicModelOverrides?: Record<string, Record<string, string>>;
+  projectModelOverrideMeta?: Record<string, Record<string, ModelOverrideSyncMeta>>;
+  topicModelOverrideMeta?: Record<string, Record<string, ModelOverrideSyncMeta>>;
   peerReplyPolicyByChat?: Record<string, PeerReplyContextPolicy>;
   promptPresets?: SystemPromptPreset[];
   turnAdoptionsByChat?: Record<string, Record<string, TurnAdoptionRecord>>;
   projectMemories?: ProjectMemoryItem[];
   deletedProjectMemories?: Record<string, string>;
   peerReviewsByMessageId?: Record<string, PeerReviewSessionRecord>;
+  bots?: BotConfig[];
+  botHandleLookup?: Record<string, string>;
 }): SyncDeviceState {
   const sanitizedProjects: ProjectItem[] = input.projects.map((p) => {
     const repoHint = inferRepoHintFromWorkDir(p.workDir, p.repoHint);
@@ -1166,6 +1298,49 @@ export function buildSyncStateSnapshot(input: {
       ...(repoHint ? { repoHint } : {}),
     };
   });
+
+  const handleByBotId: Record<string, string> = { ...(input.botHandleLookup || {}) };
+  for (const b of input.bots || []) {
+    const h = normalizeSyncBotHandle(b.api?.handle);
+    if (h && !handleByBotId[b.id]) {
+      handleByBotId[b.id] = h;
+    }
+  }
+
+  // BUG-03: Independently filter out peer reviews belonging to deleted/non-existent topics or projects
+  // so deleted topic reviews are never written into sync state snapshots.
+  const activeProjIds = new Set(input.projects.map((p) => p.id));
+  const activeReqIds = new Set(input.requirements.map((r) => r.id));
+  const activeReqChatIds = new Set(input.requirements.map((r) => r.chatId));
+  const isDeletedSnapshotChat = (chatId: string): boolean => {
+    if (!chatId) return true;
+    const { projectId, requirementId } = extractTopicIdsFromChatId(chatId);
+    if (projectId && input.deletedProjects?.[projectId] && !activeProjIds.has(projectId)) {
+      return true;
+    }
+    if (requirementId && input.deletedRequirements?.[requirementId] && !activeReqIds.has(requirementId)) {
+      return true;
+    }
+    if (!chatId.startsWith("dm:") && !activeReqChatIds.has(chatId)) {
+      return true;
+    }
+    return false;
+  };
+  const filteredPeerReviews: Record<string, PeerReviewSessionRecord> = {};
+  for (const [mid, rec] of Object.entries(input.peerReviewsByMessageId || {})) {
+    if (!rec || typeof rec !== "object") continue;
+    if (isDeletedSnapshotChat(rec.chatId)) continue;
+    filteredPeerReviews[mid] = JSON.parse(JSON.stringify(rec));
+  }
+
+  const mappedProjectOverrideMeta = remapOverrideMetaToHandlesForSync(
+    input.projectModelOverrideMeta,
+    handleByBotId,
+  );
+  const mappedTopicOverrideMeta = remapOverrideMetaToHandlesForSync(
+    input.topicModelOverrideMeta,
+    handleByBotId,
+  );
 
   return {
     schema: "moonstone.sync_state.v1",
@@ -1178,8 +1353,14 @@ export function buildSyncStateSnapshot(input: {
     chatSystemPrompts: input.chatSystemPrompts ? { ...input.chatSystemPrompts } : {},
     includeProjectBgByChat: input.includeProjectBgByChat ? { ...input.includeProjectBgByChat } : {},
     shareGroupContextByChat: input.shareGroupContextByChat ? { ...input.shareGroupContextByChat } : {},
-    projectModelOverrides: input.projectModelOverrides ? { ...input.projectModelOverrides } : {},
-    topicModelOverrides: input.topicModelOverrides ? { ...input.topicModelOverrides } : {},
+    projectModelOverrides: remapOverridesToHandlesForSync(input.projectModelOverrides, handleByBotId),
+    topicModelOverrides: remapOverridesToHandlesForSync(input.topicModelOverrides, handleByBotId),
+    ...(Object.keys(mappedProjectOverrideMeta).length > 0
+      ? { projectModelOverrideMeta: mappedProjectOverrideMeta }
+      : {}),
+    ...(Object.keys(mappedTopicOverrideMeta).length > 0
+      ? { topicModelOverrideMeta: mappedTopicOverrideMeta }
+      : {}),
     peerReplyPolicyByChat: input.peerReplyPolicyByChat ? { ...input.peerReplyPolicyByChat } : {},
     promptPresets: input.promptPresets ? input.promptPresets.map((p) => ({ ...p })) : [],
     ...(input.turnAdoptionsByChat
@@ -1191,8 +1372,8 @@ export function buildSyncStateSnapshot(input: {
     ...(input.deletedProjectMemories
       ? { deletedProjectMemories: { ...input.deletedProjectMemories } }
       : {}),
-    ...(input.peerReviewsByMessageId && Object.keys(input.peerReviewsByMessageId).length > 0
-      ? { peerReviewsByMessageId: JSON.parse(JSON.stringify(input.peerReviewsByMessageId)) }
+    ...(Object.keys(filteredPeerReviews).length > 0
+      ? { peerReviewsByMessageId: filteredPeerReviews }
       : {}),
   };
 }
@@ -1236,6 +1417,11 @@ export interface MergedSyncStateResult {
   requirements: RequirementItem[];
   projectMemories: ProjectMemoryItem[];
   peerReviewsByMessageId: Record<string, PeerReviewSessionRecord>;
+  turnAdoptionsByChat: Record<string, Record<string, TurnAdoptionRecord>>;
+  projectModelOverrides: Record<string, Record<string, string>>;
+  topicModelOverrides: Record<string, Record<string, string>>;
+  projectModelOverrideMeta: Record<string, Record<string, ModelOverrideSyncMeta>>;
+  topicModelOverrideMeta: Record<string, Record<string, ModelOverrideSyncMeta>>;
   localProjectPaths: Record<string, LocalProjectPathBinding>;
   deletedProjects: Record<string, string>;
   deletedRequirements: Record<string, string>;
@@ -1252,6 +1438,12 @@ export function mergeSyncStates(input: {
   localRequirements: RequirementItem[];
   localProjectMemories?: ProjectMemoryItem[];
   localPeerReviewsByMessageId?: Record<string, PeerReviewSessionRecord>;
+  localTurnAdoptionsByChat?: Record<string, Record<string, TurnAdoptionRecord>>;
+  localProjectModelOverrides?: Record<string, Record<string, string>>;
+  localTopicModelOverrides?: Record<string, Record<string, string>>;
+  localProjectModelOverrideMeta?: Record<string, Record<string, ModelOverrideSyncMeta>>;
+  localTopicModelOverrideMeta?: Record<string, Record<string, ModelOverrideSyncMeta>>;
+  bots?: BotConfig[];
   deletedMessages?: Record<string, string>;
   localProjectPaths: Record<string, LocalProjectPathBinding>;
   deletedProjects: Record<string, string>;
@@ -1315,16 +1507,6 @@ export function mergeSyncStates(input: {
       }
       const existing = projectMap.get(rp.id);
       if (!existing || isoNewerOrEqual(rp.updatedAt, existing.updatedAt)) {
-        if (
-          !existing ||
-          existing.updatedAt !== rp.updatedAt ||
-          existing.groupId !== rp.groupId ||
-          existing.name !== rp.name ||
-          existing.background !== rp.background ||
-          existing.archived !== rp.archived
-        ) {
-          changed = true;
-        }
         const bound = nextLocalPaths[rp.id];
         let workDir = bound?.workDir ?? existing?.workDir ?? "";
         const writeDirs = bound?.writeDirs ?? existing?.writeDirs ?? [];
@@ -1335,11 +1517,36 @@ export function mergeSyncStates(input: {
             nextLocalPaths[rp.id] = { workDir: autoDir, writeDirs: [] };
           }
         }
+        if (
+          !existing ||
+          existing.updatedAt !== rp.updatedAt ||
+          existing.groupId !== rp.groupId ||
+          existing.name !== rp.name ||
+          existing.icon !== rp.icon ||
+          existing.background !== rp.background ||
+          existing.archived !== rp.archived ||
+          existing.workDir !== workDir ||
+          (existing.repoHint || "") !== (rp.repoHint || "")
+        ) {
+          changed = true;
+        }
         projectMap.set(rp.id, {
           ...rp,
           workDir,
           writeDirs,
         });
+      } else if (!existing.workDir && input.matchedRepos) {
+        const effectiveHint = (existing.repoHint || rp.repoHint || "").trim().toLowerCase();
+        const autoDir = effectiveHint ? input.matchedRepos[effectiveHint] : undefined;
+        if (autoDir) {
+          nextLocalPaths[rp.id] = { workDir: autoDir, writeDirs: [...(existing.writeDirs || [])] };
+          projectMap.set(rp.id, {
+            ...existing,
+            workDir: autoDir,
+            ...(existing.repoHint || !rp.repoHint ? {} : { repoHint: rp.repoHint }),
+          });
+          changed = true;
+        }
       }
     }
 
@@ -1414,6 +1621,29 @@ export function mergeSyncStates(input: {
     }
   }
 
+  // Collect deleted topic chatIds across local and remote states (BUG-03)
+  const deadChatIds = new Set<string>();
+  for (const r of input.localRequirements) {
+    if (!reqMap.has(r.id) && (nextDeletedReq[r.id] || nextDeletedProj[r.projectId])) {
+      deadChatIds.add(r.chatId);
+    }
+  }
+  for (const rs of input.remoteStates) {
+    for (const rr of rs.requirements || []) {
+      if (!reqMap.has(rr.id) && (nextDeletedReq[rr.id] || nextDeletedProj[rr.projectId])) {
+        deadChatIds.add(rr.chatId);
+      }
+    }
+  }
+  const isDeletedChat = (chatId: string): boolean => {
+    if (!chatId) return false;
+    if (deadChatIds.has(chatId)) return true;
+    const { projectId, requirementId } = extractTopicIdsFromChatId(chatId);
+    if (projectId && nextDeletedProj[projectId] && !projectMap.has(projectId)) return true;
+    if (requirementId && nextDeletedReq[requirementId] && !reqMap.has(requirementId)) return true;
+    return false;
+  };
+
   const mergedMemories = mergeProjectMemoriesForSync({
     localMemories: input.localProjectMemories ?? [],
     localDeletedMemories: input.deletedProjectMemories ?? {},
@@ -1424,15 +1654,20 @@ export function mergeSyncStates(input: {
     changed = true;
   }
 
-  let mergedPeerReviews: Record<string, PeerReviewSessionRecord> = {
-    ...(input.localPeerReviewsByMessageId || {}),
-  };
+  let mergedPeerReviews: Record<string, PeerReviewSessionRecord> = mergePeerReviewsForSync({
+    localReviews: input.localPeerReviewsByMessageId,
+    deletedMessageTombstones: input.deletedMessages,
+    deletedChatIds: deadChatIds,
+    isDeletedChat,
+  });
   for (const rs of input.remoteStates) {
     if (rs.peerReviewsByMessageId && Object.keys(rs.peerReviewsByMessageId).length > 0) {
       mergedPeerReviews = mergePeerReviewsForSync({
         localReviews: mergedPeerReviews,
         remoteReviews: rs.peerReviewsByMessageId,
         deletedMessageTombstones: input.deletedMessages,
+        deletedChatIds: deadChatIds,
+        isDeletedChat,
       });
     }
   }
@@ -1443,11 +1678,228 @@ export function mergeSyncStates(input: {
     changed = true;
   }
 
+  // BUG-06: Merge cross-device turnAdoptionsByChat & prune deleted topics/projects
+  let mergedTurnAdoptions: Record<string, Record<string, TurnAdoptionRecord>> =
+    mergeTurnAdoptionsMaps(input.localTurnAdoptionsByChat, undefined);
+  for (const rs of input.remoteStates) {
+    if (rs.turnAdoptionsByChat && Object.keys(rs.turnAdoptionsByChat).length > 0) {
+      mergedTurnAdoptions = mergeTurnAdoptionsMaps(mergedTurnAdoptions, rs.turnAdoptionsByChat);
+    }
+  }
+  for (const cid of Object.keys(mergedTurnAdoptions)) {
+    if (isDeletedChat(cid)) {
+      delete mergedTurnAdoptions[cid];
+    }
+  }
+  if (
+    JSON.stringify(mergedTurnAdoptions) !==
+    JSON.stringify(input.localTurnAdoptionsByChat || {})
+  ) {
+    changed = true;
+  }
+
+  // BUG-07: Merge projectModelOverrides & topicModelOverrides with botHandle -> localBotId mapping,
+  // model validation, and per-entry LWW timestamps + deletion tombstones so subsequent edits and clears sync.
+  const parseOverrideMetaMs = (ts?: string | null): number => {
+    if (!ts) return 0;
+    const ms = Date.parse(ts);
+    return Number.isFinite(ms) ? ms : 0;
+  };
+  const nextProjectOverrides: Record<string, Record<string, string>> = {};
+  for (const [projId, map] of Object.entries(input.localProjectModelOverrides || {})) {
+    if (nextDeletedProj[projId] && !projectMap.has(projId)) continue;
+    if (map && typeof map === "object" && Object.keys(map).length > 0) {
+      nextProjectOverrides[projId] = { ...map };
+    }
+  }
+  const nextProjectOverrideMeta: Record<string, Record<string, ModelOverrideSyncMeta>> = {};
+  for (const [projId, map] of Object.entries(input.localProjectModelOverrideMeta || {})) {
+    if (nextDeletedProj[projId] && !projectMap.has(projId)) continue;
+    if (map && typeof map === "object" && Object.keys(map).length > 0) {
+      const copy: Record<string, ModelOverrideSyncMeta> = {};
+      for (const [bid, meta] of Object.entries(map)) {
+        if (meta && typeof meta.updatedAt === "string") {
+          copy[bid] = meta.deleted ? { updatedAt: meta.updatedAt, deleted: true } : { updatedAt: meta.updatedAt };
+        }
+      }
+      if (Object.keys(copy).length > 0) nextProjectOverrideMeta[projId] = copy;
+    }
+  }
+  const nextTopicOverrides: Record<string, Record<string, string>> = {};
+  for (const [cid, map] of Object.entries(input.localTopicModelOverrides || {})) {
+    if (isDeletedChat(cid)) continue;
+    if (map && typeof map === "object" && Object.keys(map).length > 0) {
+      nextTopicOverrides[cid] = { ...map };
+    }
+  }
+  const nextTopicOverrideMeta: Record<string, Record<string, ModelOverrideSyncMeta>> = {};
+  for (const [cid, map] of Object.entries(input.localTopicModelOverrideMeta || {})) {
+    if (isDeletedChat(cid)) continue;
+    if (map && typeof map === "object" && Object.keys(map).length > 0) {
+      const copy: Record<string, ModelOverrideSyncMeta> = {};
+      for (const [bid, meta] of Object.entries(map)) {
+        if (meta && typeof meta.updatedAt === "string") {
+          copy[bid] = meta.deleted ? { updatedAt: meta.updatedAt, deleted: true } : { updatedAt: meta.updatedAt };
+        }
+      }
+      if (Object.keys(copy).length > 0) nextTopicOverrideMeta[cid] = copy;
+    }
+  }
+  if (input.bots && input.bots.length > 0) {
+    const botByHandle = buildBotLookupByHandle(input.bots);
+    const botById = new Map(input.bots.map((b) => [b.id, b]));
+    const resolveLocalBot = (rawKey: string): BotConfig | undefined =>
+      botByHandle[normalizeSyncBotHandle(rawKey)] || botById.get(rawKey);
+
+    const applyRemoteScopedOverrides = (
+      targetOverrides: Record<string, Record<string, string>>,
+      targetMeta: Record<string, Record<string, ModelOverrideSyncMeta>>,
+      scopeId: string,
+      remoteMap: Record<string, string> | undefined,
+      remoteMetaMap: Record<string, ModelOverrideSyncMeta> | undefined,
+    ) => {
+      const rawBotKeys = new Set<string>([
+        ...Object.keys(remoteMap || {}),
+        ...Object.keys(remoteMetaMap || {}),
+      ]);
+      for (const rawBotKey of rawBotKeys) {
+        const localBot = resolveLocalBot(rawBotKey);
+        if (!localBot) continue;
+        const rMeta = remoteMetaMap?.[rawBotKey];
+        const hasRemoteVal = Boolean(
+          remoteMap && Object.prototype.hasOwnProperty.call(remoteMap, rawBotKey),
+        );
+        let candidateDeleted = false;
+        let candidateVal: string | null = null;
+        let candidateTs = "";
+        if (rMeta?.deleted) {
+          candidateDeleted = true;
+          candidateTs = typeof rMeta.updatedAt === "string" ? rMeta.updatedAt : "";
+        } else if (hasRemoteVal) {
+          const validModel = validateSyncedModelOverrideForBot(localBot, remoteMap![rawBotKey]);
+          if (validModel === null) continue;
+          candidateVal = validModel;
+          candidateTs = typeof rMeta?.updatedAt === "string" ? rMeta.updatedAt : "";
+        } else {
+          continue;
+        }
+
+        const hasCurVal = Boolean(
+          targetOverrides[scopeId] &&
+            Object.prototype.hasOwnProperty.call(targetOverrides[scopeId], localBot.id),
+        );
+        const curMeta = targetMeta[scopeId]?.[localBot.id];
+        const hasCur = hasCurVal || Boolean(curMeta);
+        const curMs = parseOverrideMetaMs(curMeta?.updatedAt);
+        const remMs = parseOverrideMetaMs(candidateTs);
+
+        let remoteWins = false;
+        if (!hasCur) {
+          remoteWins = true;
+        } else if (remMs > curMs) {
+          remoteWins = true;
+        } else if (remMs === curMs && remMs > 0) {
+          const curDeleted = Boolean(curMeta?.deleted && !hasCurVal);
+          if (candidateDeleted && !curDeleted) {
+            remoteWins = true;
+          } else if (!candidateDeleted && !curDeleted) {
+            const curVal = targetOverrides[scopeId]?.[localBot.id] ?? "";
+            if ((candidateVal ?? "") > curVal) {
+              remoteWins = true;
+            }
+          }
+        }
+
+        if (!remoteWins) continue;
+
+        if (candidateDeleted) {
+          if (targetOverrides[scopeId]) {
+            delete targetOverrides[scopeId][localBot.id];
+            if (Object.keys(targetOverrides[scopeId]).length === 0) {
+              delete targetOverrides[scopeId];
+            }
+          }
+          if (!targetMeta[scopeId]) targetMeta[scopeId] = {};
+          targetMeta[scopeId][localBot.id] = { updatedAt: candidateTs, deleted: true };
+        } else {
+          if (!targetOverrides[scopeId]) targetOverrides[scopeId] = {};
+          targetOverrides[scopeId][localBot.id] = candidateVal!;
+          if (candidateTs) {
+            if (!targetMeta[scopeId]) targetMeta[scopeId] = {};
+            targetMeta[scopeId][localBot.id] = { updatedAt: candidateTs };
+          } else if (targetMeta[scopeId]?.[localBot.id]?.deleted) {
+            delete targetMeta[scopeId][localBot.id];
+            if (Object.keys(targetMeta[scopeId]).length === 0) {
+              delete targetMeta[scopeId];
+            }
+          }
+        }
+      }
+      if (targetOverrides[scopeId] && Object.keys(targetOverrides[scopeId]).length === 0) {
+        delete targetOverrides[scopeId];
+      }
+    };
+
+    for (const rs of input.remoteStates) {
+      const projIds = new Set<string>([
+        ...Object.keys(rs.projectModelOverrides || {}),
+        ...Object.keys(rs.projectModelOverrideMeta || {}),
+      ]);
+      for (const projId of projIds) {
+        if (!projId) continue;
+        if (nextDeletedProj[projId] && !projectMap.has(projId)) continue;
+        if (!projectMap.has(projId)) continue;
+        applyRemoteScopedOverrides(
+          nextProjectOverrides,
+          nextProjectOverrideMeta,
+          projId,
+          rs.projectModelOverrides?.[projId],
+          rs.projectModelOverrideMeta?.[projId],
+        );
+      }
+
+      const topicIds = new Set<string>([
+        ...Object.keys(rs.topicModelOverrides || {}),
+        ...Object.keys(rs.topicModelOverrideMeta || {}),
+      ]);
+      for (const cid of topicIds) {
+        if (!cid) continue;
+        if (isDeletedChat(cid)) continue;
+        const { requirementId } = extractTopicIdsFromChatId(cid);
+        if (requirementId && !reqMap.has(requirementId)) continue;
+        applyRemoteScopedOverrides(
+          nextTopicOverrides,
+          nextTopicOverrideMeta,
+          cid,
+          rs.topicModelOverrides?.[cid],
+          rs.topicModelOverrideMeta?.[cid],
+        );
+      }
+    }
+  }
+  if (
+    JSON.stringify(nextProjectOverrides) !==
+      JSON.stringify(input.localProjectModelOverrides || {}) ||
+    JSON.stringify(nextTopicOverrides) !==
+      JSON.stringify(input.localTopicModelOverrides || {}) ||
+    JSON.stringify(nextProjectOverrideMeta) !==
+      JSON.stringify(input.localProjectModelOverrideMeta || {}) ||
+    JSON.stringify(nextTopicOverrideMeta) !==
+      JSON.stringify(input.localTopicModelOverrideMeta || {})
+  ) {
+    changed = true;
+  }
+
   return {
     projects: Array.from(projectMap.values()),
     requirements: Array.from(reqMap.values()),
     projectMemories: mergedMemories.memories,
     peerReviewsByMessageId: mergedPeerReviews,
+    turnAdoptionsByChat: mergedTurnAdoptions,
+    projectModelOverrides: nextProjectOverrides,
+    topicModelOverrides: nextTopicOverrides,
+    projectModelOverrideMeta: nextProjectOverrideMeta,
+    topicModelOverrideMeta: nextTopicOverrideMeta,
     localProjectPaths: nextLocalPaths,
     deletedProjects: nextDeletedProj,
     deletedRequirements: nextDeletedReq,
@@ -1471,7 +1923,14 @@ export function buildBotLookupByHandle(bots: BotConfig[]): Record<string, BotCon
   return map;
 }
 
-const patchFields = ["pinned", "excludeFromContext", "summary", "summaryMode", "useAsContextAnchor"] as const;
+const patchFields = [
+  "pinned",
+  "excludeFromContext",
+  "manualExcludeFromContext",
+  "summary",
+  "summaryMode",
+  "useAsContextAnchor",
+] as const;
 
 export function applySyncPatch(
   message: ChatMessage,
@@ -1555,6 +2014,7 @@ export function mergeSyncMessages(input: {
   remoteOps: SyncOpRecord[];
   deletedMessageTombstones: Record<string, string>;
   bots: BotConfig[];
+  knownPeerReviewIds?: KnownPeerReviewIdLookup;
 }): {
   messagesByChat: Record<string, ChatMessage[]>;
   deletedMessageTombstones: Record<string, string>;
@@ -1603,13 +2063,8 @@ export function mergeSyncMessages(input: {
       if (loc) {
         const list = byChat[loc.chatId] || [];
         const existing = list.find((m) => m.id === op.targetId);
-        // P-02: Deletion tombstones take precedence over bot reply chains & offline regenerations.
-        if (
-          existing &&
-          (isoNewerOrEqual(delTs, existing.updatedAt || existing.createdAt) ||
-            existing.senderType === "bot" ||
-            Boolean(existing.replyVersions?.length))
-        ) {
+        // P-02 / BUG-04: Deletion tombstones unconditionally take precedence over offline edits & regenerations.
+        if (existing) {
           byChat[loc.chatId] = list.filter((m) => m.id !== op.targetId);
           msgLoc.delete(op.targetId);
           touched.add(loc.chatId);
@@ -1633,14 +2088,24 @@ export function mergeSyncMessages(input: {
       const handle = (rawMsg.botHandle || "").trim().toLowerCase();
       const matchedBot = handle ? botByHandle[handle] : undefined;
       const { regenerateRecipientId: _dropRemoteApproval, ...cleanRawMsg } = rawMsg;
+      // BUG-11: Preserve peer review card identity (`🎭` avatar & review badge sender name)
+      // when aligning `botId` / `senderColor` against a local Bot by handle.
+      const preserveReviewCardIdentity = isPeerReviewCardMessage(
+        cleanRawMsg,
+        input.knownPeerReviewIds,
+      );
       const aligned: ChatMessage = {
         ...cleanRawMsg,
         seqId: 0,
         ...(matchedBot
           ? {
               botId: matchedBot.id,
-              senderName: matchedBot.name,
-              senderAvatar: matchedBot.avatar,
+              ...(preserveReviewCardIdentity
+                ? {}
+                : {
+                    senderName: matchedBot.name,
+                    senderAvatar: matchedBot.avatar,
+                  }),
               senderColor: matchedBot.color,
             }
           : {}),
@@ -1671,10 +2136,13 @@ export function mergeSyncMessages(input: {
     }
 
     if (op.op === "patch_message" && op.targetId && op.patch) {
+      // P-02 / BUG-10: Drop patches targeting any deleted message immediately instead of deferring forever.
+      if (nextTombstones[op.targetId]) {
+        continue;
+      }
       const loc = msgLoc.get(op.targetId);
       if (!loc) {
-        const tomb = nextTombstones[op.targetId];
-        if (!tomb || !isoNewerOrEqual(tomb, op.patch.updatedAt)) deferredPatches.push(op);
+        deferredPatches.push(op);
         continue;
       }
       if (op.chatId && op.chatId !== loc.chatId) continue;
@@ -1695,8 +2163,7 @@ export function mergeSyncMessages(input: {
   const remainingDeferred: SyncOpRecord[] = [];
   for (const op of deferredPatches) {
     if (!op.targetId || !op.patch) continue;
-    const tomb = nextTombstones[op.targetId];
-    if (tomb && isoNewerOrEqual(tomb, op.patch.updatedAt)) continue;
+    if (nextTombstones[op.targetId]) continue;
     const loc = msgLoc.get(op.targetId);
     if (!loc) {
       remainingDeferred.push(op);

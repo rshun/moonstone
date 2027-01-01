@@ -100,6 +100,10 @@ test("UI, store and service code do not introduce unlocalized Chinese strings", 
       if (file === "components/MessageList.vue" && line.includes(".includes(msg.senderName)")) continue;
       if (file === "utils/icons.ts" && /^\s*(label|name|desc):/.test(line)) continue;
       if (file === "services/compare.ts" && (line.trim().startsWith('"') || line.includes("questionBlock"))) continue;
+      if (
+        file === "services/replyVersions.ts" &&
+        /^\s*\/.*(?:匿名交叉评审\|Anonymous Review|Anonymous Cross-Review\\b\|匿名交叉评审).*\/[a-z]*;\s*$/.test(line)
+      ) continue;
       assert.fail(`${file}:${i + 1} requires a locale-aware string`);
     }
   }

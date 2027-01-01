@@ -23,6 +23,63 @@ export interface UndoAdoptionPreviewItem {
   keptExcludedManually: boolean;
 }
 
+export type KnownPeerReviewIdLookup =
+  | ReadonlySet<string>
+  | Readonly<Record<string, unknown>>
+  | null
+  | undefined;
+
+export interface ReconcileTurnAdoptionsOptions {
+  knownPeerReviewIds?: KnownPeerReviewIdLookup;
+  priorTurnAdoptions?: Record<string, TurnAdoptionRecord> | undefined;
+}
+
+const PEER_REVIEW_SENDER_PREFIX_RE =
+  /^(?:🎭\s*)?(?:匿名交叉评审|Anonymous Review|Anonymous Cross-Review)(?:\s*·|$)/iu;
+const PEER_REVIEW_CARD_HEADING_RE =
+  /^##\s*🎭\s*(?:Anonymous Cross-Review\b|匿名交叉评审)/u;
+
+/**
+ * Identifies an Anonymous Cross-Review card deterministically via `peerReviewsByMessageId`
+ * or intrinsic card markers (`🎭` avatar, review badge sender prefix, or card heading),
+ * even if cross-device bot-handle alignment previously overwrote `senderAvatar` / `senderName`.
+ */
+export function isPeerReviewCardMessage(
+  msg:
+    | (Pick<ChatMessage, "id"> &
+        Partial<Pick<ChatMessage, "senderType" | "senderAvatar" | "senderName" | "text">>)
+    | null
+    | undefined,
+  knownPeerReviewIds?: KnownPeerReviewIdLookup,
+): boolean {
+  if (!msg) return false;
+  if (knownPeerReviewIds && msg.id) {
+    if (knownPeerReviewIds instanceof Set) {
+      if ((knownPeerReviewIds as ReadonlySet<string>).has(msg.id)) return true;
+    } else if (
+      Object.prototype.hasOwnProperty.call(knownPeerReviewIds, msg.id) &&
+      Boolean((knownPeerReviewIds as Readonly<Record<string, unknown>>)[msg.id])
+    ) {
+      return true;
+    }
+  }
+  if (msg.senderAvatar === "🎭") return true;
+  if (
+    typeof msg.senderName === "string" &&
+    PEER_REVIEW_SENDER_PREFIX_RE.test(msg.senderName.trim())
+  ) {
+    return true;
+  }
+  if (
+    (!msg.senderType || msg.senderType === "bot") &&
+    typeof msg.text === "string" &&
+    PEER_REVIEW_CARD_HEADING_RE.test(msg.text.trimStart())
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /** Stable initial version ID for legacy single-version messages (P-07). */
 export function legacyVersionIdForMessage(msgId: string): string {
   return `v1:${msgId}`;
@@ -368,6 +425,7 @@ export function reconcileMessagesWithTurnAdoptions(
   messages: readonly ChatMessage[],
   turnAdoptions: Record<string, TurnAdoptionRecord> | undefined,
   deletedTombstones?: Record<string, string>,
+  options?: ReconcileTurnAdoptionsOptions,
 ): {
   messages: ChatMessage[];
   resolutions: Record<string, TurnAdoptionResolution>;
@@ -376,22 +434,50 @@ export function reconcileMessagesWithTurnAdoptions(
   const autoExcludedByAdoption = new Set<string>();
   const adoptedActiveVersionByMsgId = new Map<string, string>();
   const adoptedMsgIds = new Set<string>();
+  const managedByAdoptionIds = new Set<string>();
 
   for (const [turnKey, rec] of Object.entries(turnAdoptions || {})) {
     const res = evaluateTurnAdoption(messages, rec, deletedTombstones);
     resolutions[turnKey] = res;
     if (res.status === "adopted" && res.adoptedMessageId && res.adoptedVersionId) {
       adoptedMsgIds.add(res.adoptedMessageId);
+      managedByAdoptionIds.add(res.adoptedMessageId);
       adoptedActiveVersionByMsgId.set(res.adoptedMessageId, res.adoptedVersionId);
       for (const peerId of res.autoExcludedIds) {
+        if (!peerId) continue;
+        managedByAdoptionIds.add(peerId);
         if (peerId !== res.adoptedMessageId) {
           autoExcludedByAdoption.add(peerId);
         }
       }
+    } else if (res.status === "undone" || res.status === "deleted") {
+      if (rec.adoptedMessageId) managedByAdoptionIds.add(rec.adoptedMessageId);
+      for (const peerId of rec.autoExcludedIds || []) {
+        if (peerId) managedByAdoptionIds.add(peerId);
+      }
+    }
+  }
+
+  // BUG-13: Ensure peers previously excluded by a superseded adoption record are reconciled
+  // identically across both in-window and out-of-window message sets (unless waiting_sync).
+  for (const [turnKey, priorRec] of Object.entries(options?.priorTurnAdoptions || {})) {
+    if (!priorRec) continue;
+    if (resolutions[turnKey]?.status === "waiting_sync") continue;
+    if (priorRec.adoptedMessageId) {
+      managedByAdoptionIds.add(priorRec.adoptedMessageId);
+    }
+    for (const peerId of priorRec.autoExcludedIds || []) {
+      if (peerId) managedByAdoptionIds.add(peerId);
     }
   }
 
   const nextMessages = messages.map((msg) => {
+    // BUG-11 & BUG-13: Never alter peer review cards (including P-14 / R-02 / R-04 privacy-excluded
+    // cards) during turn adoption or undo reconciliation, even if a legacy/synced record listed them.
+    if (isPeerReviewCardMessage(msg, options?.knownPeerReviewIds)) {
+      return msg;
+    }
+
     let cur = msg;
     const forcedVer = adoptedActiveVersionByMsgId.get(cur.id);
     if (forcedVer && cur.activeVersionId !== forcedVer) {
@@ -402,11 +488,17 @@ export function reconcileMessagesWithTurnAdoptions(
       if (switched) cur = switched;
     }
 
+    // BUG-11 & BUG-13: Only reconcile exclusion state for messages explicitly managed by
+    // turn adoption records. Never alter unrelated messages.
+    if (!managedByAdoptionIds.has(cur.id)) {
+      return cur;
+    }
+
     const manualExcl = Boolean(cur.manualExcludeFromContext);
     const adoptedOut = autoExcludedByAdoption.has(cur.id);
     const effectiveExcl = adoptedMsgIds.has(cur.id)
       ? manualExcl
-      : manualExcl || adoptedOut || (cur.manualExcludeFromContext === undefined && Boolean(cur.excludeFromContext) && !hasAnyUndoTouching(turnAdoptions, cur.id));
+      : manualExcl || adoptedOut;
 
     if (Boolean(cur.excludeFromContext) !== effectiveExcl) {
       cur = { ...cur, excludeFromContext: effectiveExcl };
@@ -417,20 +509,58 @@ export function reconcileMessagesWithTurnAdoptions(
   return { messages: nextMessages, resolutions };
 }
 
-function hasAnyUndoTouching(
-  turnAdoptions: Record<string, TurnAdoptionRecord> | undefined,
-  msgId: string,
-): boolean {
-  if (!turnAdoptions) return false;
-  return Object.values(turnAdoptions).some(
-    (rec) => rec.action === "undo" && rec.autoExcludedIds.includes(msgId),
+/**
+ * Computes the complete set of adoption-induced `autoExcludedIds` when adopting `chosenMsgId`
+ * in a turn (BUG-05 & BUG-11). Preserves peers that were already auto-excluded by an earlier
+ * adoption in the same turn (e.g. Adopt A -> switch to Adopt B -> Undo B must still restore C),
+ * while never absorbing pre-excluded privacy cards or user manual exclusions.
+ */
+export function collectAutoExcludedPeerIdsForAdoption(params: {
+  chosenMsgId: string;
+  peerMessages: readonly ChatMessage[];
+  priorAdoption?: TurnAdoptionRecord | null;
+  knownPeerReviewIds?: KnownPeerReviewIdLookup;
+}): {
+  autoExcludedIds: string[];
+  newlyExcludedMessages: ChatMessage[];
+} {
+  const priorAutoSet = new Set<string>(
+    params.priorAdoption?.action === "adopt" ? params.priorAdoption.autoExcludedIds : [],
   );
+  const autoExcludedSet = new Set<string>();
+  const newlyExcludedMessages: ChatMessage[] = [];
+
+  for (const msg of params.peerMessages) {
+    if (
+      !msg ||
+      msg.deletedAt ||
+      msg.kind === "context_divider" ||
+      msg.id === params.chosenMsgId ||
+      isPeerReviewCardMessage(msg, params.knownPeerReviewIds)
+    ) {
+      continue;
+    }
+    if (!msg.excludeFromContext) {
+      autoExcludedSet.add(msg.id);
+      newlyExcludedMessages.push(msg);
+      continue;
+    }
+    if (!msg.manualExcludeFromContext && priorAutoSet.has(msg.id)) {
+      autoExcludedSet.add(msg.id);
+    }
+  }
+
+  return {
+    autoExcludedIds: Array.from(autoExcludedSet),
+    newlyExcludedMessages,
+  };
 }
 
 /** Builds the preview list of replies that will be restored when undoing an adoption (UX-03). */
 export function computeUndoAdoptionPreview(
   messages: readonly ChatMessage[],
   record: TurnAdoptionRecord | null | undefined,
+  knownPeerReviewIds?: KnownPeerReviewIdLookup,
 ): UndoAdoptionPreviewItem[] {
   if (!record || record.action !== "adopt") return [];
   const byId = new Map(messages.map((m) => [m.id, m]));
@@ -438,7 +568,7 @@ export function computeUndoAdoptionPreview(
   for (const peerId of record.autoExcludedIds) {
     if (peerId === record.adoptedMessageId) continue;
     const peer = byId.get(peerId);
-    if (!peer || peer.deletedAt) continue;
+    if (!peer || peer.deletedAt || isPeerReviewCardMessage(peer, knownPeerReviewIds)) continue;
     const keptExcludedManually = Boolean(peer.manualExcludeFromContext);
     items.push({
       messageId: peer.id,
