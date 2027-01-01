@@ -900,6 +900,7 @@ export interface PersistedWorkbenchState {
   desktopNotifications?: boolean;
   autoCheckUpdates?: boolean;
   externalSendAckBotIds?: string[];
+  skipLocalWriteConfirm?: boolean;
   chatSystemPrompts?: Record<string, string>;
   includeProjectBgByChat?: Record<string, boolean>;
   shareGroupContextByChat?: Record<string, boolean>;
@@ -911,6 +912,7 @@ export interface PersistedWorkbenchState {
   messageFontSize?: number;
   messageFontFamily?: string;
   closeToTray?: boolean;
+  preventSleep?: boolean;
   globalShortcut?: string;
   customShortcuts?: Record<string, string>;
   aiTimeoutMinutes?: number;
@@ -1551,6 +1553,7 @@ export interface SharedApprovalItem {
   writeDirs: string[];
   impactNote: string;
   canRememberBasicSend?: boolean;
+  canSkipWriteConfirm?: boolean;
   createdAt: string;
 }
 

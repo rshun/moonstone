@@ -2102,6 +2102,44 @@ onBeforeUnmount(() => {
                   {{ store.closeToTray ? t("settings.closeToTrayOn") : t("settings.closeToTrayOff") }}
                 </button>
               </div>
+
+              <!-- Prevent Sleep & Screen Off -->
+              <div class="mf-settings-row mf-settings-row-sub">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("settings.preventSleep") }}</div>
+                  <div class="mf-muted">{{ t("settings.preventSleepDesc") }}</div>
+                </div>
+                <button
+                  type="button"
+                  class="mf-btn"
+                  data-testid="settings-prevent-sleep-btn"
+                  :class="{ primary: store.preventSleep }"
+                  @click="void store.setPreventSleep(!store.preventSleep)"
+                >
+                  {{ store.preventSleep ? t("settings.preventSleepOn") : t("settings.preventSleepOff") }}
+                </button>
+              </div>
+
+              <!-- Confirm Before Local Writable Execution -->
+              <div class="mf-settings-row mf-settings-row-sub">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("settings.confirmBeforeLocalWrite") }}</div>
+                  <div class="mf-muted">{{ t("settings.confirmBeforeLocalWriteDesc") }}</div>
+                </div>
+                <button
+                  type="button"
+                  class="mf-btn"
+                  data-testid="settings-confirm-local-write-btn"
+                  :class="{ primary: !store.skipLocalWriteConfirm }"
+                  @click="void store.setSkipLocalWriteConfirm(!store.skipLocalWriteConfirm)"
+                >
+                  {{
+                    !store.skipLocalWriteConfirm
+                      ? t("settings.confirmBeforeLocalWriteOn")
+                      : t("settings.confirmBeforeLocalWriteOff")
+                  }}
+                </button>
+              </div>
             </section>
 
             <h4 class="mf-settings-group-heading">{{ t("settings.generalNotificationsTitle") }}</h4>
