@@ -38,6 +38,7 @@ const confirmingDeleteProjId = ref<string | null>(null);
 const confirmingDeleteReqId = ref<string | null>(null);
 
 const iconPickerTarget = ref<
+  | { kind: "bot"; id: string }
   | { kind: "project"; id: string }
   | { kind: "topic"; id: string }
   | { kind: "new-topic"; projectId: string }
@@ -265,6 +266,46 @@ function toggleProjectIconPicker(projectId: string): void {
     iconPickerTarget.value = null;
   } else {
     iconPickerTarget.value = { kind: "project", id: projectId };
+  }
+}
+
+function toggleBotIconPicker(botId: string): void {
+  closeContextMenu();
+  openProjectMenuId.value = null;
+  if (iconPickerTarget.value?.kind === "bot" && iconPickerTarget.value.id === botId) {
+    iconPickerTarget.value = null;
+  } else {
+    iconPickerTarget.value = { kind: "bot", id: botId };
+  }
+}
+
+async function selectBotIcon(botId: string, icon: string): Promise<void> {
+  const clean = icon.trim();
+  if (!clean) return;
+  const prev = store.bots.find((b) => b.id === botId)?.avatar || "";
+  const ok = await store.updateBotAvatar(botId, clean);
+  iconPickerTarget.value = null;
+  if (ok) {
+    const updated = store.bots.find((b) => b.id === botId);
+    if (updated && updated.avatar !== prev) {
+      store.showToast(
+        t("sidebar.toastBotIconUpdated", { name: updated.name, icon: updated.avatar }),
+      );
+    }
+  }
+}
+
+async function handleResetBotIcon(botId: string): Promise<void> {
+  closeContextMenu();
+  const prev = store.bots.find((b) => b.id === botId)?.avatar || "";
+  const ok = await store.resetBotDefaultAvatar(botId);
+  if (ok) {
+    const updated = store.bots.find((b) => b.id === botId);
+    if (updated && updated.avatar !== prev) {
+      store.showToast(
+        t("sidebar.toastBotIconReset", { name: updated.name, icon: updated.avatar }),
+      );
+    }
   }
 }
 
@@ -573,9 +614,17 @@ function statusBadgeLabel(status: RequirementStatus): string {
             {{ foldedBots[scope] ? "▸" : "▾" }}
           </button>
           <span v-else class="mf-collapse-spacer" aria-hidden="true" />
-          <BotAvatar class="mf-avatar" :bot-id="bot.id">
-            <span :class="botStatusDotClass(bot.id)" />
-          </BotAvatar>
+          <button
+            type="button"
+            class="mf-bot-avatar-btn"
+            data-testid="sidebar-bot-avatar-btn"
+            :title="t('sidebar.changeBotIcon')"
+            @click.stop="toggleBotIconPicker(bot.id)"
+          >
+            <BotAvatar class="mf-avatar" :bot-id="bot.id">
+              <span :class="botStatusDotClass(bot.id)" />
+            </BotAvatar>
+          </button>
           <div class="mf-bot-info">
             <div class="mf-bot-name-row">
               <input
@@ -627,6 +676,14 @@ function statusBadgeLabel(status: RequirementStatus): string {
             </button>
           </div>
         </div>
+        <IconPickerPopover
+          v-if="bot && iconPickerTarget?.kind === 'bot' && iconPickerTarget.id === bot.id"
+          :title="t('sidebar.selectBotIcon')"
+          :selected="bot.avatar || '🤖'"
+          default-category="ai"
+          @select="(ic) => void selectBotIcon(bot.id, ic)"
+          @close="iconPickerTarget = null"
+        />
       <div
         v-if="!bot || ((projects.length > 0 || hasArchived) && !foldedBots[scope])"
         :class="{ 'mf-private-projects': Boolean(bot) }"
@@ -1315,6 +1372,23 @@ function statusBadgeLabel(status: RequirementStatus): string {
             @click="void handleResetBotName(contextMenu.bot.id)"
           >
             <span>{{ t("sidebar.menu.privateResetBotName") }}</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            data-testid="sidebar-menu-change-bot-icon-btn"
+            @click="toggleBotIconPicker(contextMenu.bot.id)"
+          >
+            <span>{{ t("sidebar.menu.privateChangeBotIcon") }}</span>
+          </button>
+          <button
+            v-if="store.isBotAvatarCustomized(contextMenu.bot.id)"
+            type="button"
+            class="mf-context-menu-item"
+            data-testid="sidebar-menu-reset-bot-icon-btn"
+            @click="void handleResetBotIcon(contextMenu.bot.id)"
+          >
+            <span>{{ t("sidebar.menu.privateResetBotIcon") }}</span>
           </button>
           <div class="mf-context-menu-sep" />
           <button

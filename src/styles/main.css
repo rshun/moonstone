@@ -736,6 +736,24 @@ select {
   box-shadow: var(--shadow-card), 0 0 0 2px var(--accent-soft);
 }
 
+.mf-bot-avatar-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 10px;
+  transition: transform 0.14s ease, filter 0.14s ease;
+}
+
+.mf-bot-avatar-btn:hover {
+  transform: scale(1.07);
+  filter: brightness(1.06);
+}
+
 .mf-bot-avatar {
   display: inline-flex;
   align-items: center;

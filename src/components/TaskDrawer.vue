@@ -24,6 +24,7 @@ const { t, locale } = useI18n();
 
 const confirmedUnlockByAttempt = reactive<Record<string, boolean>>({});
 const rememberBasicByApproval = reactive<Record<string, boolean>>({});
+const skipWriteByApproval = reactive<Record<string, boolean>>({});
 const busyActionByKey = reactive<Record<string, boolean>>({});
 
 const writeRecordByAttemptId = computed(() => {
@@ -114,8 +115,15 @@ async function handleApprove(app: SharedApprovalItem): Promise<void> {
     const remember = Boolean(
       app.canRememberBasicSend && (rememberBasicByApproval[app.approvalId] ?? true),
     );
-    await store.approveSharedApproval(app.approvalId, { rememberBasicSend: remember });
+    const skipWrite = Boolean(
+      app.canSkipWriteConfirm && (skipWriteByApproval[app.approvalId] ?? false),
+    );
+    await store.approveSharedApproval(app.approvalId, {
+      rememberBasicSend: remember,
+      skipWriteConfirm: skipWrite,
+    });
     delete rememberBasicByApproval[app.approvalId];
+    delete skipWriteByApproval[app.approvalId];
   } finally {
     delete busyActionByKey[key];
   }
@@ -124,6 +132,7 @@ async function handleApprove(app: SharedApprovalItem): Promise<void> {
 function handleReject(app: SharedApprovalItem): void {
   store.rejectSharedApproval(app.approvalId);
   delete rememberBasicByApproval[app.approvalId];
+  delete skipWriteByApproval[app.approvalId];
 }
 </script>
 
@@ -296,6 +305,21 @@ function handleReject(app: SharedApprovalItem): void {
           <div class="mf-task-approval-impact">
             {{ lookupApproval(item)!.impactNote }}
           </div>
+          <label
+            v-if="lookupApproval(item)!.canSkipWriteConfirm"
+            class="mf-checkbox-line mf-task-checkbox"
+          >
+            <input
+              type="checkbox"
+              data-testid="task-drawer-skip-write-checkbox"
+              :checked="skipWriteByApproval[lookupApproval(item)!.approvalId] ?? false"
+              @change="
+                skipWriteByApproval[lookupApproval(item)!.approvalId] =
+                  ($event.target as HTMLInputElement).checked
+              "
+            />
+            <span>{{ t("tasks.skipWriteConfirmFutureCheckbox") }}</span>
+          </label>
           <label
             v-if="lookupApproval(item)!.canRememberBasicSend"
             class="mf-checkbox-line mf-task-checkbox"

@@ -17,10 +17,12 @@ const store = useWorkbenchStore();
 const { t, locale } = useI18n();
 const pending = computed(() => store.pendingExternalSend);
 const rememberBots = ref(true);
+const skipWriteConfirmFuture = ref(false);
 
 watch(pending, (val) => {
   if (val) {
     rememberBots.value = true;
+    skipWriteConfirmFuture.value = false;
   }
 });
 
@@ -53,7 +55,7 @@ function botExecutionPermLabel(bot: BotConfig): string {
 }
 
 async function handleConfirm(): Promise<void> {
-  await store.confirmPendingExternalSend(rememberBots.value);
+  await store.confirmPendingExternalSend(rememberBots.value, skipWriteConfirmFuture.value);
 }
 </script>
 
@@ -180,6 +182,19 @@ async function handleConfirm(): Promise<void> {
         <div class="mf-ops-hint-box">
           {{ t("extConfirm.safetyNote") }}
         </div>
+
+        <label
+          v-if="pending.requiresWriteConfirm"
+          class="mf-checkbox-line"
+          data-testid="ext-confirm-skip-write-line"
+        >
+          <input
+            v-model="skipWriteConfirmFuture"
+            type="checkbox"
+            data-testid="ext-confirm-skip-write-checkbox"
+          />
+          <span>{{ t("extConfirm.skipWriteConfirmFuture") }}</span>
+        </label>
 
         <label v-if="pending.firstTimeBots.length > 0" class="mf-checkbox-line">
           <input v-model="rememberBots" type="checkbox" />

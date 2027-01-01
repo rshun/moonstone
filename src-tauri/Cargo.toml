@@ -1,6 +1,6 @@
 [package]
 name = "moonstone"
-version = "1.4.4"
+version = "1.4.5"
 description = "Local-first multi-AI & multi-LLM desktop workbench orchestrating AI coding CLIs, Ollama/LM Studio, MCP, and cloud APIs"
 authors = ["moonstone"]
 license = "Apache-2.0"

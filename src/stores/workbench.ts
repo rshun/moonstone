@@ -391,6 +391,7 @@ import {
   sendNativeNotification,
   setNativeLanguage,
   setCloseToTrayNative,
+  setPreventSleepNative,
   setGlobalShortcutNative,
   setWebviewZoomNative,
   setWindowTitleNative,
@@ -842,7 +843,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.4.4");
+  const appVersion = ref<string>("1.4.5");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -959,6 +960,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const multiBotDispatchMode = ref<MultiBotDispatchMode>("sequential");
   const dmGroupFolded = ref<boolean>(false);
   const closeToTray = ref<boolean>(false);
+  const preventSleep = ref<boolean>(false);
+  const skipLocalWriteConfirm = ref<boolean>(false);
   const globalShortcut = ref<string>("");
   const globalShortcutError = ref<string>("");
   const customShortcuts = ref<Record<string, string>>({});
@@ -1372,6 +1375,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       desktopNotifications: desktopNotifications.value,
       autoCheckUpdates: autoCheckUpdates.value,
       externalSendAckBotIds: externalSendAckBotIds.value,
+      skipLocalWriteConfirm: skipLocalWriteConfirm.value,
       chatSystemPrompts: { ...chatSystemPrompts },
       includeProjectBgByChat: { ...includeProjectBgByChat },
       shareGroupContextByChat: { ...shareGroupContextByChat },
@@ -1383,6 +1387,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       messageFontSize: messageFontSize.value,
       messageFontFamily: messageFontFamily.value,
       closeToTray: closeToTray.value,
+      preventSleep: preventSleep.value,
       globalShortcut: globalShortcut.value || undefined,
       customShortcuts:
         Object.keys(customShortcuts.value).length > 0 ? { ...customShortcuts.value } : undefined,
@@ -1468,6 +1473,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     externalSendAckBotIds.value = Array.isArray(loaded.externalSendAckBotIds)
       ? loaded.externalSendAckBotIds.filter((id): id is string => typeof id === "string")
       : [];
+    skipLocalWriteConfirm.value = loaded.skipLocalWriteConfirm === true;
     if (loaded.chatSystemPrompts) {
       Object.assign(chatSystemPrompts, loaded.chatSystemPrompts);
     }
@@ -1600,6 +1606,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     multiBotDispatchMode.value = loaded.multiBotDispatchMode === "parallel" ? "parallel" : "sequential";
     dmGroupFolded.value = loaded.dmGroupFolded === true;
     closeToTray.value = loaded.closeToTray === true;
+    preventSleep.value = loaded.preventSleep === true;
     globalShortcut.value = typeof loaded.globalShortcut === "string" ? loaded.globalShortcut.trim() : "";
     customShortcuts.value =
       loaded.customShortcuts && typeof loaded.customShortcuts === "object"
@@ -1632,6 +1639,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void loadSystemFonts(false);
     }
     void setCloseToTrayNative(closeToTray.value);
+    void setPreventSleepNative(preventSleep.value).catch(() => {});
     if (globalShortcut.value) {
       void setGlobalShortcutNative(globalShortcut.value)
         .then((applied) => {
@@ -1883,7 +1891,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void refreshSyncPassphraseStatus();
     }
     rescheduleSyncPollTimer();
-    void getAppVersionNative("1.4.4").then((ver) => {
+    void getAppVersionNative("1.4.5").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     if (typeof window !== "undefined") {
@@ -4995,7 +5003,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             };
           }
         }
-        const requiresWriteConfirm = openCodeBuildBots.length > 0;
+        const requiresWriteConfirm = openCodeBuildBots.length > 0 && !skipLocalWriteConfirm.value;
         if (firstTimeBots.length > 0 || crossBotQuote || requiresWriteConfirm) {
           const snapshotApproval =
             activeDispatchBundle && typeof createSingleUseSnapshotApproval === "function"
@@ -5711,6 +5719,43 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     return renameBot(botId, defName);
   }
 
+  function getDefaultBotAvatar(botId: string): string {
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot) return "🤖";
+    const engine = engineProviders.value.find((e) => e.id === bot.providerId);
+    if (engine?.avatar?.trim()) {
+      return engine.avatar.trim();
+    }
+    return "🤖";
+  }
+
+  function isBotAvatarCustomized(botId: string): boolean {
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot) return false;
+    const defAvatar = getDefaultBotAvatar(botId).trim();
+    const curAvatar = (bot.avatar || "").trim() || defAvatar;
+    return Boolean(defAvatar && curAvatar !== defAvatar);
+  }
+
+  async function updateBotAvatar(botId: string, newAvatar: string): Promise<boolean> {
+    const idx = bots.value.findIndex((b) => b.id === botId);
+    if (idx < 0) return false;
+    const clean = (newAvatar || "").trim().slice(0, 16) || getDefaultBotAvatar(botId).trim() || "🤖";
+    if (bots.value[idx].avatar === clean) return true;
+    bots.value[idx] = {
+      ...bots.value[idx],
+      avatar: clean,
+    };
+    await saveState();
+    return true;
+  }
+
+  async function resetBotDefaultAvatar(botId: string): Promise<boolean> {
+    const defAvatar = getDefaultBotAvatar(botId).trim();
+    if (!defAvatar) return false;
+    return updateBotAvatar(botId, defAvatar);
+  }
+
   async function setModelSidebarVisible(botId: string, visible: boolean): Promise<void> {
     const idx = bots.value.findIndex((b) => b.id === botId);
     if (idx < 0) return;
@@ -5832,7 +5877,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     return savedBot;
   }
 
-  async function confirmPendingExternalSend(rememberBots = false): Promise<void> {
+  async function confirmPendingExternalSend(
+    rememberBots = false,
+    skipWriteConfirm = false,
+  ): Promise<void> {
     const pending = pendingExternalSend.value;
     if (!pending) return;
     if (
@@ -5850,10 +5898,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         showToast(msgText("chatChangedSendingCanceled"));
         return;
       }
-      if (rememberBots && pending.firstTimeBots.length > 0) {
+      let stateDirty = false;
+      if ((rememberBots || skipWriteConfirm) && pending.firstTimeBots.length > 0) {
         const ackSet = new Set(externalSendAckBotIds.value);
         for (const b of pending.firstTimeBots) ackSet.add(b.id);
         externalSendAckBotIds.value = Array.from(ackSet);
+        stateDirty = true;
+      }
+      if (skipWriteConfirm && pending.requiresWriteConfirm && !skipLocalWriteConfirm.value) {
+        skipLocalWriteConfirm.value = true;
+        stateDirty = true;
+      }
+      if (stateDirty) {
         await saveState();
       }
       if (pending.chatId && pending.chatId !== activeChatId.value) {
@@ -7247,6 +7303,31 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     showToast(enabled ? msgText("closingTheWindowNowMinimizesToThe") : msgText("closingTheWindowNowQuitsTheApp"));
   }
 
+  async function setPreventSleep(enabled: boolean): Promise<boolean> {
+    const target = Boolean(enabled);
+    const prev = preventSleep.value;
+    try {
+      const applied = await setPreventSleepNative(target);
+      preventSleep.value = Boolean(applied);
+      await saveState();
+      showToast(
+        preventSleep.value ? t("settings.toastPreventSleepOn") : t("settings.toastPreventSleepOff"),
+      );
+      return true;
+    } catch (err) {
+      preventSleep.value = prev;
+      showToast(err instanceof Error ? err.message : String(err), 4500);
+      return false;
+    }
+  }
+
+  async function setSkipLocalWriteConfirm(skip: boolean): Promise<void> {
+    const next = Boolean(skip);
+    if (skipLocalWriteConfirm.value === next) return;
+    skipLocalWriteConfirm.value = next;
+    await saveState();
+  }
+
   async function setGlobalShortcut(shortcut: string): Promise<boolean> {
     const clean = shortcut.trim();
     globalShortcutError.value = "";
@@ -7434,16 +7515,17 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     const firstTimeRegen = !externalSendAckBotIds.value.includes(bot.id);
-    if (!confirmedExternal && (buildCheck.needsLock || firstTimeRegen)) {
+    const regenRequiresWriteConfirm = buildCheck.needsLock && !skipLocalWriteConfirm.value;
+    if (!confirmedExternal && (regenRequiresWriteConfirm || firstTimeRegen)) {
       const cleanUserText = stripAttachmentTextBlocks(triggerUserMsg.text) || triggerUserMsg.text;
-      if (!buildCheck.needsLock && images.length === 0 && cleanUserText) {
+      if (!regenRequiresWriteConfirm && images.length === 0 && cleanUserText) {
         prefillComposer(
           dispatchCheck.isPrivate ? cleanUserText : `@${bot.api.handle} ${cleanUserText}`,
         );
         showToast(msgText("reviewTheQuestionInTheInputBox"), 4000);
         return;
       }
-      const regenWriteDirs = buildCheck.needsLock
+      const regenWriteDirs = regenRequiresWriteConfirm
         ? buildCheck.project.writeDirs && buildCheck.project.writeDirs.length > 0
           ? [...buildCheck.project.writeDirs]
           : buildCheck.project.workDir?.trim()
@@ -7456,7 +7538,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       pendingExternalSend.value = {
         approvalId,
         taskId: regenTaskId,
-        ...(buildCheck.needsLock
+        ...(regenRequiresWriteConfirm
           ? { requiresWriteConfirm: true, writeDirs: regenWriteDirs }
           : {}),
         chatId: cid,
@@ -11444,6 +11526,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       : Array.isArray(loaded.externalSendAckBotIds)
         ? loaded.externalSendAckBotIds.filter((id): id is string => typeof id === "string")
         : [];
+    skipLocalWriteConfirm.value = isIsolatedCopy ? false : loaded.skipLocalWriteConfirm === true;
+    preventSleep.value = loaded.preventSleep === true;
+    if (!isIsolatedCopy) {
+      void setPreventSleepNative(preventSleep.value).catch(() => {});
+    }
     if (loaded.chatSystemPrompts) Object.assign(chatSystemPrompts, loaded.chatSystemPrompts);
     if (loaded.includeProjectBgByChat) Object.assign(includeProjectBgByChat, loaded.includeProjectBgByChat);
     if (loaded.shareGroupContextByChat) Object.assign(shareGroupContextByChat, loaded.shareGroupContextByChat);
@@ -12235,6 +12322,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           ext.firstTimeBots.length > 0 &&
           !ext.requiresWriteConfirm &&
           !ext.crossBotQuote,
+        canSkipWriteConfirm: Boolean(ext.requiresWriteConfirm),
         createdAt: new Date().toISOString(),
       });
     }
@@ -12498,7 +12586,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   async function approveSharedApproval(
     approvalId: string,
-    opts?: { rememberBasicSend?: boolean },
+    opts?: { rememberBasicSend?: boolean; skipWriteConfirm?: boolean },
   ): Promise<boolean> {
     const clean = (approvalId || "").trim();
     if (!clean) return false;
@@ -12508,7 +12596,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       if (ext.chatId && ext.chatId !== activeChatId.value) {
         await navigateToChatId(ext.chatId);
       }
-      await confirmPendingExternalSend(Boolean(opts?.rememberBasicSend));
+      await confirmPendingExternalSend(
+        Boolean(opts?.rememberBasicSend),
+        Boolean(opts?.skipWriteConfirm),
+      );
       return true;
     }
 
@@ -12610,6 +12701,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     customPromptPresets,
     quickSnippets,
     closeToTray,
+    preventSleep,
+    skipLocalWriteConfirm,
     globalShortcut,
     globalShortcutError,
     customShortcuts,
@@ -12920,6 +13013,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     isBotNameCustomized,
     renameBot,
     resetBotDefaultName,
+    getDefaultBotAvatar,
+    isBotAvatarCustomized,
+    updateBotAvatar,
+    resetBotDefaultAvatar,
     setModelSidebarVisible,
     refreshEngineModels,
     replaceDeprecatedModel,
@@ -12946,6 +13043,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     saveQuickSnippet,
     deleteQuickSnippet,
     setCloseToTray,
+    setPreventSleep,
+    setSkipLocalWriteConfirm,
     setGlobalShortcut,
     setCustomShortcut,
     resetAllShortcuts,

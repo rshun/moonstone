@@ -26,6 +26,7 @@ mod fonts;
 mod mcp_client;
 mod mcp_toml;
 mod migration;
+mod power;
 mod project_files;
 mod secrets;
 mod single_instance;
@@ -293,6 +294,7 @@ pub(crate) struct AppState {
     cache_dir: PathBuf,
     pub(crate) data_dir: PathBuf,
     close_to_tray: AtomicBool,
+    keep_awake: power::KeepAwakeController,
     active_global_shortcut: Mutex<Option<String>>,
     _single_instance: single_instance::SingleInstanceGuard,
 }
@@ -422,6 +424,11 @@ fn set_ui_language(app: AppHandle, english: bool) -> Result<(), String> {
 fn set_close_to_tray(state: State<AppState>, enabled: bool) -> Result<(), String> {
     state.close_to_tray.store(enabled, Ordering::Relaxed);
     Ok(())
+}
+
+#[tauri::command]
+fn set_prevent_sleep(state: State<AppState>, enabled: bool) -> Result<bool, String> {
+    state.keep_awake.set_enabled(enabled)
 }
 
 #[tauri::command]
@@ -1245,6 +1252,7 @@ pub fn run() {
                 cache_dir,
                 data_dir,
                 close_to_tray: AtomicBool::new(false),
+                keep_awake: power::KeepAwakeController::new(),
                 active_global_shortcut: Mutex::new(None),
                 _single_instance: single_instance_guard,
             });
@@ -1298,6 +1306,7 @@ pub fn run() {
             set_window_title,
             set_ui_language,
             set_close_to_tray,
+            set_prevent_sleep,
             set_global_shortcut,
             project_files::list_project_files,
             project_files::read_project_file,
