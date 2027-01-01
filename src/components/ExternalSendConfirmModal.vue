@@ -18,11 +18,13 @@ const { t, locale } = useI18n();
 const pending = computed(() => store.pendingExternalSend);
 const rememberBots = ref(true);
 const skipWriteConfirmFuture = ref(false);
+const skipCrossQuoteConfirmFuture = ref(false);
 
 watch(pending, (val) => {
   if (val) {
     rememberBots.value = true;
     skipWriteConfirmFuture.value = false;
+    skipCrossQuoteConfirmFuture.value = false;
   }
 });
 
@@ -55,7 +57,11 @@ function botExecutionPermLabel(bot: BotConfig): string {
 }
 
 async function handleConfirm(): Promise<void> {
-  await store.confirmPendingExternalSend(rememberBots.value, skipWriteConfirmFuture.value);
+  await store.confirmPendingExternalSend(
+    rememberBots.value,
+    skipWriteConfirmFuture.value,
+    skipCrossQuoteConfirmFuture.value,
+  );
 }
 </script>
 
@@ -194,6 +200,19 @@ async function handleConfirm(): Promise<void> {
             data-testid="ext-confirm-skip-write-checkbox"
           />
           <span>{{ t("extConfirm.skipWriteConfirmFuture") }}</span>
+        </label>
+
+        <label
+          v-if="pending.crossBotQuote"
+          class="mf-checkbox-line"
+          data-testid="ext-confirm-skip-cross-quote-line"
+        >
+          <input
+            v-model="skipCrossQuoteConfirmFuture"
+            type="checkbox"
+            data-testid="ext-confirm-skip-cross-quote-checkbox"
+          />
+          <span>{{ t("extConfirm.skipCrossQuoteConfirmFuture") }}</span>
         </label>
 
         <label v-if="pending.firstTimeBots.length > 0" class="mf-checkbox-line">

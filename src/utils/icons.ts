@@ -206,4 +206,28 @@ export const THEME_PALETTES: ThemePaletteMeta[] = [
     swatch: "#52627a",
     desc: "克制工业银灰与钛金石板",
   },
+  {
+    id: "teal",
+    name: "冰川青碧",
+    swatch: "#0d9488",
+    desc: "清透冰川湖青与冷杉雾白",
+  },
+  {
+    id: "indigo",
+    name: "深空靛蓝",
+    swatch: "#4f46e5",
+    desc: "现代极客靛青与星夜石板",
+  },
+  {
+    id: "terracotta",
+    name: "陶土赤霞",
+    swatch: "#c45d3a",
+    desc: "温润赤陶与亚麻暖白阅读底色",
+  },
+  {
+    id: "sage",
+    name: "竹影青苔",
+    swatch: "#52754b",
+    desc: "沉静东方竹青与柔和宣纸灰",
+  },
 ];

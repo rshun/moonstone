@@ -320,12 +320,8 @@ function stepReplyVersion(msg: ChatMessage, delta: -1 | 1): void {
   }
 }
 
-function isReplyAdopted(msg: ChatMessage, peerReplies: ChatMessage[]): boolean {
-  const adoption = store.getTurnAdoptionForMessage(msg.chatId, msg.id);
-  if (adoption.status === "adopted") return true;
-  if (adoption.status === "undone" || adoption.status === "deleted") return false;
-  if (peerReplies.length < 2 || msg.excludeFromContext) return false;
-  return peerReplies.every((peer) => peer.id === msg.id || Boolean(peer.excludeFromContext));
+function isReplyAdopted(msg: ChatMessage, _peerReplies?: ChatMessage[]): boolean {
+  return store.getTurnAdoptionForMessage(msg.chatId, msg.id).status === "adopted";
 }
 
 function isReplyWaitingSync(msg: ChatMessage): boolean {

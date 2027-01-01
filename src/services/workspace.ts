@@ -620,8 +620,8 @@ export function isChatTargetStillAlive(params: {
 }): boolean {
   const { chatId, requirements, bots } = params;
   if (!chatId) return false;
-  if (chatId.startsWith("grp:") || chatId.includes(":req:")) {
-    return requirements.some((r) => r.chatId === chatId);
+  if (requirements.some((r) => r.chatId === chatId)) {
+    return true;
   }
   if (chatId.startsWith("dm:")) {
     const botId = chatId.slice("dm:".length);

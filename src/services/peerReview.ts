@@ -1056,12 +1056,20 @@ export function mergePeerReviewsForSync(params: {
   localReviews?: Record<string, PeerReviewSessionRecord>;
   remoteReviews?: Record<string, PeerReviewSessionRecord>;
   deletedMessageTombstones?: Record<string, string>;
+  deletedChatIds?: ReadonlySet<string>;
+  isDeletedChat?: (chatId: string) => boolean;
 }): Record<string, PeerReviewSessionRecord> {
   const out: Record<string, PeerReviewSessionRecord> = {};
   const tombstones = params.deletedMessageTombstones || {};
+  const isDeadChat = (chatId?: string): boolean => {
+    if (!chatId) return false;
+    if (params.deletedChatIds?.has(chatId)) return true;
+    if (params.isDeletedChat?.(chatId)) return true;
+    return false;
+  };
 
   const put = (msgId: string, rec: PeerReviewSessionRecord) => {
-    if (!msgId || !rec || tombstones[msgId]) return;
+    if (!msgId || !rec || tombstones[msgId] || isDeadChat(rec.chatId)) return;
     const cur = out[msgId];
     if (!cur || (rec.updatedAt || "") >= (cur.updatedAt || "")) {
       out[msgId] = JSON.parse(JSON.stringify(rec));

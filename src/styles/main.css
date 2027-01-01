@@ -66,15 +66,11 @@
     0 4px 10px -2px rgba(20, 38, 72, 0.06),
     0 1px 2px rgba(20, 38, 72, 0.05);
 
-  --shadow-btn:
-    0 1px 0 rgba(255, 255, 255, 0.88) inset,
-    0 1.5px 0 var(--btn-edge),
-    0 3px 6px -2px rgba(20, 38, 72, 0.08);
+  --shadow-btn: 0 1px 2px rgba(15, 28, 51, 0.045);
 
   --shadow-btn-primary:
-    0 1px 0 rgba(255, 255, 255, 0.28) inset,
-    0 2px 0 var(--btn-primary-edge),
-    0 5px 12px -2px rgba(36, 80, 130, 0.28);
+    0 1px 2px color-mix(in srgb, var(--accent) 28%, rgba(15, 28, 51, 0.14)),
+    0 0 0 1px rgba(255, 255, 255, 0.08) inset;
 
   --shadow-inset:
     inset 0 1.5px 3px rgba(15, 28, 51, 0.06),
@@ -158,15 +154,11 @@
     0 5px 14px -3px rgba(9, 14, 24, 0.28),
     0 1.5px 3px rgba(9, 14, 24, 0.2);
 
-  --shadow-btn:
-    0 1px 0 rgba(255, 255, 255, 0.09) inset,
-    0 1.5px 0 var(--btn-edge),
-    0 3px 8px -2px rgba(8, 13, 22, 0.26);
+  --shadow-btn: 0 1px 2px rgba(6, 10, 18, 0.2);
 
   --shadow-btn-primary:
-    0 1px 0 rgba(211, 230, 244, 0.26) inset,
-    0 2px 0 var(--btn-primary-edge),
-    0 5px 13px -2px rgba(24, 52, 88, 0.42);
+    0 1px 3px rgba(6, 10, 18, 0.3),
+    0 0 0 1px rgba(255, 255, 255, 0.1) inset;
 
   --shadow-inset:
     inset 0 1.5px 3px rgba(8, 13, 22, 0.32),
@@ -210,7 +202,6 @@
   --accent-text: #0b7a5b;
   --link-color: #0d8764;
   --btn-primary-edge: #08684d;
-  --shadow-btn-primary: 0 1px 0 rgba(255, 255, 255, 0.32) inset, 0 2px 0 var(--btn-primary-edge), 0 5px 12px -2px rgba(15, 157, 118, 0.28);
 }
 
 [data-theme="dark"][data-palette="emerald"] {
@@ -233,7 +224,6 @@
   --accent-text: #79ecc8;
   --link-color: #6fe6c1;
   --btn-primary-edge: #0a6b4f;
-  --shadow-btn-primary: 0 1px 0 rgba(255, 255, 255, 0.28) inset, 0 2px 0 var(--btn-primary-edge), 0 5px 13px -2px rgba(17, 148, 111, 0.35);
 }
 
 /* 3. Amber (琥珀暖砂) */
@@ -255,7 +245,6 @@
   --accent-text: #a95903;
   --link-color: #bd6404;
   --btn-primary-edge: #984e02;
-  --shadow-btn-primary: 0 1px 0 rgba(255, 255, 255, 0.32) inset, 0 2px 0 var(--btn-primary-edge), 0 5px 12px -2px rgba(212, 117, 8, 0.28);
 }
 
 [data-theme="dark"][data-palette="amber"] {
@@ -278,7 +267,6 @@
   --accent-text: #ffc980;
   --link-color: #ffc475;
   --btn-primary-edge: #934e04;
-  --shadow-btn-primary: 0 1px 0 rgba(255, 255, 255, 0.28) inset, 0 2px 0 var(--btn-primary-edge), 0 5px 13px -2px rgba(201, 110, 8, 0.35);
 }
 
 /* 4. Rose (樱雾玫瑰) */
@@ -297,7 +285,6 @@
   --accent-text: #b82953;
   --link-color: #c82f5c;
   --btn-primary-edge: #9e2146;
-  --shadow-btn-primary: 0 1px 0 rgba(255, 255, 255, 0.32) inset, 0 2px 0 var(--btn-primary-edge), 0 5px 12px -2px rgba(222, 67, 112, 0.28);
 }
 
 [data-theme="dark"][data-palette="rose"] {
@@ -320,7 +307,6 @@
   --accent-text: #ffa6c1;
   --link-color: #ff9ebb;
   --btn-primary-edge: #962245;
-  --shadow-btn-primary: 0 1px 0 rgba(255, 255, 255, 0.28) inset, 0 2px 0 var(--btn-primary-edge), 0 5px 13px -2px rgba(204, 57, 101, 0.36);
 }
 
 /* 5. Violet (星云紫晶) */
@@ -339,7 +325,6 @@
   --accent-text: #5a31d6;
   --link-color: #6338e0;
   --btn-primary-edge: #4923b5;
-  --shadow-btn-primary: 0 1px 0 rgba(255, 255, 255, 0.32) inset, 0 2px 0 var(--btn-primary-edge), 0 5px 12px -2px rgba(115, 72, 242, 0.28);
 }
 
 [data-theme="dark"][data-palette="violet"] {
@@ -362,7 +347,6 @@
   --accent-text: #c3aeff;
   --link-color: #bca4ff;
   --btn-primary-edge: #4b26b8;
-  --shadow-btn-primary: 0 1px 0 rgba(255, 255, 255, 0.28) inset, 0 2px 0 var(--btn-primary-edge), 0 5px 13px -2px rgba(107, 65, 230, 0.36);
 }
 
 /* 6. Graphite (极简石墨) */
@@ -381,7 +365,6 @@
   --accent-text: #334155;
   --link-color: #3b5998;
   --btn-primary-edge: #283344;
-  --shadow-btn-primary: 0 1px 0 rgba(255, 255, 255, 0.28) inset, 0 2px 0 var(--btn-primary-edge), 0 5px 12px -2px rgba(51, 65, 85, 0.26);
 }
 
 [data-theme="dark"][data-palette="graphite"] {
@@ -404,7 +387,195 @@
   --accent-text: #cbd5e1;
   --link-color: #9ec1ff;
   --btn-primary-edge: #334052;
-  --shadow-btn-primary: 0 1px 0 rgba(255, 255, 255, 0.25) inset, 0 2px 0 var(--btn-primary-edge), 0 5px 13px -2px rgba(30, 41, 59, 0.36);
+}
+
+/* 7. Teal (冰川青碧) */
+[data-theme="light"][data-palette="teal"] {
+  --bg-root: #eef6f6;
+  --bg-canvas-glow: radial-gradient(120% 70% at 50% 0%, rgba(13, 148, 136, 0.09) 0%, rgba(238, 246, 246, 0) 65%);
+  --bg-sidebar: linear-gradient(180deg, #e5f1f2 0%, #deebed 100%);
+  --bg-header: rgba(241, 248, 248, 0.88);
+  --bg-surface-hover: #e4f3f3;
+  --accent: #0d8a83;
+  --accent-hover: #0a726c;
+  --accent-grad: linear-gradient(180deg, #13a29a 0%, #0b7871 100%);
+  --bg-bubble-user: linear-gradient(180deg, #119a92 0%, #0b7871 100%);
+  --accent-soft: rgba(13, 138, 131, 0.12);
+  --accent-soft-strong: rgba(13, 138, 131, 0.2);
+  --accent-text: #0a6b65;
+  --link-color: #0b7a73;
+  --btn-primary-edge: #075853;
+}
+
+[data-theme="dark"][data-palette="teal"] {
+  --bg-root: #192427;
+  --bg-canvas-glow: radial-gradient(120% 70% at 50% 0%, rgba(34, 184, 175, 0.1) 0%, rgba(25, 36, 39, 0) 65%);
+  --bg-sidebar: linear-gradient(180deg, #1e2c30 0%, #1a2629 100%);
+  --bg-header: rgba(30, 44, 48, 0.88);
+  --bg-surface: #243439;
+  --bg-surface-2: #202e32;
+  --bg-surface-hover: #2c4046;
+  --bg-input: #151f22;
+  --bg-popover: rgba(35, 51, 56, 0.95);
+  --bg-bubble-bot: linear-gradient(180deg, #26373c 0%, #213034 100%);
+  --bg-bubble-user: linear-gradient(180deg, #18a59c 0%, #0f7e77 100%);
+  --accent: #22b8ae;
+  --accent-hover: #179e95;
+  --accent-grad: linear-gradient(180deg, #26beb4 0%, #128a82 100%);
+  --accent-soft: rgba(34, 184, 174, 0.17);
+  --accent-soft-strong: rgba(34, 184, 174, 0.25);
+  --accent-text: #80ebe3;
+  --link-color: #74e3db;
+  --btn-primary-edge: #0a5f59;
+}
+
+/* 8. Indigo (深空靛蓝) */
+[data-theme="light"][data-palette="indigo"] {
+  --bg-root: #f2f3fb;
+  --bg-canvas-glow: radial-gradient(120% 70% at 50% 0%, rgba(79, 70, 229, 0.09) 0%, rgba(242, 243, 251, 0) 65%);
+  --bg-sidebar: linear-gradient(180deg, #eaecfa 0%, #e3e6f7 100%);
+  --bg-header: rgba(244, 245, 252, 0.88);
+  --bg-surface-hover: #ebeefc;
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-grad: linear-gradient(180deg, #6058f2 0%, #4338ca 100%);
+  --bg-bubble-user: linear-gradient(180deg, #5a52ee 0%, #4136c7 100%);
+  --accent-soft: rgba(79, 70, 229, 0.12);
+  --accent-soft-strong: rgba(79, 70, 229, 0.2);
+  --accent-text: #3730a3;
+  --link-color: #4338ca;
+  --btn-primary-edge: #312e81;
+}
+
+[data-theme="dark"][data-palette="indigo"] {
+  --bg-root: #1b1e2e;
+  --bg-canvas-glow: radial-gradient(120% 70% at 50% 0%, rgba(124, 131, 255, 0.11) 0%, rgba(27, 30, 46, 0) 65%);
+  --bg-sidebar: linear-gradient(180deg, #212538 0%, #1d2031 100%);
+  --bg-header: rgba(33, 37, 56, 0.88);
+  --bg-surface: #282d44;
+  --bg-surface-2: #23273b;
+  --bg-surface-hover: #323854;
+  --bg-input: #161926;
+  --bg-popover: rgba(39, 44, 67, 0.95);
+  --bg-bubble-bot: linear-gradient(180deg, #2a2f47 0%, #24283d 100%);
+  --bg-bubble-user: linear-gradient(180deg, #5f58f0 0%, #453dce 100%);
+  --accent: #7a80ff;
+  --accent-hover: #656cf5;
+  --accent-grad: linear-gradient(180deg, #7f85ff 0%, #524ae0 100%);
+  --accent-soft: rgba(122, 128, 255, 0.18);
+  --accent-soft-strong: rgba(122, 128, 255, 0.26);
+  --accent-text: #bbc0ff;
+  --link-color: #b1b7ff;
+  --btn-primary-edge: #312e81;
+}
+
+/* 9. Terracotta (陶土赤霞) */
+[data-theme="light"][data-palette="terracotta"] {
+  --bg-root: #f9f5f0;
+  --bg-canvas-glow: radial-gradient(120% 70% at 50% 0%, rgba(196, 93, 58, 0.09) 0%, rgba(249, 245, 240, 0) 65%);
+  --bg-sidebar: linear-gradient(180deg, #f3ece3 0%, #ede4d9 100%);
+  --bg-header: rgba(250, 246, 241, 0.88);
+  --bg-surface-2: #fcf9f5;
+  --bg-surface-hover: #f5ebe0;
+  --text-primary: #28201b;
+  --text-secondary: #68584d;
+  --accent: #c45d3a;
+  --accent-hover: #ab4c2c;
+  --accent-grad: linear-gradient(180deg, #d66d49 0%, #b34f2e 100%);
+  --bg-bubble-user: linear-gradient(180deg, #cf6744 0%, #b04e2d 100%);
+  --accent-soft: rgba(196, 93, 58, 0.12);
+  --accent-soft-strong: rgba(196, 93, 58, 0.2);
+  --accent-text: #9c4223;
+  --link-color: #b04c2b;
+  --btn-primary-edge: #85361b;
+}
+
+[data-theme="dark"][data-palette="terracotta"] {
+  --bg-root: #241f1c;
+  --bg-canvas-glow: radial-gradient(120% 70% at 50% 0%, rgba(224, 122, 86, 0.1) 0%, rgba(36, 31, 28, 0) 65%);
+  --bg-sidebar: linear-gradient(180deg, #2c2622 0%, #26211e 100%);
+  --bg-header: rgba(44, 38, 34, 0.88);
+  --bg-surface: #342d28;
+  --bg-surface-2: #2e2823;
+  --bg-surface-hover: #403731;
+  --bg-input: #1e1a17;
+  --bg-popover: rgba(50, 43, 38, 0.95);
+  --bg-bubble-bot: linear-gradient(180deg, #362f2a 0%, #2f2924 100%);
+  --bg-bubble-user: linear-gradient(180deg, #cc6643 0%, #a84c2c 100%);
+  --accent: #e07a56;
+  --accent-hover: #cc6744;
+  --accent-grad: linear-gradient(180deg, #e5815d 0%, #b85534 100%);
+  --accent-soft: rgba(224, 122, 86, 0.18);
+  --accent-soft-strong: rgba(224, 122, 86, 0.26);
+  --accent-text: #ffb9a0;
+  --link-color: #ffb196;
+  --btn-primary-edge: #82371d;
+}
+
+/* 10. Sage (竹影青苔) */
+[data-theme="light"][data-palette="sage"] {
+  --bg-root: #f3f6f1;
+  --bg-canvas-glow: radial-gradient(120% 70% at 50% 0%, rgba(82, 117, 75, 0.09) 0%, rgba(243, 246, 241, 0) 65%);
+  --bg-sidebar: linear-gradient(180deg, #e9efe6 0%, #e2eadf 100%);
+  --bg-header: rgba(245, 248, 243, 0.88);
+  --bg-surface-2: #f8faf7;
+  --bg-surface-hover: #e7efe4;
+  --text-primary: #1f281d;
+  --text-secondary: #536350;
+  --accent: #52754b;
+  --accent-hover: #42613c;
+  --accent-grad: linear-gradient(180deg, #62885a 0%, #476841 100%);
+  --bg-bubble-user: linear-gradient(180deg, #5d8255 0%, #46663f 100%);
+  --accent-soft: rgba(82, 117, 75, 0.13);
+  --accent-soft-strong: rgba(82, 117, 75, 0.21);
+  --accent-text: #3d5937;
+  --link-color: #46663f;
+  --btn-primary-edge: #334c2e;
+}
+
+[data-theme="dark"][data-palette="sage"] {
+  --bg-root: #1e241e;
+  --bg-canvas-glow: radial-gradient(120% 70% at 50% 0%, rgba(124, 166, 115, 0.1) 0%, rgba(30, 36, 30, 0) 65%);
+  --bg-sidebar: linear-gradient(180deg, #242c24 0%, #202720 100%);
+  --bg-header: rgba(36, 44, 36, 0.88);
+  --bg-surface: #2b342b;
+  --bg-surface-2: #262e26;
+  --bg-surface-hover: #354035;
+  --bg-input: #181d18;
+  --bg-popover: rgba(42, 51, 42, 0.95);
+  --bg-bubble-bot: linear-gradient(180deg, #2d372d 0%, #273027 100%);
+  --bg-bubble-user: linear-gradient(180deg, #5d8255 0%, #46663f 100%);
+  --accent: #7ca673;
+  --accent-hover: #699160;
+  --accent-grad: linear-gradient(180deg, #82ad79 0%, #587c50 100%);
+  --accent-soft: rgba(124, 166, 115, 0.18);
+  --accent-soft-strong: rgba(124, 166, 115, 0.26);
+  --accent-text: #b9deb3;
+  --link-color: #b0d8aa;
+  --btn-primary-edge: #354e30;
+}
+
+/* Optional Classic Tactile 3D Button Mode (Settings > Appearance > Button Style) */
+[data-theme="light"][data-btn-style="tactile"] {
+  --shadow-btn:
+    0 1px 0 rgba(255, 255, 255, 0.88) inset,
+    0 1.5px 0 var(--btn-edge),
+    0 3px 6px -2px rgba(20, 38, 72, 0.08);
+  --shadow-btn-primary:
+    0 1px 0 rgba(255, 255, 255, 0.3) inset,
+    0 2px 0 var(--btn-primary-edge),
+    0 5px 12px -2px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+[data-theme="dark"][data-btn-style="tactile"] {
+  --shadow-btn:
+    0 1px 0 rgba(255, 255, 255, 0.09) inset,
+    0 1.5px 0 var(--btn-edge),
+    0 3px 8px -2px rgba(8, 13, 22, 0.26);
+  --shadow-btn-primary:
+    0 1px 0 rgba(255, 255, 255, 0.26) inset,
+    0 2px 0 var(--btn-primary-edge),
+    0 5px 13px -2px color-mix(in srgb, var(--accent) 38%, rgba(8, 13, 22, 0.3));
 }
 
 * {
@@ -2930,7 +3101,7 @@ select {
 .mf-header-btn,
 .mf-btn {
   background: var(--bg-surface);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-btn);
   border-radius: 8px;
   padding: 4px 10px;
@@ -2938,7 +3109,7 @@ select {
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
-  transition: transform 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease, transform 0.1s ease;
 }
 
 .mf-mini-btn:disabled,
@@ -2955,16 +3126,28 @@ select {
   color: var(--accent-text);
 }
 
-.mf-mini-btn:hover,
-.mf-header-btn:hover,
-.mf-btn:hover {
-  transform: translateY(-1px);
+.mf-mini-btn:hover:not(:disabled),
+.mf-header-btn:hover:not(:disabled),
+.mf-btn:hover:not(:disabled) {
   background: var(--bg-surface-hover);
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border-strong));
 }
 
-.mf-mini-btn:active,
-.mf-header-btn:active,
-.mf-btn:active {
+[data-btn-style="tactile"] .mf-mini-btn:hover:not(:disabled),
+[data-btn-style="tactile"] .mf-header-btn:hover:not(:disabled),
+[data-btn-style="tactile"] .mf-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.mf-mini-btn:active:not(:disabled),
+.mf-header-btn:active:not(:disabled),
+.mf-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+[data-btn-style="tactile"] .mf-mini-btn:active:not(:disabled),
+[data-btn-style="tactile"] .mf-header-btn:active:not(:disabled),
+[data-btn-style="tactile"] .mf-btn:active:not(:disabled) {
   transform: translateY(0.5px);
 }
 
@@ -2975,10 +3158,20 @@ select {
 }
 
 .mf-btn.primary {
-  background: var(--accent-grad);
-  border-color: transparent;
+  background: var(--accent);
+  border-color: color-mix(in srgb, var(--accent-hover) 65%, transparent);
   box-shadow: var(--shadow-btn-primary);
   color: #fff;
+}
+
+.mf-btn.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+[data-btn-style="tactile"] .mf-btn.primary {
+  background: var(--accent-grad);
+  border-color: transparent;
 }
 
 .mf-btn.danger,

@@ -4,7 +4,18 @@ export type ConnectionStatus = "offline" | "connecting" | "online" | "error";
 export type CancelPhase = "idle" | "cancelling" | "cancelled";
 export type ButtonStyle = "secondary" | "primary" | "success" | "danger";
 export type ThemeMode = "light" | "dark" | "system";
-export type ColorPalette = "ocean" | "emerald" | "amber" | "rose" | "violet" | "graphite";
+export type ColorPalette =
+  | "ocean"
+  | "emerald"
+  | "amber"
+  | "rose"
+  | "violet"
+  | "graphite"
+  | "teal"
+  | "indigo"
+  | "terracotta"
+  | "sage";
+export type UiButtonStyle = "flat" | "tactile";
 export type UiZoomMode = "auto" | "manual";
 export type MultiBotDispatchMode = "sequential" | "parallel";
 export type PeerReplyContextPolicy = "full" | "compact" | "latest_only";
@@ -82,6 +93,7 @@ export interface SyncOpRecord {
   message?: ChatMessage;
   patch?: {
     excludeFromContext?: boolean;
+    manualExcludeFromContext?: boolean;
     summary?: string;
     summaryMode?: "meeting_report" | "compact";
     useAsContextAnchor?: boolean;
@@ -89,6 +101,11 @@ export interface SyncOpRecord {
     updatedAt: string;
   };
   deletedAt?: string;
+}
+
+export interface ModelOverrideSyncMeta {
+  updatedAt: string;
+  deleted?: boolean;
 }
 
 export interface SyncDeviceState {
@@ -104,6 +121,8 @@ export interface SyncDeviceState {
   shareGroupContextByChat?: Record<string, boolean>;
   projectModelOverrides?: Record<string, Record<string, string>>;
   topicModelOverrides?: Record<string, Record<string, string>>;
+  projectModelOverrideMeta?: Record<string, Record<string, ModelOverrideSyncMeta>>;
+  topicModelOverrideMeta?: Record<string, Record<string, ModelOverrideSyncMeta>>;
   topicReasoningOverrides?: Record<string, Record<string, ReasoningEffort>>;
   peerReplyPolicyByChat?: Record<string, PeerReplyContextPolicy>;
   promptPresets?: SystemPromptPreset[];
@@ -895,12 +914,14 @@ export interface PersistedWorkbenchState {
   locale?: UiLocale;
   themeMode?: ThemeMode;
   colorPalette?: ColorPalette;
+  buttonStyle?: UiButtonStyle;
   uiZoomMode?: UiZoomMode;
   uiZoomScale?: number;
   desktopNotifications?: boolean;
   autoCheckUpdates?: boolean;
   externalSendAckBotIds?: string[];
   skipLocalWriteConfirm?: boolean;
+  skipCrossBotQuoteConfirm?: boolean;
   chatSystemPrompts?: Record<string, string>;
   includeProjectBgByChat?: Record<string, boolean>;
   shareGroupContextByChat?: Record<string, boolean>;
@@ -921,6 +942,8 @@ export interface PersistedWorkbenchState {
   quickSnippets?: QuickSnippet[];
   projectModelOverrides?: Record<string, Record<string, string>>;
   topicModelOverrides?: Record<string, Record<string, string>>;
+  projectModelOverrideMeta?: Record<string, Record<string, ModelOverrideSyncMeta>>;
+  topicModelOverrideMeta?: Record<string, Record<string, ModelOverrideSyncMeta>>;
   topicReasoningOverrides?: Record<string, Record<string, ReasoningEffort>>;
   peerReplyContextPolicy?: PeerReplyContextPolicy;
   peerReplyPolicyByChat?: Record<string, PeerReplyContextPolicy>;
@@ -1554,6 +1577,7 @@ export interface SharedApprovalItem {
   impactNote: string;
   canRememberBasicSend?: boolean;
   canSkipWriteConfirm?: boolean;
+  canSkipCrossQuoteConfirm?: boolean;
   createdAt: string;
 }
 

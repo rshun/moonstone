@@ -1,4 +1,5 @@
 import { groupMessagesForDisplay } from "./compare.ts";
+import { isPeerReviewCardMessage } from "./replyVersions.ts";
 import type {
   ChatExportTopicManifest,
   ChatMessage,
@@ -500,15 +501,20 @@ export async function readCompleteChatHistoryWithPager(
 export function resolveSameTurnPeerReplyIds(
   authoritativeMessages: readonly ChatMessage[],
   chosenMsgId: string,
+  isStandaloneCard?: (msg: ChatMessage) => boolean,
 ): string[] {
   const active = authoritativeMessages.filter((m) => !m.deletedAt);
+  const isStandalone = (m: ChatMessage): boolean =>
+    isPeerReviewCardMessage(m) || Boolean(isStandaloneCard?.(m));
   const chosen = active.find((m) => m.id === chosenMsgId);
-  if (!chosen || chosen.senderType !== "bot") return [];
+  if (!chosen || chosen.senderType !== "bot" || isStandalone(chosen)) return [];
 
-  const groups = groupMessagesForDisplay(active, true);
+  const groups = groupMessagesForDisplay(active, true, isStandalone);
   for (const item of groups) {
     if (item.kind === "compare_group" && item.replies.some((r) => r.id === chosenMsgId)) {
-      return item.replies.filter((r) => r.id !== chosenMsgId).map((r) => r.id);
+      return item.replies
+        .filter((r) => r.id !== chosenMsgId && !isStandalone(r))
+        .map((r) => r.id);
     }
   }
 
@@ -518,6 +524,8 @@ export function resolveSameTurnPeerReplyIds(
         (m) =>
           m.senderType === "bot" &&
           m.kind !== "context_divider" &&
+          m.summaryMode !== "meeting_report" &&
+          !isStandalone(m) &&
           m.id !== chosenMsgId &&
           m.triggerMessageId === chosen.triggerMessageId,
       )

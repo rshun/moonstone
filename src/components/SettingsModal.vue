@@ -63,6 +63,10 @@ const PALETTE_I18N: Record<ColorPalette, { nameKey: I18nKey; descKey: I18nKey }>
   rose: { nameKey: "palette.rose.name", descKey: "palette.rose.desc" },
   violet: { nameKey: "palette.violet.name", descKey: "palette.violet.desc" },
   graphite: { nameKey: "palette.graphite.name", descKey: "palette.graphite.desc" },
+  teal: { nameKey: "palette.teal.name", descKey: "palette.teal.desc" },
+  indigo: { nameKey: "palette.indigo.name", descKey: "palette.indigo.desc" },
+  terracotta: { nameKey: "palette.terracotta.name", descKey: "palette.terracotta.desc" },
+  sage: { nameKey: "palette.sage.name", descKey: "palette.sage.desc" },
 };
 
 type SettingsTab =
@@ -2140,6 +2144,27 @@ onBeforeUnmount(() => {
                   }}
                 </button>
               </div>
+
+              <!-- Confirm Before Cross-Model Quote Forwarding in Groups -->
+              <div class="mf-settings-row mf-settings-row-sub">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("settings.confirmBeforeCrossQuote") }}</div>
+                  <div class="mf-muted">{{ t("settings.confirmBeforeCrossQuoteDesc") }}</div>
+                </div>
+                <button
+                  type="button"
+                  class="mf-btn"
+                  data-testid="settings-confirm-cross-quote-btn"
+                  :class="{ primary: !store.skipCrossBotQuoteConfirm }"
+                  @click="void store.setSkipCrossBotQuoteConfirm(!store.skipCrossBotQuoteConfirm)"
+                >
+                  {{
+                    !store.skipCrossBotQuoteConfirm
+                      ? t("settings.confirmBeforeCrossQuoteOn")
+                      : t("settings.confirmBeforeCrossQuoteOff")
+                  }}
+                </button>
+              </div>
             </section>
 
             <h4 class="mf-settings-group-heading">{{ t("settings.generalNotificationsTitle") }}</h4>
@@ -2190,6 +2215,31 @@ onBeforeUnmount(() => {
                     @click="switchTheme('system')"
                   >
                     {{ t("settings.themeSystem") }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="mf-settings-row mf-settings-row-sub">
+                <div>
+                  <div class="mf-settings-section-title">{{ t("settings.buttonStyle") }}</div>
+                  <div class="mf-muted">{{ t("settings.buttonStyleDesc") }}</div>
+                </div>
+                <div class="mf-theme-switch" role="group" :aria-label="t('settings.buttonStyle')">
+                  <button
+                    type="button"
+                    data-testid="settings-btn-style-flat"
+                    :class="{ active: store.buttonStyle === 'flat' }"
+                    @click="void store.setButtonStyle('flat')"
+                  >
+                    {{ t("settings.buttonStyleFlat") }}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="settings-btn-style-tactile"
+                    :class="{ active: store.buttonStyle === 'tactile' }"
+                    @click="void store.setButtonStyle('tactile')"
+                  >
+                    {{ t("settings.buttonStyleTactile") }}
                   </button>
                 </div>
               </div>

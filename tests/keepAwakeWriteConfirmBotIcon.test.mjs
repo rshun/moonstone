@@ -219,6 +219,164 @@ test("Prevent sleep & screen off, skip future local write confirmation, and dire
     assert.ok(store.pendingExternalSend);
     assert.equal(store.pendingExternalSend.requiresWriteConfirm, true);
     store.cancelPendingExternalSend();
+
+    // -------------------------------------------------------------------------
+    // 4. Silent Settings Toggles (zero noisy Toast popups on routine toggles)
+    // -------------------------------------------------------------------------
+    store.toastMessage = null;
+    await store.setCloseToTray(true);
+    assert.equal(store.toastMessage, null);
+    await store.setCloseToTray(false);
+    assert.equal(store.toastMessage, null);
+    await store.setPreventSleep(true);
+    assert.equal(store.toastMessage, null);
+    await store.setPreventSleep(false);
+    assert.equal(store.toastMessage, null);
+    await store.setDesktopNotifications(false);
+    assert.equal(store.toastMessage, null);
+    await store.toggleAutoCheckUpdates();
+    assert.equal(store.toastMessage, null);
+
+    // -------------------------------------------------------------------------
+    // 5. Group Cross-Model Quote Forwarding: "Always allow" in Settings & Modal
+    // -------------------------------------------------------------------------
+    const claudeRes = await store.toggleEngineModelEnabled("anthropic", "claude-sonnet-4-5", true, {
+      inSidebar: false,
+      addToDefaultGroup: true,
+    });
+    assert.equal(claudeRes.ok && Boolean(claudeRes.entry), true);
+    const claudeBot = claudeRes.entry;
+    store.botRuntime[dsBot.id] = { status: "online", lastSeqId: 0 };
+    store.botRuntime[claudeBot.id] = { status: "online", lastSeqId: 0 };
+
+    await store.selectProjectHome("default");
+    const grpProj = await store.saveProject({
+      name: "GroupDiscussProj",
+      icon: "💬",
+      workDir: "",
+      background: "",
+      writeDirs: [],
+    });
+    const grpReq = store.requirements.find((r) => r.projectId === grpProj.id);
+    assert.ok(grpReq);
+    await store.selectRequirement(grpReq.id);
+
+    // Acknowledge dsBot once via normal first-time read-only send so subsequent prompt is purely crossBotQuote
+    const ackSend = await store.sendChatMessage(`@${dsBot.api.handle} Hello`, []);
+    if (!ackSend && store.pendingExternalSend) {
+      await store.confirmPendingExternalSend(true, false, false);
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
+    const claudeMsg = {
+      id: "msg_claude_1",
+      chatId: grpReq.chatId,
+      botId: claudeBot.id,
+      senderType: "bot",
+      senderName: claudeBot.name,
+      text: "Claude architecture proposal v1",
+      createdAt: "2027-01-01T06:00:00Z",
+    };
+    await bridge.persistMessage(claudeMsg);
+    await store.selectRequirement(grpReq.id);
+
+    // Quote Claude's reply and mention DeepSeek -> triggers crossBotQuote confirm by default
+    store.replyDraft = {
+      messageId: claudeMsg.id,
+      senderName: claudeBot.name,
+      excerpt: "Claude architecture proposal v1",
+    };
+    const crossSent1 = await store.sendChatMessage(`@${dsBot.api.handle} Review this quote`, []);
+    assert.equal(crossSent1, false);
+    assert.ok(store.pendingExternalSend);
+    assert.ok(store.pendingExternalSend.crossBotQuote);
+
+    setLocale("zh-CN");
+    const crossModalZh = await renderToString(
+      createSSRApp(ExternalSendConfirmModal).use(pinia),
+    );
+    assert.ok(crossModalZh.includes('data-testid="ext-confirm-skip-cross-quote-checkbox"'));
+    const crossDrawerZh = await renderToString(
+      createSSRApp(TaskDrawer, { open: true }).use(pinia),
+    );
+    assert.ok(crossDrawerZh.includes('data-testid="task-drawer-skip-cross-quote-checkbox"'));
+
+    // Confirm with skipCrossQuoteConfirm = true -> dispatches AND skips future cross-quote prompts
+    const callsBeforeCross = apiCalls;
+    await store.confirmPendingExternalSend(true, false, true);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(apiCalls, callsBeforeCross + 1);
+    assert.equal(store.skipCrossBotQuoteConfirm, true);
+
+    // Next cross-model quote in group dispatches directly with zero popup
+    store.replyDraft = {
+      messageId: claudeMsg.id,
+      senderName: claudeBot.name,
+      excerpt: "Claude architecture proposal v1",
+    };
+    const crossSent2 = await store.sendChatMessage(`@${dsBot.api.handle} Second follow-up`, []);
+    assert.equal(crossSent2, true);
+    assert.equal(store.pendingExternalSend, null);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(apiCalls, callsBeforeCross + 2);
+
+    // Re-enable cross-quote confirmation via Settings action -> prompts again
+    await store.setSkipCrossBotQuoteConfirm(false);
+    assert.equal(store.skipCrossBotQuoteConfirm, false);
+    store.replyDraft = {
+      messageId: claudeMsg.id,
+      senderName: claudeBot.name,
+      excerpt: "Claude architecture proposal v1",
+    };
+    const crossSent3 = await store.sendChatMessage(`@${dsBot.api.handle} Third follow-up`, []);
+    assert.equal(crossSent3, false);
+    assert.ok(store.pendingExternalSend?.crossBotQuote);
+    store.cancelPendingExternalSend();
+
+    // -------------------------------------------------------------------------
+    // 6. 10 Curated Theme Palettes & Modern Flat / Tactile Button Style
+    // -------------------------------------------------------------------------
+    assert.equal(store.buttonStyle, "flat");
+    for (const newPal of ["teal", "indigo", "terracotta", "sage"]) {
+      await store.setColorPalette(newPal);
+      assert.equal(store.colorPalette, newPal);
+    }
+    await store.setButtonStyle("tactile");
+    assert.equal(store.buttonStyle, "tactile");
+
+    setLocale("zh-CN");
+    const appearanceZh = await renderToString(
+      createSSRApp(SettingsModal, { open: true, initialTab: "appearance" }).use(pinia),
+    );
+    for (const zhName of ["冰川青碧", "深空靛蓝", "陶土赤霞", "竹影青苔", "现代扁平", "立体触感"]) {
+      assert.ok(appearanceZh.includes(zhName), `missing ${zhName} in zh-CN Appearance tab`);
+    }
+
+    setLocale("en");
+    const appearanceEn = await renderToString(
+      createSSRApp(SettingsModal, { open: true, initialTab: "appearance" }).use(pinia),
+    );
+    for (const enName of [
+      "Glacier Teal",
+      "Deep Indigo",
+      "Warm Terracotta",
+      "Moss Sage",
+      "Modern Flat",
+      "Tactile 3D",
+    ]) {
+      assert.ok(appearanceEn.includes(enName), `missing ${enName} in en Appearance tab`);
+    }
+    assert.equal(/[\u4e00-\u9fff]/.test(appearanceEn), false);
+
+    // Reload persistence check for new palette + buttonStyle + skipCrossBotQuoteConfirm
+    await store.setSkipCrossBotQuoteConfirm(true);
+    const piniaReload3 = createPinia();
+    setActivePinia(piniaReload3);
+    const storeReload3 = useWorkbenchStore();
+    await storeReload3.bootstrap();
+    assert.equal(storeReload3.colorPalette, "sage");
+    assert.equal(storeReload3.buttonStyle, "tactile");
+    assert.equal(storeReload3.skipCrossBotQuoteConfirm, true);
   } finally {
     try {
       const bridge = await vite.ssrLoadModule("/src/utils/nativeBridge.ts");
