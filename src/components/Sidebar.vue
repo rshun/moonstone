@@ -282,31 +282,24 @@ function toggleBotIconPicker(botId: string): void {
 async function selectBotIcon(botId: string, icon: string): Promise<void> {
   const clean = icon.trim();
   if (!clean) return;
-  const prev = store.bots.find((b) => b.id === botId)?.avatar || "";
-  const ok = await store.updateBotAvatar(botId, clean);
+  await store.updateBotAvatar(botId, clean);
   iconPickerTarget.value = null;
-  if (ok) {
-    const updated = store.bots.find((b) => b.id === botId);
-    if (updated && updated.avatar !== prev) {
-      store.showToast(
-        t("sidebar.toastBotIconUpdated", { name: updated.name, icon: updated.avatar }),
-      );
-    }
-  }
 }
 
 async function handleResetBotIcon(botId: string): Promise<void> {
   closeContextMenu();
-  const prev = store.bots.find((b) => b.id === botId)?.avatar || "";
-  const ok = await store.resetBotDefaultAvatar(botId);
-  if (ok) {
-    const updated = store.bots.find((b) => b.id === botId);
-    if (updated && updated.avatar !== prev) {
-      store.showToast(
-        t("sidebar.toastBotIconReset", { name: updated.name, icon: updated.avatar }),
-      );
-    }
-  }
+  await store.resetBotDefaultAvatar(botId);
+}
+
+async function selectBotColor(botId: string, color: string): Promise<void> {
+  const clean = color.trim();
+  if (!clean) return;
+  await store.updateBotColor(botId, clean);
+}
+
+async function handleResetBotColor(botId: string): Promise<void> {
+  closeContextMenu();
+  await store.resetBotDefaultColor(botId);
 }
 
 function toggleTopicIconPicker(reqId: string): void {
@@ -436,26 +429,12 @@ async function confirmRenameBot(botId: string): Promise<void> {
   if (renamingBotId.value !== botId) return;
   const draft = renameBotTitle.value;
   renamingBotId.value = null;
-  const prev = store.bots.find((b) => b.id === botId)?.name || "";
-  const ok = await store.renameBot(botId, draft);
-  if (ok) {
-    const next = store.bots.find((b) => b.id === botId)?.name || "";
-    if (next && next !== prev) {
-      store.showToast(t("sidebar.toastBotRenamed", { name: next }));
-    }
-  }
+  await store.renameBot(botId, draft);
 }
 
 async function handleResetBotName(botId: string): Promise<void> {
   closeContextMenu();
-  const prev = store.bots.find((b) => b.id === botId)?.name || "";
-  const ok = await store.resetBotDefaultName(botId);
-  if (ok) {
-    const next = store.bots.find((b) => b.id === botId)?.name || "";
-    if (next && next !== prev) {
-      store.showToast(t("sidebar.toastBotNameReset", { name: next }));
-    }
-  }
+  await store.resetBotDefaultName(botId);
 }
 
 function startRenameReq(req: RequirementItem): void {
@@ -681,7 +660,12 @@ function statusBadgeLabel(status: RequirementStatus): string {
           :title="t('sidebar.selectBotIcon')"
           :selected="bot.avatar || '🤖'"
           default-category="ai"
+          :enable-color-picker="true"
+          :selected-color="bot.color || store.getDefaultBotColor(bot.id)"
+          :color-customized="store.isBotColorCustomized(bot.id)"
           @select="(ic) => void selectBotIcon(bot.id, ic)"
+          @select-color="(col) => void selectBotColor(bot.id, col)"
+          @reset-color="() => void handleResetBotColor(bot.id)"
           @close="iconPickerTarget = null"
         />
       <div
@@ -1389,6 +1373,15 @@ function statusBadgeLabel(status: RequirementStatus): string {
             @click="void handleResetBotIcon(contextMenu.bot.id)"
           >
             <span>{{ t("sidebar.menu.privateResetBotIcon") }}</span>
+          </button>
+          <button
+            v-if="store.isBotColorCustomized(contextMenu.bot.id)"
+            type="button"
+            class="mf-context-menu-item"
+            data-testid="sidebar-menu-reset-bot-color-btn"
+            @click="void handleResetBotColor(contextMenu.bot.id)"
+          >
+            <span>{{ t("sidebar.menu.privateResetBotColor") }}</span>
           </button>
           <div class="mf-context-menu-sep" />
           <button

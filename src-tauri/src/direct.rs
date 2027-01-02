@@ -200,9 +200,9 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 }
 
 fn image_ext_for_mime(mime: &str) -> Result<&'static str, String> {
-    match mime.trim() {
+    match mime.trim().to_ascii_lowercase().as_str() {
         "image/png" => Ok("png"),
-        "image/jpeg" => Ok("jpg"),
+        "image/jpeg" | "image/jpg" => Ok("jpg"),
         "image/webp" => Ok("webp"),
         "image/gif" => Ok("gif"),
         _ => Err(native_text!("Unsupported image format. Use PNG, JPEG, WEBP or GIF.", "不支持的图片格式（仅支持 PNG/JPEG/WEBP/GIF）").into()),
@@ -284,10 +284,19 @@ fn validate_direct_turns(messages: &[Turn]) -> Result<(), String> {
             _ => return Err(native_text!("Invalid direct conversation format", "直连对话格式无效").into()),
         }
     }
+    // Image payloads are written to temporary files (`prepare_direct_images`, up to 3 × 5 MB)
+    // and never embedded into `build_direct_prompt`'s conversation JSON, so the 512 KB text
+    // guard must measure text turns (`role` + `content`) only rather than Base64 image data.
+    let text_payload_bytes = json!(messages
+        .iter()
+        .map(|t| json!({ "role": &t.role, "content": &t.content }))
+        .collect::<Vec<_>>())
+    .to_string()
+    .len();
     if chat_count == 0
         || chat_count > 100
         || messages.last().is_none_or(|m| m.role != "user")
-        || json!(messages).to_string().len() > 512 * 1024
+        || text_payload_bytes > 512 * 1024
     {
         return Err(native_text!("Invalid or oversized direct conversation. Shorten it or start a new context.", "直连对话过长或格式无效，请缩短消息或新建上下文").into());
     }
@@ -2271,6 +2280,34 @@ mod tests {
             });
         }
         assert!(validate_direct_turns(&turns_101).is_err());
+
+        // Regression: attaching 2+ large Base64 images (> 512 KB combined Base64) must NOT trip
+        // the 512 KB conversation text limit, while > 512 KB pure text still gets rejected.
+        let large_b64 = "A".repeat(400 * 1024);
+        let turns_with_two_images = vec![Turn {
+            role: "user".into(),
+            content: "Please compare these two screenshots".into(),
+            images: vec![
+                ApiImageInput {
+                    mime: "image/png".into(),
+                    data_base64: large_b64.clone(),
+                    name: "shot1.png".into(),
+                },
+                ApiImageInput {
+                    mime: "image/jpeg".into(),
+                    data_base64: large_b64,
+                    name: "shot2.jpg".into(),
+                },
+            ],
+        }];
+        assert!(validate_direct_turns(&turns_with_two_images).is_ok());
+
+        let turns_oversized_text = vec![Turn {
+            role: "user".into(),
+            content: "x".repeat(520 * 1024),
+            images: vec![],
+        }];
+        assert!(validate_direct_turns(&turns_oversized_text).is_err());
     }
 
     #[test]

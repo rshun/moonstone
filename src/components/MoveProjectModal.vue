@@ -166,16 +166,6 @@ const canSubmit = computed(() => {
   return true;
 });
 
-function resolveDestinationDisplayLabel(scope: string): string {
-  if (scope.startsWith("dm:")) {
-    const bid = scope.slice(3);
-    const bot = store.bots.find((b) => b.id === bid);
-    return t("moveProject.locPrivate", { name: bot?.name || bid });
-  }
-  const grp = store.groups.find((g) => g.id === scope);
-  return t("moveProject.locGroup", { name: grp ? displayGroupName(grp) : scope });
-}
-
 async function handleConfirmMove(): Promise<void> {
   const proj = targetProject.value;
   const scope = selectedScope.value;
@@ -196,15 +186,7 @@ async function handleConfirmMove(): Promise<void> {
     }
     return;
   }
-  const destLabel = resolveDestinationDisplayLabel(scope);
   store.closeMoveProjectModal();
-  store.showToast(
-    t("moveProject.toastMoved", {
-      name: res.project?.name || draftName.value.trim(),
-      dest: destLabel,
-    }),
-    3800,
-  );
 }
 </script>
 

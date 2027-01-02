@@ -52,7 +52,6 @@ async function handleSave(): Promise<void> {
   }
   if (isCreating.value) {
     await store.createGroup(cleanName, selectedBotIds.value);
-    store.showToast(`👥 ${cleanName}`);
   } else {
     await store.updateGroupSettings(
       {
@@ -61,7 +60,6 @@ async function handleSave(): Promise<void> {
       },
       targetGroup.value.id,
     );
-    store.showToast(`👥 ${cleanName}`);
   }
   emit("close");
 }

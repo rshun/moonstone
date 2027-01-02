@@ -407,6 +407,7 @@ import {
   syncWriteDeviceStateNative,
 } from "@/utils/nativeBridge";
 import { exportHtmlToPdf } from "@/utils/exportPdf";
+import { normalizeBotHexColor } from "@/utils/icons";
 import { renderMarkdown } from "@/utils/markdown";
 import {
   applyLiveUpsertToWindow,
@@ -849,7 +850,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.4.6");
+  const appVersion = ref<string>("1.4.7");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1072,6 +1073,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   let zoomResizeTimer: number | null = null;
   let zoomSettleTimer: number | null = null;
   let zoomSyncSeq = 0;
+
+  const chatScrollToBottomSeq = ref<number>(0);
+
+  function requestScrollChatToBottom(): void {
+    chatScrollToBottomSeq.value += 1;
+  }
 
   function showToast(msg: string, durationMs = 3200): void {
     toastMessage.value = msg;
@@ -1959,7 +1966,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void refreshSyncPassphraseStatus();
     }
     rescheduleSyncPollTimer();
-    void getAppVersionNative("1.4.6").then((ver) => {
+    void getAppVersionNative("1.4.7").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     if (typeof window !== "undefined") {
@@ -2694,7 +2701,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     const count = Math.max(removedInMem, persistedRemoved);
-    showToast(msgText("deletedMessages", count));
     return count;
   }
 
@@ -2734,7 +2740,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       await saveState();
     }
     exitMessageSelectMode();
-    showToast(msgText("clearedAllLocalMessagesInThisChat"));
   }
 
   function resetAiFilter(): void {
@@ -3083,12 +3088,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       peerReplyPolicyByChat[targetChatId] = policy;
     }
     await saveState();
-    const labelMap: Record<PeerReplyContextPolicy, string> = {
-      compact: t("sidebar.policy.compact"),
-      full: t("sidebar.policy.full"),
-      latest_only: t("sidebar.policy.latest"),
-    };
-    showToast(t("composer.peerPolicySwitched", { label: labelMap[policy] }));
   }
 
   async function setContextBudgetPreset(preset: ContextBudgetPreset): Promise<void> {
@@ -5952,6 +5951,46 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     return updateBotAvatar(botId, defAvatar);
   }
 
+  function getDefaultBotColor(botId: string): string {
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot) return "#4f8cff";
+    const engine = engineProviders.value.find((e) => e.id === bot.providerId);
+    if (engine?.color?.trim()) {
+      return normalizeBotHexColor(engine.color) || engine.color.trim();
+    }
+    return "#4f8cff";
+  }
+
+  function isBotColorCustomized(botId: string): boolean {
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot) return false;
+    const defColor = (normalizeBotHexColor(getDefaultBotColor(botId)) || "#4f8cff").toLowerCase();
+    const curColor = (normalizeBotHexColor(bot.color) || defColor).toLowerCase();
+    return Boolean(defColor && curColor !== defColor);
+  }
+
+  async function updateBotColor(botId: string, newColor: string): Promise<boolean> {
+    const idx = bots.value.findIndex((b) => b.id === botId);
+    if (idx < 0) return false;
+    const clean =
+      normalizeBotHexColor(newColor) ||
+      normalizeBotHexColor(getDefaultBotColor(botId)) ||
+      "#4f8cff";
+    if ((normalizeBotHexColor(bots.value[idx].color) || "") === clean) return true;
+    bots.value[idx] = {
+      ...bots.value[idx],
+      color: clean,
+    };
+    await saveState();
+    return true;
+  }
+
+  async function resetBotDefaultColor(botId: string): Promise<boolean> {
+    const defColor = getDefaultBotColor(botId).trim();
+    if (!defColor) return false;
+    return updateBotColor(botId, defColor);
+  }
+
   async function setModelSidebarVisible(botId: string, visible: boolean): Promise<void> {
     const idx = bots.value.findIndex((b) => b.id === botId);
     if (idx < 0) return;
@@ -6174,7 +6213,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       text: msgText("contextDivider"),
       createdAt: new Date().toISOString(),
     });
-    showToast(msgText("newContextStartedEarlierMessagesExcluded"));
   }
 
   async function toggleMessagePin(chatId: string, msgId: string): Promise<void> {
@@ -6195,7 +6233,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     delete authoritativeContextCache[chatId];
     await persistPatch(captureSyncSpace(), msg, { pinned: msg.pinned, updatedAt: msg.updatedAt });
     await refreshChatOutline(chatId);
-    showToast(msg.pinned ? msgText("messagePinned") : msgText("messageUnpinned"));
   }
 
   async function openConsolidatePinnedToBg(chatId: string, singleMsgId?: string): Promise<void> {
@@ -6372,7 +6409,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (msg.excludeFromContext) {
       cancelQueuedBotsIfTriggerDeleted(chatId, new Set([msg.id]));
     }
-    showToast(msg.excludeFromContext ? msgText("messageExcludedFromContext") : msgText("messageRestoredToContext"));
   }
 
   async function setMessagesExcludeFromContext(
@@ -6413,9 +6449,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       if (exclude) {
         cancelQueuedBotsIfTriggerDeleted(chatId, idSet);
       }
-      showToast(
-        exclude ? msgText("excludedMessagesFromContext", changed) : msgText("restoredMessagesToContext", changed),
-      );
     }
   }
 
@@ -6583,7 +6616,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       priorAdoption,
       knownPeerReviewIds: peerReviewsByMessageId,
     });
-    const excludedCount = newlyExcludedMessages.length;
 
     for (const msg of newlyExcludedMessages) {
       msg.manualExcludeFromContext = false;
@@ -6620,13 +6652,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (excludedIds.size > 0) {
       cancelQueuedBotsIfTriggerDeleted(chatId, excludedIds);
     }
-    showToast(
-      t("msg.adoptedSolutionToast", {
-        name: chosen.senderName,
-        count: excludedCount > 0 ? excludedCount : autoExcludedIds.length || otherIds.length,
-      }),
-      3600,
-    );
   }
 
   async function undoAdoptCompareReply(
@@ -6693,13 +6718,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await saveState();
     delete authoritativeContextCache[chatId];
     void refreshChatOutline(chatId);
-    showToast(
-      t("msg.undoAdoptedToast", {
-        count: restoredNames.length,
-        names: restoredNames.join("、") || "-",
-      }),
-      3600,
-    );
     return { restoredCount: restoredNames.length, restoredNames };
   }
 
@@ -7066,11 +7084,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     delete authoritativeContextCache[chatId];
     await persistPatch(captureSyncSpace(), msg, { useAsContextAnchor: msg.useAsContextAnchor, updatedAt: msg.updatedAt });
     void refreshChatOutline(chatId);
-    showToast(
-      msg.useAsContextAnchor
-        ? msgText("contextNowStartsHereAndIncludesThis")
-        : msgText("anchorRemovedEarlierMessagesRestoredToContext"),
-    );
   }
 
   async function updateReportSummary(
@@ -7103,7 +7116,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await persistPatch(captureSyncSpace(), msg, { summary: clean, updatedAt: msg.updatedAt });
     await persistMessage(msg);
     void refreshChatOutline(chatId);
-    showToast(msgText("updatedReportFutureChatsWillUseThe"));
   }
 
   function openAppendToProjectBg(chatId: string, content: string): void {
@@ -7150,7 +7162,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         void syncRequirementContext(r.id);
       }
     }
-    showToast(msgText("addedReportToTheBackgroundOf", proj.name));
   }
 
   async function exportTopicToMarkdown(
@@ -7363,7 +7374,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const next = !isChatProjectBackgroundEnabled(chatId);
     includeProjectBgByChat[chatId] = next;
     await saveState();
-    showToast(next ? msgText("automaticallyIncludingProjectBackground") : msgText("automaticProjectBackgroundDisabled"));
   }
 
   function isGroupContextShared(chatId: string): boolean {
@@ -7386,11 +7396,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const next = !isGroupContextShared(chatId);
     shareGroupContextByChat[chatId] = next;
     await saveState();
-    showToast(
-      next
-        ? msgText("mentionedBotsCanShareThisTopicS")
-        : msgText("botsReceiveOnlyTheirOwnMentionsAnd"),
-    );
   }
 
   async function setGroupSystemPrompt(prompt: string, targetGroupId?: string): Promise<void> {
@@ -7422,7 +7427,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
     }
     await saveState();
-    showToast(next ? msgText("projectBackgroundEnabledForAllGroupTopics") : msgText("automaticGroupProjectBackgroundDisabled"));
   }
 
   async function toggleGroupShareContext(targetGroupId?: string): Promise<void> {
@@ -7435,11 +7439,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
     }
     await saveState();
-    showToast(
-      next
-        ? msgText("botsShareDiscussionHistoryInGroupTopics")
-        : msgText("botContextsAreIsolatedInGroupTopics"),
-    );
   }
 
   async function exportGroupProjectsToJson(targetGroupId?: string): Promise<void> {
@@ -7597,11 +7596,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const applied = await setGlobalShortcutNative(clean || null);
       globalShortcut.value = applied || "";
       await saveState();
-      showToast(
-        globalShortcut.value
-          ? msgText("globalShortcutEnabled", globalShortcut.value)
-          : msgText("globalShortcutCleared"),
-      );
       return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -8127,7 +8121,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const remaining = groups.value.filter((g) => g.id !== groupId);
     const fallbackGroup = remaining[0];
     const fallbackGroupId = fallbackGroup?.id ?? "default";
-    const fallbackGroupName = fallbackGroup?.name ?? msgText("defaultGroup");
     const migratedReqsBefore = requirements.value.filter((r) => r.groupId === groupId);
     const removedBotIds = computeRemovedGroupBotIds(target.botIds, fallbackGroup?.botIds ?? []);
 
@@ -8159,8 +8152,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       activeGroupScope.value = fallbackGroupId;
     }
     await saveState();
-
-    showToast(msgText("deletedProjectsMovedTo", target.name, fallbackGroupName));
     return true;
   }
 
@@ -8501,11 +8492,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     await saveState();
     scheduleSyncPush();
-    showToast(
-      proj.archived
-        ? msgText("archivedShowArchivedProjectsAtTheBottom", proj.name)
-        : msgText("unarchived", proj.name),
-    );
   }
 
   function makeExportFileName(prefix: string, label: string): string {
@@ -9041,7 +9027,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void syncRequirementContext(r.id);
     }
     void refreshExtensions(picked);
-    showToast(msgText("linkedTo", proj.name, picked), 4200);
     return picked;
   }
 
@@ -9454,6 +9439,24 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     };
   }
 
+  function focusChatForLiveOutput(chatId: string): void {
+    if (!chatId) return;
+    if (activeChatId.value !== chatId) {
+      const targetReq = requirements.value.find((r) => r.chatId === chatId && !r.deletedAt);
+      if (targetReq) {
+        void selectRequirement(targetReq.id);
+      } else if (chatId.startsWith("dm:")) {
+        const dmBotId = chatId.slice("dm:".length);
+        if (dmBotId) {
+          void selectDM(dmBotId);
+        }
+      }
+    } else if (chatWindowStates[chatId]?.hasMoreAfter) {
+      void reloadLatestChatWindow(chatId);
+    }
+    requestScrollChatToBottom();
+  }
+
   async function confirmPeerReviewStage1(): Promise<{
     ok: boolean;
     reason?: string;
@@ -9488,6 +9491,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (!livePlan.canRunCrossReview) {
       return { ok: false, reason: livePlan.invalidCode || "invalid_plan" };
     }
+
+    // Close the Peer Review dialog immediately after Stage 1 confirmation and jump to the live chat stream
+    peerReviewModalState.value = null;
+    peerReviewFixDraftModalMsgId.value = null;
+    focusChatForLiveOutput(pending.request.chatId);
 
     const req = requirements.value.find((r) => r.chatId === pending.request.chatId);
     const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
@@ -9535,6 +9543,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             cancelPhase: "idle",
             source: "api",
           };
+          requestScrollChatToBottom();
           try {
             const res = await requestApiChat(
               isolatedProfile,
@@ -9777,6 +9786,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       return { ok: false, reason: liveStage2.invalidCode || "judge_unavailable" };
     }
 
+    // Close the Stage 2 dialog immediately and focus the right-hand chat stream for live synthesis output
+    peerReviewModalState.value = null;
+    peerReviewFixDraftModalMsgId.value = null;
+    focusChatForLiveOutput(session.chatId);
+
     const req = requirements.value.find((r) => r.chatId === session.chatId);
     const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
     const resolvedModel = resolveBotModelForChat(judgeBot, session.chatId, proj?.id);
@@ -9807,6 +9821,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       cancelPhase: "idle",
       source: "api",
     };
+    requestScrollChatToBottom();
 
     const persistUpdatedSessionAndCard = async (
       updatedSession: PeerReviewSessionRecord,
@@ -9895,7 +9910,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       if (!persisted) {
         return { ok: false, reason: "chat_deleted" };
       }
-      showToast(t("peerReview.toastCompleted", { judge: judgeBot.name }), 3600);
+      requestScrollChatToBottom();
       return {
         ok: true,
         reviewMessageId: session.reviewMessageId,
@@ -11231,7 +11246,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     await saveState();
     scheduleSyncPush();
-    showToast(msgText("deletedTopic", req.title));
   }
 
   async function deleteProject(projectId: string): Promise<void> {
@@ -11298,7 +11312,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     await saveState();
     scheduleSyncPush();
-    showToast(msgText("deletedProjectLocalFilesAreUnchanged", proj.name));
   }
 
   function normalizeDirKey(dir: string): string {
@@ -11503,7 +11516,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       ...extensionsConfig.value,
       disabledMcpServers: Array.from(disabled),
     });
-    showToast(msgText("keptOnlyFrom", target.sourceLabel, target.name));
   }
 
   async function setMcpSourceAllEnabled(sourceId: string, enable: boolean): Promise<void> {
@@ -13021,9 +13033,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const outcome = await resolveUnverifiedWriteAttemptNative(clean, resolution, note);
       upsertLocalWriteTaskRecord(outcome.record);
       await syncProjectLocksFromBackend();
-      if (outcome.applied) {
-        showToast(t("tasks.toastUnverifiedResolved"), 4200);
-      }
       return outcome.applied;
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 5000);
@@ -13473,6 +13482,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     isBotAvatarCustomized,
     updateBotAvatar,
     resetBotDefaultAvatar,
+    getDefaultBotColor,
+    isBotColorCustomized,
+    updateBotColor,
+    resetBotDefaultColor,
+    chatScrollToBottomSeq,
+    requestScrollChatToBottom,
     setModelSidebarVisible,
     refreshEngineModels,
     replaceDeprecatedModel,

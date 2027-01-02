@@ -213,7 +213,6 @@ async function handleSaveForm(): Promise<void> {
       allowedBotIds: allowed,
       source: supersedingTargetItem.value.source ?? null,
     });
-    store.showToast(t("memory.toastSuperseded"));
     closeForm();
     return;
   }
@@ -228,7 +227,6 @@ async function handleSaveForm(): Promise<void> {
     injectionMode: draftInjectionMode.value,
     allowedBotIds: allowed,
   });
-  store.showToast(t("memory.toastSaved"));
   closeForm();
 }
 
@@ -254,7 +252,6 @@ async function handleDelete(item: ProjectMemoryItem): Promise<void> {
   }
   confirmingDeleteId.value = null;
   await store.deleteProjectMemoryItem(item.id);
-  store.showToast(t("memory.toastDeleted"));
 }
 
 async function loadExtractTabSources(): Promise<void> {

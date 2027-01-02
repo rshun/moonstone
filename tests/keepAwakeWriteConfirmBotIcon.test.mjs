@@ -42,6 +42,9 @@ test("Prevent sleep & screen off, skip future local write confirmation, and dire
     );
     const { default: Sidebar } = await vite.ssrLoadModule("/src/components/Sidebar.vue");
     const { default: BotAvatar } = await vite.ssrLoadModule("/src/components/BotAvatar.vue");
+    const { default: IconPickerPopover } = await vite.ssrLoadModule(
+      "/src/components/IconPickerPopover.vue",
+    );
 
     bridge.resetFallbackMessageStoreForTests();
     let apiCalls = 0;
@@ -98,18 +101,29 @@ test("Prevent sleep & screen off, skip future local write confirmation, and dire
     const defaultAvatar = store.getDefaultBotAvatar(dsBot.id);
     assert.equal(defaultAvatar, "🐋");
     assert.equal(store.isBotAvatarCustomized(dsBot.id), false);
+    const defaultColor = store.getDefaultBotColor(dsBot.id);
+    assert.ok(/^#[0-9a-f]{6}$/i.test(defaultColor));
+    assert.equal(store.isBotColorCustomized(dsBot.id), false);
 
+    store.toastMessage = null;
     const avatarUpdated = await store.updateBotAvatar(dsBot.id, "🦊");
     assert.equal(avatarUpdated, true);
     assert.equal(store.bots.find((b) => b.id === dsBot.id)?.avatar, "🦊");
     assert.equal(store.isBotAvatarCustomized(dsBot.id), true);
 
-    // Updating engine settings must NOT overwrite customized direct model icon
+    const colorUpdated = await store.updateBotColor(dsBot.id, "#E14D77");
+    assert.equal(colorUpdated, true);
+    assert.equal(store.bots.find((b) => b.id === dsBot.id)?.color, "#e14d77");
+    assert.equal(store.isBotColorCustomized(dsBot.id), true);
+    assert.equal(store.toastMessage, null, "updating direct model icon/color must not emit a toast");
+
+    // Updating engine settings must NOT overwrite customized direct model icon or background color
     const dsEng = store.engineProviders.find((e) => e.id === "deepseek");
     await store.saveEngineProvider({ ...dsEng, baseUrl: "https://api.deepseek.com" });
     assert.equal(store.bots.find((b) => b.id === dsBot.id)?.avatar, "🦊");
+    assert.equal(store.bots.find((b) => b.id === dsBot.id)?.color, "#e14d77");
 
-    // Sidebar & BotAvatar SSR render the customized icon
+    // Sidebar, BotAvatar, and IconPickerPopover SSR render customized icon & background color picker
     const sidebarHtml = await renderToString(createSSRApp(Sidebar).use(pinia));
     assert.ok(sidebarHtml.includes('data-testid="sidebar-bot-avatar-btn"'));
     assert.ok(sidebarHtml.includes("🦊"));
@@ -117,8 +131,29 @@ test("Prevent sleep & screen off, skip future local write confirmation, and dire
       createSSRApp(BotAvatar, { botId: dsBot.id }).use(pinia),
     );
     assert.ok(avatarHtml.includes("🦊"));
+    assert.ok(avatarHtml.toLowerCase().includes("#e14d77"));
 
-    // Persistence round-trip for preventSleep + custom avatar
+    for (const loc of ["zh-CN", "en"]) {
+      setLocale(loc);
+      const pickerHtml = await renderToString(
+        createSSRApp(IconPickerPopover, {
+          title: loc === "en" ? "Select Icon & Color" : "选择私聊图标与背景色",
+          selected: "🦊",
+          enableColorPicker: true,
+          selectedColor: "#e14d77",
+          colorCustomized: true,
+        }).use(pinia),
+      );
+      assert.ok(pickerHtml.includes('data-testid="icon-picker-color-section"'));
+      assert.ok(pickerHtml.includes('data-testid="icon-picker-color-swatch"'));
+      assert.ok(pickerHtml.includes('data-testid="icon-picker-reset-color-btn"'));
+      if (loc === "en") {
+        assert.equal(/\p{Script=Han}/u.test(pickerHtml), false);
+      }
+    }
+    setLocale("zh-CN");
+
+    // Persistence round-trip for preventSleep + custom avatar + custom background color
     const piniaReload1 = createPinia();
     setActivePinia(piniaReload1);
     const storeReload1 = useWorkbenchStore();
@@ -126,13 +161,19 @@ test("Prevent sleep & screen off, skip future local write confirmation, and dire
     assert.equal(storeReload1.preventSleep, true);
     assert.equal(storeReload1.bots.find((b) => b.id === dsBot.id)?.avatar, "🦊");
     assert.equal(storeReload1.isBotAvatarCustomized(dsBot.id), true);
+    assert.equal(storeReload1.bots.find((b) => b.id === dsBot.id)?.color, "#e14d77");
+    assert.equal(storeReload1.isBotColorCustomized(dsBot.id), true);
 
-    // Reset back to default avatar
+    // Reset back to default avatar and default background color
     setActivePinia(pinia);
     const resetOk = await store.resetBotDefaultAvatar(dsBot.id);
     assert.equal(resetOk, true);
     assert.equal(store.bots.find((b) => b.id === dsBot.id)?.avatar, "🐋");
     assert.equal(store.isBotAvatarCustomized(dsBot.id), false);
+    const resetColorOk = await store.resetBotDefaultColor(dsBot.id);
+    assert.equal(resetColorOk, true);
+    assert.equal(store.bots.find((b) => b.id === dsBot.id)?.color, defaultColor.toLowerCase());
+    assert.equal(store.isBotColorCustomized(dsBot.id), false);
     await store.setPreventSleep(false);
     assert.equal(store.preventSleep, false);
     assert.equal(bridge.getLastMockPreventSleepForTests(), false);
@@ -235,6 +276,14 @@ test("Prevent sleep & screen off, skip future local write confirmation, and dire
     await store.setDesktopNotifications(false);
     assert.equal(store.toastMessage, null);
     await store.toggleAutoCheckUpdates();
+    assert.equal(store.toastMessage, null);
+    await store.renameBot(dsBot.id, "DeepSeek Custom");
+    assert.equal(store.toastMessage, null);
+    await store.resetBotDefaultName(dsBot.id);
+    assert.equal(store.toastMessage, null);
+    await store.toggleProjectArchive(writableProj.id);
+    assert.equal(store.toastMessage, null);
+    await store.toggleProjectArchive(writableProj.id);
     assert.equal(store.toastMessage, null);
 
     // -------------------------------------------------------------------------

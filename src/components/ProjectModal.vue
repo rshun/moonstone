@@ -219,7 +219,6 @@ async function handleSave(): Promise<void> {
     writeDirs: draftWriteDirsList.value,
     archived: archived.value,
   });
-  store.showToast(props.editingProject ? t("projectModal.msg.updated") : t("projectModal.msg.created"));
   emit("close");
 }
 </script>

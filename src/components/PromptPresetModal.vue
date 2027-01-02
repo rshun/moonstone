@@ -163,16 +163,8 @@ async function commitPromptValue(finalPrompt: string): Promise<void> {
   if (!props.target) return;
   if (props.target.scope === "group") {
     await store.setGroupSystemPrompt(finalPrompt, props.target.groupId);
-    store.showToast(
-      finalPrompt.trim()
-        ? t("presetModal.msg.groupApplied", { title: props.target.title })
-        : t("presetModal.msg.groupCleared", { title: props.target.title }),
-    );
   } else {
     await store.setChatSystemPrompt(props.target.chatId, finalPrompt);
-    store.showToast(
-      finalPrompt.trim() ? t("presetModal.msg.topicUpdated") : t("presetModal.msg.topicCleared"),
-    );
   }
   emit("close");
 }
