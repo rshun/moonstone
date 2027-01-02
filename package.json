@@ -1,6 +1,6 @@
 {
   "name": "moonstone",
-  "version": "1.4.9",
+  "version": "1.4.10",
   "private": true,
   "license": "Apache-2.0",
   "description": "Local-first multi-AI & multi-LLM desktop workbench (Tauri 2 + Vue 3 + Rust) for AI coding CLIs, Ollama, LM Studio, MCP, and cloud LLM APIs",

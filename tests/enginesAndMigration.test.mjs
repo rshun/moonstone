@@ -344,6 +344,19 @@ test("v1.2.4 Direct CLI headless MCP bug fix: excludes autoIndexSkills (e.g. rag
   assert.ok(agyBuildPreview.stdinPayload.includes("Bash"));
   assert.ok(agyBuildPreview.stdinPayload.includes("accept-edits"));
   assert.ok(agyBuildPreview.stdinPayload.includes("dev/v1.3.0"));
+  assert.ok(agyBuildPreview.stdinPayload.includes(".git/HEAD"));
+  assert.ok(agyBuildPreview.stdinPayload.includes("AGENTS.md"));
+  assert.ok(agyBuildPreview.stdinPayload.includes("~/.gemini"));
+
+  const codexBuildPreview = buildDirectHostPromptPreview({
+    provider: "codex",
+    directMode: "build",
+    turns: [{ role: "user", content: "Apply minimal fix" }],
+    boundWorkDir: "C:\\Dev\\mayflower",
+    readonlyGitHeadSummary: "[Host Git Summary: not a Git repo]\n",
+  });
+  assert.ok(codexBuildPreview.stdinPayload.includes(".git/HEAD"));
+  assert.ok(codexBuildPreview.stdinPayload.includes("AGENTS.md"));
 
   const directRustSrc = fs.readFileSync(
     path.join(__dirname, "../src-tauri/src/direct.rs"),
@@ -353,6 +366,24 @@ test("v1.2.4 Direct CLI headless MCP bug fix: excludes autoIndexSkills (e.g. rag
   assert.ok(directRustSrc.includes("SKILL.md"));
   assert.ok(directRustSrc.includes("Bash"));
   assert.ok(directRustSrc.includes("accept-edits"));
+  assert.ok(directRustSrc.includes("if bound_work_dir.is_some()"));
+});
+
+test("Composer stop and send buttons use flat styles without 3D gradients, bevel shadows, or vertical bounce", () => {
+  const cssSrc = fs.readFileSync(path.join(__dirname, "../src/styles/main.css"), "utf8");
+  const sendBlock = cssSrc.match(/\.mf-send-btn\s*\{[\s\S]*?\}/)?.[0] || "";
+  const stopBlock = cssSrc.match(/\.mf-send-btn\.stop\s*\{[\s\S]*?\}/)?.[0] || "";
+  const hoverBlock = cssSrc.match(/\.mf-send-btn:hover:not\(:disabled\)\s*\{[\s\S]*?\}/)?.[0] || "";
+
+  assert.ok(sendBlock.includes("background: var(--accent)"), "send button must use flat accent color");
+  assert.ok(sendBlock.includes("box-shadow: none"), "send button must have no 3D box-shadow");
+  assert.equal(sendBlock.includes("--accent-grad"), false, "send button must not use vertical gradient");
+  assert.equal(sendBlock.includes("--shadow-btn-primary"), false);
+  assert.equal(hoverBlock.includes("translateY"), false, "flat send button must not translateY on hover");
+
+  assert.ok(stopBlock.includes("box-shadow: none"), "stop button must have no 3D bevel/shadow");
+  assert.equal(stopBlock.includes("linear-gradient"), false, "stop button must not use 3D gradient");
+  assert.equal(stopBlock.includes("#a82529"), false, "stop button must not render a 3D bottom lip");
 });
 
 test("v1.2.5 UI cleanup guards: API Base URL two-column grid, welcome card removes Add Bot, and Composer slash palette keeps only local workbench commands", () => {

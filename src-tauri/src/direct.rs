@@ -332,6 +332,7 @@ fn build_direct_prompt(
     messages: &[Turn],
     bound_work_dir: Option<&Path>,
     blocked_retry_tools: Option<&[String]>,
+    strict_readonly_fallback: bool,
     provider: &str,
     direct_mode: &str,
     pinned_git_summary: Option<&str>,
@@ -345,21 +346,24 @@ fn build_direct_prompt(
         .iter()
         .map(|t| json!({ "role": t.role, "content": t.content }))
         .collect::<Vec<_>>());
-    let is_writable_build =
-        supported(provider) && direct_mode == "build" && bound_work_dir.is_some();
+    let is_writable_build = !strict_readonly_fallback
+        && supported(provider)
+        && direct_mode == "build"
+        && bound_work_dir.is_some();
     let is_accept_edits_only = matches!(provider, "antigravity" | "grok");
     let provider_label = direct_provider_label(provider);
     let read_blocked = is_file_read_tool_blocked(blocked_retry_tools);
-    let dir_notice = if read_blocked {
+    let dir_notice = if strict_readonly_fallback {
         String::new()
     } else if let Some(dir) = bound_work_dir {
-        let git_summary = match pinned_git_summary {
+        let git_summary = match pinned_git_summary.filter(|s| !s.trim().is_empty()) {
             Some(pinned) => pinned.to_owned(),
             None => crate::project_files::summarize_readonly_git_head(dir).unwrap_or_default(),
         };
         if is_writable_build {
             native_format!(
-                "Writable project folder: {}. In {} build mode, you may read, create and modify workspace files inside this folder only. Never modify outside paths or run destructive system commands.\n{}", "当前已绑定项目可写工作目录：{}。你处于 {} build（可写）模式，可以直接读取、创建和修改该目录内的工作区文件，但仍禁止修改工作区外路径或执行破坏性系统命令。\n{}",
+                "Writable project folder: {}. In {} build mode, you may read, create and modify ordinary workspace files inside this folder only. Never read or modify .git/ (including .git/HEAD and .git/index), .env*, protected hidden files, or any path outside this folder (including ~/.gemini, SKILL.md or global rules), and never run destructive system commands.\n{}",
+                "当前已绑定项目可写工作目录：{}。你处于 {} build（可写）模式，可以直接读取、创建和修改该目录内的普通工作区文件；严禁读取或修改 .git/ 目录（如 .git/HEAD、.git/index）、.env* 等受保护隐藏文件，严禁读取或修改该工作目录以外的任何路径（例如用户主目录 ~/.gemini 下的 SKILL.md 或全局规则文件），且禁止执行破坏性系统命令。\n{}",
                 dir.to_string_lossy(),
                 provider_label,
                 git_summary
@@ -377,14 +381,29 @@ fn build_direct_prompt(
     let retry_notice = blocked_retry_tools
         .filter(|tools| !tools.is_empty())
         .map(|tools| {
-            if read_blocked {
+            if strict_readonly_fallback || bound_work_dir.is_none() {
                 native_format!(
                     "Noninteractive mode blocked tools requiring approval ({}). Do not retry any local file reads, directory searches, terminal commands (including Bash and run_command), external skills or MCP tools, including .git/*, SKILL.md or global rules. Answer solely from the supplied conversation.\n", "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。本轮重试严禁调用任何本地文件读取、目录检索、终端命令（含 Bash、run_command）或外部技能/MCP 工具（包括不要读取任何 .git/*、SKILL.md 或全局规则文件），请仅依据下方已提供的对话记录直接完成分析并给出最终结论。\n",
                     tools.join("、")
                 )
             } else if is_writable_build {
+                if read_blocked {
+                    native_format!(
+                        "Noninteractive mode blocked protected or out-of-workspace file access ({}, typically caused by reading .git/HEAD, .env* or paths outside the workspace such as ~/.gemini global rules/SKILL.md). Read, search and edit permissions on ordinary files inside the bound workspace folder remain active: never access .git/*, .env* or any path outside the workspace folder, never run terminal commands (including Bash and run_command) or external MCP tools requiring approval, and complete the requested workspace edits directly on ordinary workspace files.\n",
+                        "注意：无交互模式已拦截受保护或越界路径的文件访问（{}，通常因读取了 .git/HEAD、.env* 或工作目录以外的 ~/.gemini 全局规则/SKILL.md 所致）。当前可写工作目录内的普通业务文件读写与编辑权限仍然有效：请严禁再次访问 .git/*、.env* 或工作目录以外的任何路径，严禁调用任何终端命令（含 Bash、run_command）或外部审批型 MCP 工具，仅针对当前工作目录内的普通文件直接完成修改并给出最终结论。\n",
+                        tools.join("、")
+                    )
+                } else {
+                    native_format!(
+                        "Noninteractive mode blocked tools requiring approval ({}). Never retry these tools, read .git/* or outside paths, run terminal commands (including Bash and run_command), or call external MCP tools requiring approval. Use only workspace file read, search and edit tools on ordinary files inside the working folder to complete the requested edits and give a final result.\n",
+                        "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。请勿再次调用这些工具，严禁读取 .git/* 或工作区外路径，严禁调用任何终端命令（如 Bash、run_command）或外部审批型 MCP 工具；请仅使用工作区文件读写与检索工具在当前目录普通文件上直接完成修改并给出最终结论。\n",
+                        tools.join("、")
+                    )
+                }
+            } else if read_blocked {
                 native_format!(
-                    "Noninteractive mode blocked tools requiring approval ({}). Never retry these tools, run terminal commands (including Bash and run_command), or call external MCP tools requiring approval. Use only workspace file read, search and edit tools inside the working folder to complete the requested edits and give a final result.\n", "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。请勿再次调用这些工具，严禁调用任何终端命令（如 Bash、run_command）或外部审批型 MCP 工具；请仅使用工作区文件读写与检索工具直接完成修改并给出最终结论。\n",
+                    "Noninteractive mode blocked protected or out-of-workspace file access ({}, typically caused by reading .git/HEAD, .env* or paths outside the workspace such as ~/.gemini global rules/SKILL.md). Read-only access to ordinary source files inside the bound workspace folder remains active: never access .git/*, .env* or any path outside the workspace folder, never run terminal commands (including Bash and run_command) or external MCP tools requiring approval, and complete your analysis using ordinary workspace files.\n",
+                    "注意：无交互模式已拦截受保护或越界路径的文件访问（{}，通常因读取了 .git/HEAD、.env* 或工作目录以外的 ~/.gemini 全局规则/SKILL.md 所致）。当前工作目录内的普通源码只读权限仍然有效：请严禁再次访问 .git/*、.env* 或工作目录以外的任何路径，严禁调用任何终端命令（含 Bash、run_command）或外部审批型 MCP 工具，仅读取工作目录内的普通源码文件完成分析并给出最终结论。\n",
                     tools.join("、")
                 )
             } else {
@@ -397,12 +416,14 @@ fn build_direct_prompt(
         .unwrap_or_default();
     let base_guard = if is_writable_build && is_accept_edits_only {
         native_format!(
-            "Noninteractive {} build (accept-edits) mode. File read, create and edit tools inside the workspace are pre-approved, whereas terminal commands (Bash, bash, run_command, shell, powershell, cmd, git) and external MCP tools requiring approval (such as rag-mcp__*) cannot prompt for approval and will abort the turn. Rely on the host-supplied Git branch summary instead of running git commands, complete workspace file edits directly with file tools, and provide the final result in one turn without progress-only replies.\n", "当前处于无交互 {} build（accept-edits 可写）模式（工作区文件读取、新建与编辑工具已获授权，但后台无法弹窗审批 Bash / bash / run_command / shell / powershell / cmd / git 等任何终端命令及 rag-mcp__* 等需审批外部 MCP 工具——调用它们会立即中断本轮修改；请直接使用宿主已预采集的 Git 分支摘要代替终端 Git 检查，仅通过文件读写工具直接完成代码修改并在单轮内给出最终结论，不要停留在过渡句）。\n",
+            "Noninteractive {} build (accept-edits) mode. These sandbox restrictions take precedence over terminal checks and external file reads in global AGENTS.md or global SKILL.md files (such as rag-check-first). File read, create and edit tools on ordinary files inside the workspace are pre-approved, whereas reading .git/ (such as .git/HEAD), .env* or paths outside the workspace, running terminal commands (Bash, bash, run_command, shell, powershell, cmd, git), and calling external MCP tools requiring approval (such as rag-mcp__*) cannot prompt for approval and will immediately abort the turn. Rely on the host-supplied Git status summary instead of running git commands or reading .git/HEAD, complete workspace file edits directly with file tools, and provide the final result in one turn without progress-only replies.\n",
+            "当前处于无交互 {} build（accept-edits 可写）模式（此无交互沙箱约束优先级高于全局 AGENTS.md 中的终端/外部交接文件检查步骤以及全局 SKILL.md 中的外部 MCP 规则如 rag-check-first：工作区普通文件的读取、新建与编辑工具已获授权，但读取 .git/ 目录如 .git/HEAD、.env* 或工作区外路径、调用 Bash / bash / run_command / shell / powershell / cmd / git 等任何终端命令及 rag-mcp__* 等需审批外部 MCP 工具均无法在后台弹窗审批，调用它们会立即中断本轮修改；请直接使用宿主已预检的 Git 状态摘要代替终端 Git 检查或读取 .git/HEAD，仅通过文件读写工具直接完成代码修改并在单轮内给出最终结论，不要停留在过渡句）。\n",
             provider_label
         )
     } else if is_writable_build {
         native_format!(
-            "Noninteractive {} build mode. No approval dialogs available. Complete edits and verification and provide the final result in one turn without progress-only replies.\n", "当前处于无交互 {} build（可写）模式（后台无法弹窗审批交互式确认，请直接完成文件修改与验证并在单轮内一次性给出完整结果与最终结论，不要停留在“我先去核对/修改……”之类的过渡句）。\n",
+            "Noninteractive {} build mode. These sandbox restrictions take precedence over interactive or external checks in global AGENTS.md and global SKILL.md files (such as rag-check-first). No approval dialogs are available: never read .git/ (such as .git/HEAD) or paths outside the workspace, and never call external MCP tools requiring approval. Rely on the host-supplied Git status summary, complete workspace edits and verification, and provide the final result in one turn without progress-only replies.\n",
+            "当前处于无交互 {} build（可写）模式（此无交互沙箱约束优先级高于全局 AGENTS.md 与全局 SKILL.md 中的交互式或外部检查规则如 rag-check-first：后台无法弹窗审批交互式确认，请勿读取 .git/ 目录如 .git/HEAD 或工作区外路径，也请勿调用需弹窗审批的外部 MCP 工具；请结合宿主预检的 Git 状态摘要直接完成工作区文件修改与验证，并在单轮内一次性给出完整结果与最终结论，不要停留在“我先去核对/修改……”之类的过渡句）。\n",
             provider_label
         )
     } else {
@@ -1518,6 +1539,7 @@ fn execute_direct_attempt(
         messages,
         bound_work_dir,
         blocked_retry_tools,
+        opts.strict_readonly_fallback,
         provider,
         opts.direct_mode,
         pinned_git_summary,
@@ -1660,10 +1682,13 @@ pub(super) fn run(
             Ok(completion.result)
         }
         DirectParseOutcome::HeadlessBlocked { mut blocked_tools } => {
-            // If the first attempt was blocked on a non-file-read tool (e.g. `run_command`),
-            // retry once while KEEPING `--add-dir` read access so the CLI can still read source files.
-            if !is_file_read_tool_blocked(Some(&blocked_tools)) && bound_work_dir.is_some() {
+            // Whenever a project folder is bound (`--add-dir` / working root), retry ONCE while keeping
+            // workspace read/build permissions first — even if `ReadFile` was blocked (most commonly due
+            // to touching `.git/HEAD`, `.env*` or an out-of-workspace path like `~/.gemini`), before
+            // stripping `--add-dir` and falling back to conversation-context-only read-only mode.
+            if bound_work_dir.is_some() {
                 let first_label = blocked_tools.join("、");
+                let first_was_read_block = is_file_read_tool_blocked(Some(&blocked_tools));
                 let keep_build = direct_mode == "build";
                 emit_status_reset(
                     app,
@@ -1706,15 +1731,31 @@ pub(super) fn run(
                     DirectParseOutcome::Completed(mut completion) => {
                         completion.result.duration_ms = started.elapsed().as_millis() as u64;
                         if keep_build {
-                            completion.result.content.push_str(&native_format!(
-                                "\n\n> ℹ️ The CLI cannot request interactive approval for {first_label}. Completed using workspace file tools without terminal commands.",
-                                "\n\n> ℹ️ 无交互可写模式说明：本机 CLI 无法在后台弹窗审批终端工具（{first_label}），已跳过终端命令并通过工作区文件工具完成操作。"
-                            ));
+                            let note = if first_was_read_block {
+                                native_format!(
+                                    "\n\n> ℹ️ The CLI blocked protected or out-of-workspace file access ({first_label}). Completed using ordinary workspace file tools.",
+                                    "\n\n> ℹ️ 无交互可写模式说明：本机 CLI 拦截了受保护或工作区外路径访问（{first_label}），已保留工作区普通文件读写与编辑权限完成操作。"
+                                )
+                            } else {
+                                native_format!(
+                                    "\n\n> ℹ️ The CLI cannot request interactive approval for {first_label}. Completed using workspace file tools without terminal commands.",
+                                    "\n\n> ℹ️ 无交互可写模式说明：本机 CLI 无法在后台弹窗审批终端工具（{first_label}），已跳过终端命令并通过工作区文件工具完成操作。"
+                                )
+                            };
+                            completion.result.content.push_str(&note);
                         } else {
-                            completion.result.content.push_str(&native_format!(
-                                "\n\n> ℹ️ The CLI cannot request interactive approval for {first_label}. Analysis used read-only source access without terminal commands.",
-                                "\n\n> ℹ️ 无交互只读模式说明：本机 CLI 无法在后台弹窗审批工具（{first_label}），已自动切换无终端只读源码分析模式完成结论。"
-                            ));
+                            let note = if first_was_read_block {
+                                native_format!(
+                                    "\n\n> ℹ️ The CLI blocked protected or out-of-workspace file access ({first_label}). Analysis used read-only access to ordinary workspace files.",
+                                    "\n\n> ℹ️ 无交互只读模式说明：本机 CLI 拦截了受保护或工作区外路径访问（{first_label}），已仅基于工作区普通只读源码完成分析。"
+                                )
+                            } else {
+                                native_format!(
+                                    "\n\n> ℹ️ The CLI cannot request interactive approval for {first_label}. Analysis used read-only source access without terminal commands.",
+                                    "\n\n> ℹ️ 无交互只读模式说明：本机 CLI 无法在后台弹窗审批工具（{first_label}），已自动切换无终端只读源码分析模式完成结论。"
+                                )
+                            };
+                            completion.result.content.push_str(&note);
                         }
                         record_direct_completion(
                             data_dir,
@@ -2167,7 +2208,7 @@ mod tests {
             },
         ];
         assert!(validate_direct_turns(&turns).is_ok());
-        let prompt = build_direct_prompt(&turns, None, None, "codex", "plan", None);
+        let prompt = build_direct_prompt(&turns, None, None, false, "codex", "plan", None);
         assert!(prompt.contains("请简短回答"));
         assert!(prompt.contains("\"你好\""));
         assert!(prompt.contains("无交互只读/Plan"));
@@ -2181,8 +2222,15 @@ mod tests {
             "/tmp/demo"
         });
         let blocked = vec!["rag-mcp__search_knowledge".to_owned()];
-        let prompt_with_dir =
-            build_direct_prompt(&turns, Some(&bound_dir), Some(&blocked), "opencode", "plan", None);
+        let prompt_with_dir = build_direct_prompt(
+            &turns,
+            Some(&bound_dir),
+            Some(&blocked),
+            false,
+            "opencode",
+            "plan",
+            None,
+        );
         assert!(prompt_with_dir.contains("当前已绑定项目只读工作目录："));
         assert!(prompt_with_dir.contains("demo"));
         assert!(prompt_with_dir.contains("rag-mcp__search_knowledge"));
@@ -2195,6 +2243,7 @@ mod tests {
             &turns,
             Some(&bound_dir),
             None,
+            false,
             "codex",
             "plan",
             Some("PINNED_GIT_SUMMARY_MARKER\n"),
@@ -2204,23 +2253,62 @@ mod tests {
         // When bound_work_dir is an actual Git repository, both Plan and Build prompts pre-inject branch summary
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
         let agy_repo_prompt =
-            build_direct_prompt(&turns, Some(&repo_root), None, "antigravity", "plan", None);
+            build_direct_prompt(&turns, Some(&repo_root), None, false, "antigravity", "plan", None);
         let agy_build_prompt =
-            build_direct_prompt(&turns, Some(&repo_root), None, "antigravity", "build", None);
+            build_direct_prompt(&turns, Some(&repo_root), None, false, "antigravity", "build", None);
         assert!(agy_build_prompt.contains("accept-edits 可写"));
         assert!(agy_build_prompt.contains("Bash"));
+        assert!(agy_build_prompt.contains(".git/HEAD"));
+        assert!(agy_build_prompt.contains("AGENTS.md"));
         if repo_root.join(".git").exists() {
             assert!(agy_repo_prompt.contains("宿主已预采集只读 Git 摘要"));
             assert!(agy_repo_prompt.contains("当前分支 ="));
             assert!(agy_build_prompt.contains("宿主已预采集只读 Git 摘要"));
         }
 
-        // When ReadFile is blocked on retry, dir_notice is suppressed to avoid contradictory instructions
+        // Non-Git workspace folder (including empty `.git` dir) explicitly injects non-Git status summary
+        // even when frontend passes an empty `Some("")` pinned_git_summary.
+        let non_git_dir = std::env::temp_dir().join(format!(
+            "moonstone_non_git_prompt_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&non_git_dir);
+        std::fs::create_dir_all(non_git_dir.join(".git")).unwrap();
+        let non_git_build_prompt = build_direct_prompt(
+            &turns,
+            Some(&non_git_dir),
+            None,
+            false,
+            "antigravity",
+            "build",
+            Some(""),
+        );
+        assert!(non_git_build_prompt.contains("不是有效的 Git 仓库"));
+        assert!(non_git_build_prompt.contains("无需检查 Git 分支"));
+        let _ = std::fs::remove_dir_all(&non_git_dir);
+
+        // First retry on ReadFile block with bound workspace (`strict_readonly_fallback: false`) keeps build/read workspace permissions;
+        // final fallback (`strict_readonly_fallback: true`) suppresses `dir_notice` for conversation-context-only answer.
         let blocked_read = vec!["ReadFile".to_owned()];
+        let retry_keep_build_prompt = build_direct_prompt(
+            &turns,
+            Some(&bound_dir),
+            Some(&blocked_read),
+            false,
+            "antigravity",
+            "build",
+            None,
+        );
+        assert!(retry_keep_build_prompt.contains("当前已绑定项目可写工作目录："));
+        assert!(retry_keep_build_prompt.contains("普通业务文件读写与编辑权限仍然有效"));
+        assert!(!retry_keep_build_prompt.contains("严禁调用任何本地文件读取"));
+
         let retry_no_read_prompt = build_direct_prompt(
             &turns,
             Some(&bound_dir),
             Some(&blocked_read),
+            true,
             "antigravity",
             "plan",
             None,
@@ -2238,14 +2326,15 @@ mod tests {
         );
 
         let writable_prompt =
-            build_direct_prompt(&turns, Some(&bound_dir), None, "opencode", "build", None);
+            build_direct_prompt(&turns, Some(&bound_dir), None, false, "opencode", "build", None);
         assert!(writable_prompt.contains("OpenCode build（可写）"));
         assert!(writable_prompt.contains("当前已绑定项目可写工作目录："));
+        assert!(writable_prompt.contains(".git/HEAD"));
         assert!(!writable_prompt.contains("只读/Plan"));
         assert!(!writable_prompt.contains("禁止修改工作区文件"));
 
         let codex_writable_prompt =
-            build_direct_prompt(&turns, Some(&bound_dir), None, "codex", "build", None);
+            build_direct_prompt(&turns, Some(&bound_dir), None, false, "codex", "build", None);
         assert!(codex_writable_prompt.contains("Codex build（可写）"));
         assert!(!codex_writable_prompt.contains("只读/Plan"));
 

@@ -608,6 +608,34 @@ test("Quick Judge modal layout & streaming UX: top mode tabs, markdown-cleaned e
     assert.equal(cancelledOutcome.ok, false);
     assert.equal(store.messagesByChat[chatId].length, msgCountBeforeCancel);
 
+    // 4. Sending a new user question or inserting a `/new` divider while scrolled away from bottom
+    // must increment `chatScrollToBottomSeq` so MessageList auto-jumps to the newly submitted prompt
+    await store.setDirectBotMode(judgeCli.id, "plan");
+    bridge.setApiChatMockForTests(async () => ({
+      content: "Scrolled reply",
+      durationMs: 20,
+    }));
+    const seqBeforeUserSend = store.chatScrollToBottomSeq;
+    let sentOk = await store.sendChatMessage("Check scroll behavior", [], false, {
+      explicitTargetBotIds: [judgeCli.id],
+    });
+    if (!sentOk && store.pendingExternalSend) {
+      await store.confirmPendingExternalSend();
+      sentOk = true;
+    }
+    assert.equal(sentOk, true);
+    assert.ok(
+      store.chatScrollToBottomSeq > seqBeforeUserSend,
+      "sendChatMessage must trigger requestScrollChatToBottom() for active chat",
+    );
+
+    const seqBeforeDivider = store.chatScrollToBottomSeq;
+    await store.insertContextDivider(chatId);
+    assert.ok(
+      store.chatScrollToBottomSeq > seqBeforeDivider,
+      "insertContextDivider must trigger requestScrollChatToBottom() for active chat",
+    );
+
     bridge.setApiChatMockForTests(null);
   } finally {
     await vite.close();
