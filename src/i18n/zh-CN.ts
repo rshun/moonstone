@@ -602,11 +602,21 @@ export const zhCN = {
 
   // Judge Modal
   "judge.title": "⚖️ 单轮快速裁决",
-  "judge.desc": "将当前这一轮的 {count} 个 AI 回复打包，提交给指定裁判 AI 输出横向对比矩阵与采纳建议。",
-  "judge.selectJudge": "选择担任裁判的 AI：",
+  "judge.modeQuickTab": "⚖️ 单轮快速裁决",
+  "judge.modePeerReviewTab": "🎭 多方匿名交叉评审",
+  "judge.desc": "将本轮以下 {count} 份 AI 回复打包发送给指定裁判 AI，在右侧对话区实时输出横向对比矩阵与采纳建议。",
+  "judge.selectJudge": "选择担任裁判的 AI",
+  "judge.recheckBtn": "↻ 重新检测连接",
   "judge.noBot": "当前话题暂无可用作裁判的已启用模型。",
-  "judge.safetyNote": "安全提示：跨模型转发他方输出前，将自动弹出「外部发送二次确认弹窗」由你核准后才发送。",
-  "judge.submit": "⚖️ 发起裁决（先确认外发）",
+  "judge.safetyNote": "确认后将立即关闭此窗口，在右侧对话流实时展示裁判模型的思考与对比输出（支持中途停止）。",
+  "judge.outboundConfirmNote": "📤 外发范围核对：点击下方确认后，将把本轮 {count} 份 AI 回复单次转发给「{judge}」进行横向裁决。",
+  "judge.unsharedSingleUseHint": "（当前话题常规群共享仍保持关闭，仅本轮单次转发）",
+  "judge.submit": "⚖️ 确认外发并开始裁决",
+  "judge.progressJudging": "正在横向对比 {count} 份回复并生成裁决建议…",
+  "judge.progressThinking": "正在深度思考与比对各方案优劣…",
+  "judge.progressStreaming": "正在实时输出横向对比矩阵与裁决建议…",
+  "judge.alreadyRunningToast": "当前话题已有快速裁决正在输出中，请直接在右侧对话区查看或停止",
+  "judge.interruptedToast": "已停止本次快速裁决",
 
   // Meeting Report Modal
   "report.title": "📋 生成阶段会议报告 / 压缩上文",

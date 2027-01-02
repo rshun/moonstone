@@ -850,7 +850,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.4.7");
+  const appVersion = ref<string>("1.4.8");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -908,7 +908,25 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     triggerUserText?: string;
     replies: ChatMessage[];
   } | null>(null);
-  const runningJudge = ref<boolean>(false);
+  const quickJudgePending = reactive<Record<string, string>>({});
+  const runningJudge = computed<boolean>(() => Object.keys(quickJudgePending).length > 0);
+  function stopQuickJudge(chatId: string, silent = false): void {
+    const requestId = quickJudgePending[chatId];
+    if (!requestId) return;
+    const judgeKey = `judge:${chatId}`;
+    delete quickJudgePending[chatId];
+    delete progressByKey[judgeKey];
+    if (!Object.values(progressByKey).some((p) => p.chatId === chatId)) {
+      cancelPhaseByChat[chatId] = "idle";
+    }
+    void cancelApiChat(requestId)
+      .then(() => {
+        if (!silent) {
+          showToast(t("judge.interruptedToast"), 3200);
+        }
+      })
+      .catch(() => {});
+  }
   const syncConfig = ref<SyncConfig>({
     enabled: false,
     syncDir: "",
@@ -1966,7 +1984,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void refreshSyncPassphraseStatus();
     }
     rescheduleSyncPollTimer();
-    void getAppVersionNative("1.4.7").then((ver) => {
+    void getAppVersionNative("1.4.8").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     if (typeof window !== "undefined") {
@@ -3053,6 +3071,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         const bid = key.slice(0, key.length - suffix.length);
         stopApiTurn(bid, chatId, true);
       }
+    }
+    if (typeof stopQuickJudge === "function") {
+      stopQuickJudge(chatId, true);
     }
     for (const [k, prog] of Object.entries(progressByKey)) {
       if (prog.chatId === chatId) {
@@ -5701,6 +5722,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (typeof stopMeetingReport === "function") {
       stopMeetingReport(target.chatId);
     }
+    if (typeof stopQuickJudge === "function") {
+      stopQuickJudge(target.chatId);
+    }
     for (const b of targetBots) {
       if (b.api) stopApiTurn(b.id, target.chatId);
     }
@@ -8247,7 +8271,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const chatIdSet = new Set(projReqs.map((r) => r.chatId));
     if (chatIdSet.size === 0) return false;
     for (const cid of chatIdSet) {
-      if (sequentialQueues.has(cid) || meetingReportPending[cid]) return true;
+      if (sequentialQueues.has(cid) || meetingReportPending[cid] || quickJudgePending[cid]) {
+        return true;
+      }
     }
     if (Object.values(progressByKey).some((p) => chatIdSet.has(p.chatId))) return true;
     if (
@@ -9117,6 +9143,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }): void {
     if (!payload.replies || payload.replies.length < 2) {
       showToast(msgText("atLeastTwoBotRepliesAreRequired"));
+      return;
+    }
+    if (quickJudgePending[payload.chatId]) {
+      focusChatForLiveOutput(payload.chatId);
+      showToast(t("judge.alreadyRunningToast"));
       return;
     }
     judgeModalState.value = {
@@ -10175,6 +10206,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     replies: ChatMessage[];
     confirmedExternal?: boolean;
   }): Promise<{ ok: boolean; pendingConfirm?: boolean }> {
+    if (quickJudgePending[params.chatId]) {
+      if (judgeModalState.value?.chatId === params.chatId) {
+        judgeModalState.value = null;
+      }
+      focusChatForLiveOutput(params.chatId);
+      showToast(t("judge.alreadyRunningToast"));
+      return { ok: false };
+    }
     const dispatchCheck = validateChatDispatchTarget({
       botId: params.judgeBotId,
       chatId: params.chatId,
@@ -10210,15 +10249,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       return { ok: false };
     }
 
-    const peerNames = Array.from(
-      new Set(
-        params.replies
-          .filter((r) => r.senderType === "bot")
-          .map((r) => r.senderName),
-      ),
-    );
-    const firstTime = !externalSendAckBotIds.value.includes(judgeBot.id);
-    if (!params.confirmedExternal) {
+    if (params.confirmedExternal === false) {
+      const peerNames = Array.from(
+        new Set(
+          params.replies
+            .filter((r) => r.senderType === "bot")
+            .map((r) => r.senderName),
+        ),
+      );
+      const firstTime = !externalSendAckBotIds.value.includes(judgeBot.id);
+      judgeModalState.value = null;
       pendingExternalSend.value = {
         chatId: params.chatId,
         isGroup: !resolveChatScopeInfo(params.chatId, requirements?.value ?? []).isPrivate,
@@ -10238,34 +10278,140 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       return { ok: false, pendingConfirm: true };
     }
 
+    // Close the dialog immediately and focus the right-hand chat pane so live streaming output is visible
+    judgeModalState.value = null;
+    focusChatForLiveOutput(params.chatId);
+
     const req = requirements.value.find((r) => r.chatId === params.chatId);
     const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
     const resolvedModel = resolveBotModelForChat(judgeBot, params.chatId, proj?.id);
     const resolvedEffort = resolveBotReasoningForChat(judgeBot, params.chatId);
-    const effectiveProfile: ApiProfile = resolvedModel
-      ? { ...judgeApi, model: resolvedModel.model, reasoningEffort: resolvedEffort.effort }
-      : { ...judgeApi, reasoningEffort: resolvedEffort.effort };
+    const effectiveProfile: ApiProfile = {
+      ...judgeApi,
+      ...(resolvedModel ? { model: resolvedModel.model } : {}),
+      reasoningEffort: resolvedEffort.effort,
+      ...(isDirect(judgeApi.provider) ? { directMode: "plan" } : {}),
+    };
 
     const prompt = buildJudgeVerdictPrompt(
       params.triggerUserText,
       params.replies,
       uiLocale.value,
     );
-    runningJudge.value = true;
     const requestId = createId("judge");
+    const judgeKey = `judge:${params.chatId}`;
+    quickJudgePending[params.chatId] = requestId;
+    progressByKey[judgeKey] = {
+      source: "api",
+      botId: judgeBot.id,
+      chatId: params.chatId,
+      progressId: requestId,
+      displayName: `${judgeBot.name} ⚖️`,
+      text: t("judge.progressJudging", { count: params.replies.length }),
+      streamingText: "",
+      streamingReasoning: "",
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+      cancelPhase: "idle",
+    };
+    requestScrollChatToBottom();
+
+    const isCurrent = () => quickJudgePending[params.chatId] === requestId;
+    let flushTimer: number | null = null;
+    let pendingDelta = "";
+    let pendingReasoning = "";
+    let flushedOnce = false;
+    const flushStream = () => {
+      if (flushTimer !== null) {
+        if (typeof window !== "undefined") window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (!isCurrent()) return;
+      const prog = progressByKey[judgeKey];
+      if (!prog || (!pendingDelta && !pendingReasoning)) return;
+      if (pendingReasoning) {
+        prog.streamingReasoning = `${prog.streamingReasoning || ""}${pendingReasoning}`;
+        pendingReasoning = "";
+        if (!prog.streamingText) {
+          prog.text = t("judge.progressThinking");
+        }
+      }
+      if (pendingDelta) {
+        prog.streamingText = `${prog.streamingText || ""}${pendingDelta}`;
+        pendingDelta = "";
+        prog.text = t("judge.progressStreaming");
+      }
+      prog.updatedAt = Date.now();
+      flushedOnce = true;
+    };
+
     try {
       const result = await requestApiChat(
         effectiveProfile,
         [{ role: "user", content: prompt }],
         requestId,
-        undefined,
-        proj?.workDir?.trim() || undefined,
+        (chunk) => {
+          if (!isCurrent()) return;
+          if (chunk.reset) {
+            if (flushTimer !== null) {
+              if (typeof window !== "undefined") window.clearTimeout(flushTimer);
+              flushTimer = null;
+            }
+            pendingDelta = "";
+            pendingReasoning = "";
+            flushedOnce = false;
+            const prog = progressByKey[judgeKey];
+            if (prog) {
+              prog.streamingText = "";
+              prog.streamingReasoning = "";
+              prog.text =
+                chunk.statusText ||
+                t("judge.progressJudging", { count: params.replies.length });
+              prog.updatedAt = Date.now();
+            }
+            return;
+          }
+          if (chunk.statusText) {
+            const prog = progressByKey[judgeKey];
+            if (prog) {
+              prog.text = chunk.statusText;
+              prog.updatedAt = Date.now();
+            }
+          }
+          if (chunk.reasoningDelta) pendingReasoning += chunk.reasoningDelta;
+          if (chunk.delta) pendingDelta += chunk.delta;
+          if (!flushedOnce || typeof window === "undefined") {
+            flushStream();
+          } else if (flushTimer === null) {
+            flushTimer = window.setTimeout(flushStream, 60);
+          }
+        },
+        undefined, // isolated read-only comparison of the packaged turn replies
         false,
-        undefined,
+        isCurrent,
         undefined,
         undefined,
         aiTimeoutMinutes.value,
       );
+      if (flushTimer !== null) {
+        if (typeof window !== "undefined") window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (
+        !isCurrent() ||
+        !isChatTargetStillAlive({
+          chatId: params.chatId,
+          requirements: requirements.value,
+          bots: bots.value,
+        })
+      ) {
+        return { ok: false };
+      }
+      const cleanVerdict = result.content.trim();
+      if (!cleanVerdict) {
+        showToast(msgText("emptyResultRetryOrChooseAnotherModel"));
+        return { ok: false };
+      }
       const verdictMsg: ChatMessage = {
         id: createId("msg"),
         chatId: params.chatId,
@@ -10276,7 +10422,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         senderName: `${judgeBot.name} ⚖️`,
         senderAvatar: judgeBot.avatar,
         senderColor: judgeBot.color,
-        text: result.content.trim(),
+        text: cleanVerdict,
         reasoning: result.reasoning ?? undefined,
         usage: result.usage ?? undefined,
         durationMs: result.durationMs,
@@ -10284,17 +10430,28 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         createdAt: new Date().toISOString(),
       };
       await appendAndPersistMessage(verdictMsg);
-      judgeModalState.value = null;
-      showToast(msgText("finishedComparingReplies", judgeBot.name));
+      requestScrollChatToBottom();
       return { ok: true };
     } catch (err) {
-      showToast(
-        msgText("comparisonFailed", err instanceof Error ? err.message : typeof err === "string" ? err : msgText("requestError")),
-        5000,
-      );
+      if (isCurrent()) {
+        showToast(
+          msgText("comparisonFailed", err instanceof Error ? err.message : typeof err === "string" ? err : msgText("requestError")),
+          5000,
+        );
+      }
       return { ok: false };
     } finally {
-      runningJudge.value = false;
+      if (flushTimer !== null) {
+        if (typeof window !== "undefined") window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (quickJudgePending[params.chatId] === requestId) {
+        delete quickJudgePending[params.chatId];
+        delete progressByKey[judgeKey];
+        if (!Object.values(progressByKey).some((p) => p.chatId === params.chatId)) {
+          cancelPhaseByChat[params.chatId] = "idle";
+        }
+      }
     }
   }
 
@@ -11222,6 +11379,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       pendingExternalSend.value = null;
     }
     stopMeetingReport(req.chatId, true);
+    stopQuickJudge(req.chatId, true);
     if (meetingReportModalState.value?.chatId === req.chatId) {
       meetingReportModalState.value = null;
     }
@@ -13278,6 +13436,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     toggleCompareView,
     judgeModalState,
     runningJudge,
+    stopQuickJudge,
     openJudgeModal,
     closeJudgeModal,
     runQuickJudge,
