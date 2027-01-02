@@ -341,10 +341,25 @@ fn normalize_shortcut_input(raw: Option<&str>) -> Result<Option<String>, String>
 
 #[cfg(desktop)]
 fn show_main_window(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app.show();
     if let Some(win) = app.get_webview_window("main") {
+        #[cfg(target_os = "macos")]
+        let was_minimized = win.is_minimized().unwrap_or(false);
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        #[cfg(target_os = "macos")]
+        if was_minimized {
+            // AppKit `deminiaturize:` runs an async Dock animation during which `isMiniaturized`
+            // remains true and `tao::set_focus` skips `activateIgnoringOtherApps`; re-focus once settled.
+            let win_after_anim = win.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(420));
+                let _ = win_after_anim.show();
+                let _ = win_after_anim.set_focus();
+            });
+        }
     }
 }
 
@@ -353,12 +368,11 @@ fn toggle_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let visible = win.is_visible().unwrap_or(false);
         let focused = win.is_focused().unwrap_or(false);
-        if visible && focused {
+        let minimized = win.is_minimized().unwrap_or(false);
+        if visible && focused && !minimized {
             let _ = win.hide();
         } else {
-            let _ = win.unminimize();
-            let _ = win.show();
-            let _ = win.set_focus();
+            show_main_window(app);
         }
     }
 }
@@ -1142,7 +1156,7 @@ pub fn run() {
                 .build(),
         );
     }
-    builder
+    let app = builder
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
                 let _ = window.emit("window-metrics-changed", ());
@@ -1356,8 +1370,15 @@ pub fn run() {
             sync::sync_load_passphrase,
             sync::sync_delete_passphrase
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Moonstone desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building Moonstone desktop application");
+
+    app.run(|_app_handle, _event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = _event {
+            show_main_window(_app_handle);
+        }
+    });
 }
 
 #[cfg(test)]

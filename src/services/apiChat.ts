@@ -739,8 +739,40 @@ export function parseHexRgb(hex?: string): string | null {
   return `${r}, ${g}, ${b}`;
 }
 
+const PROVIDER_FALLBACK_TINT_COLORS: Record<string, string> = {
+  codex: "#10a37f",
+  openai: "#10a37f",
+  antigravity: "#3b82f6",
+  gemini: "#4285f4",
+  opencode: "#8b5cf6",
+  grok: "#f59e0b",
+  xai: "#f59e0b",
+  anthropic: "#d97706",
+  deepseek: "#2563eb",
+  moonshot: "#0d9488",
+  siliconflow: "#6366f1",
+  openrouter: "#6366f1",
+  ollama: "#0ea5e9",
+  lmstudio: "#ec4899",
+};
+
+/**
+ * Rejects white / ultra-pale custom avatar backgrounds (e.g. `#ffffff`) as card border tints
+ * so compare-column top borders and timeline left borders stay visible on light card surfaces
+ * while preserving the user's custom avatar background color on `<BotAvatar />`.
+ */
+export function isUsableCardTintHex(hex?: string): boolean {
+  const rgbStr = parseHexRgb(hex);
+  if (!rgbStr) return false;
+  const parts = rgbStr.split(",").map((s) => Number.parseInt(s.trim(), 10));
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return false;
+  const [r, g, b] = parts;
+  const luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  return luminance <= 0.85;
+}
+
 export function resolveGroupBotColors(
-  bots: ReadonlyArray<{ id: string; color?: string }>,
+  bots: ReadonlyArray<{ id: string; color?: string; api?: { provider?: string } }>,
 ): Record<string, ResolvedBotTintColor> {
   const result: Record<string, ResolvedBotTintColor> = {};
   const usedHex = new Set<string>();
@@ -750,20 +782,27 @@ export function resolveGroupBotColors(
     if (!bot?.id) continue;
     const rawHex = (bot.color ?? "").trim().toLowerCase();
     const parsedRgb = parseHexRgb(rawHex);
-    if (parsedRgb && !usedHex.has(rawHex)) {
+    if (parsedRgb && isUsableCardTintHex(rawHex) && !usedHex.has(rawHex)) {
       usedHex.add(rawHex);
       result[bot.id] = { hex: rawHex, rgb: parsedRgb };
       continue;
     }
 
+    const providerKey = (bot.api?.provider ?? "").trim().toLowerCase();
+    const providerDefault = providerKey ? PROVIDER_FALLBACK_TINT_COLORS[providerKey] : undefined;
     let pickedHex = "";
-    for (let step = 0; step < GROUP_BOT_FALLBACK_COLORS.length; step += 1) {
-      const cand =
-        GROUP_BOT_FALLBACK_COLORS[(fallbackIdx + step) % GROUP_BOT_FALLBACK_COLORS.length];
-      if (!usedHex.has(cand)) {
-        pickedHex = cand;
-        fallbackIdx = (fallbackIdx + step + 1) % GROUP_BOT_FALLBACK_COLORS.length;
-        break;
+    if (providerDefault && !usedHex.has(providerDefault)) {
+      pickedHex = providerDefault;
+    }
+    if (!pickedHex) {
+      for (let step = 0; step < GROUP_BOT_FALLBACK_COLORS.length; step += 1) {
+        const cand =
+          GROUP_BOT_FALLBACK_COLORS[(fallbackIdx + step) % GROUP_BOT_FALLBACK_COLORS.length];
+        if (!usedHex.has(cand)) {
+          pickedHex = cand;
+          fallbackIdx = (fallbackIdx + step + 1) % GROUP_BOT_FALLBACK_COLORS.length;
+          break;
+        }
       }
     }
     if (!pickedHex) {
@@ -789,7 +828,7 @@ export function resolveMessageBotColor(
   }
   const cleanSender = (senderColor ?? "").trim().toLowerCase();
   const senderRgb = parseHexRgb(cleanSender);
-  if (senderRgb) {
+  if (senderRgb && isUsableCardTintHex(cleanSender)) {
     return { hex: cleanSender, rgb: senderRgb };
   }
   let hash = 0;
