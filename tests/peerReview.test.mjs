@@ -454,6 +454,7 @@ test("End-to-end Store & Bilingual SSR: REV-01/02, R-02, R-04, R-17, absent revi
     setLocale("en");
     const setupMissingEn = await renderToString(createSSRApp(PeerReviewModal).use(pinia));
     assert.ok(setupMissingEn.includes("Model missing upstream"));
+    assert.equal(setupMissingEn.includes("(budget "), false, "Setup view must not show meaningless single-turn budget cap");
     assert.equal(/\p{Script=Han}/u.test(setupMissingEn), false);
 
     // Clean up temporary blocked bot before Stage 1 dispatch plan assertions
@@ -489,6 +490,8 @@ test("End-to-end Store & Bilingual SSR: REV-01/02, R-02, R-04, R-17, absent revi
       const stage1Html = await renderToString(createSSRApp(PeerReviewModal).use(pinia));
       assert.ok(stage1Html.includes("peer-review-unshared-warn"));
       assert.ok(stage1Html.includes("peer-review-shared-model-warn"));
+      assert.equal(stage1Html.includes("预算上限"), false);
+      assert.equal(stage1Html.includes("(budget "), false);
       if (loc === "en") {
         assert.equal(
           /\p{Script=Han}/u.test(stage1Html),
@@ -620,6 +623,13 @@ test("End-to-end Store & Bilingual SSR: REV-01/02, R-02, R-04, R-17, absent revi
       setLocale(loc);
       const listHtml = await renderToString(createSSRApp(MessageList).use(pinia));
       assert.ok(listHtml.includes("peer-review-card"));
+      if (loc === "zh-CN") {
+        assert.ok(listHtml.includes("📍 置顶"), "Chinese MessageList must render unified pin label '📍 置顶'");
+        assert.ok(listHtml.includes("🌿 分支"), "Chinese MessageList must render unified fork label '🌿 分支'");
+      } else {
+        assert.ok(listHtml.includes("📍 Pin"), "English MessageList must render unified pin label '📍 Pin'");
+        assert.ok(listHtml.includes("🌿 Fork"), "English MessageList must render unified fork label '🌿 Fork'");
+      }
       if (loc === "en") {
         assert.equal(
           /\p{Script=Han}/u.test(listHtml),

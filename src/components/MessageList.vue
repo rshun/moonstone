@@ -1847,7 +1847,7 @@ onBeforeUnmount(() => {
                     :title="msg.pinned ? t('msg.unpin') : t('msg.pin')"
                     @click.stop="store.toggleMessagePin(msg.chatId, msg.id)"
                   >
-                    {{ msg.pinned ? "📌" : "📍" }}
+                    {{ msg.pinned ? t("msg.pinnedBtn") : t("msg.pinBtn") }}
                   </button>
                   <button
                     v-if="canForkTopic"
@@ -1856,7 +1856,7 @@ onBeforeUnmount(() => {
                     :title="t('msg.forkTopicTitle')"
                     @click.stop="store.forkTopicFromMessage(msg.chatId, msg.id)"
                   >
-                    🌿
+                    {{ t("msg.forkBtn") }}
                   </button>
                   <button
                     type="button"
@@ -2501,7 +2501,7 @@ onBeforeUnmount(() => {
                 :title="msg.pinned ? t('msg.unpin') : t('msg.pin')"
                 @click.stop="store.toggleMessagePin(msg.chatId, msg.id)"
               >
-                {{ msg.pinned ? "📌" : "📍" }}
+                {{ msg.pinned ? t("msg.pinnedBtn") : t("msg.pinBtn") }}
               </button>
               <button
                 v-if="canForkTopic"
@@ -2510,7 +2510,7 @@ onBeforeUnmount(() => {
                 :title="t('msg.forkTopicTitle')"
                 @click.stop="store.forkTopicFromMessage(msg.chatId, msg.id)"
               >
-                🌿
+                {{ t("msg.forkBtn") }}
               </button>
               <button
                 type="button"

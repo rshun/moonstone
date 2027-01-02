@@ -1499,7 +1499,7 @@ export async function listSystemFontsNative(refresh = false): Promise<SystemFont
   return [];
 }
 
-export async function getAppVersionNative(fallback = "1.4.8"): Promise<string> {
+export async function getAppVersionNative(fallback = "1.4.9"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -1511,7 +1511,7 @@ export async function getAppVersionNative(fallback = "1.4.8"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "1.4.8"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "1.4.9"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }

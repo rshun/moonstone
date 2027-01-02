@@ -24,6 +24,7 @@ import {
   isMeetingReportMessage,
   isSupportedImageFile,
   isSupportedTextFile,
+  isUsableCardTintHex,
   mentionsApi,
   parseHexRgb,
   resolveEffectiveBotModel,
@@ -407,6 +408,23 @@ test("group bot tint colors distinguish duplicate colors and parse hex RGB", () 
 
   assert.equal(resolveMessageBotColor("b2", map).hex, map.b2.hex);
   assert.equal(resolveMessageBotColor("unknown", map, "#ef4444").rgb, "239, 68, 68");
+
+  // White / ultra-pale custom avatar backgrounds (e.g. `#ffffff` on Codex--Astra) must NOT turn
+  // compare-column top borders or timeline left borders invisible white-on-white
+  assert.equal(isUsableCardTintHex("#ffffff"), false);
+  assert.equal(isUsableCardTintHex("#fcfaf7"), false);
+  assert.equal(isUsableCardTintHex("#f1f5f9"), false);
+  assert.equal(isUsableCardTintHex("#10a37f"), true);
+  assert.equal(isUsableCardTintHex("#84cc16"), true);
+  assert.equal(isUsableCardTintHex("#1e293b"), true);
+
+  const whiteAvatarMap = resolveGroupBotColors([
+    { id: "ds", color: "#2563eb", api: { provider: "deepseek" } },
+    { id: "grok", color: "#f59e0b", api: { provider: "grok" } },
+    { id: "codex_astra", color: "#ffffff", api: { provider: "codex" } },
+  ]);
+  assert.equal(whiteAvatarMap.codex_astra.hex, "#10a37f");
+  assert.notEqual(resolveMessageBotColor("orphan_white", whiteAvatarMap, "#ffffff").hex, "#ffffff");
 });
 
 test("resolveEffectiveBotModel follows topic > project > bot precedence including explicit CLI default", () => {

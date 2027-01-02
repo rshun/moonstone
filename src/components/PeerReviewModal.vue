@@ -616,7 +616,6 @@ function handleBackdropClose(): void {
                 t("peerReview.planSummaryTokens", {
                   solutionTokens: store.pendingPeerReviewStage1.plan.cumulativeSolutionInputTokens,
                   totalTokens: store.pendingPeerReviewStage1.plan.totalEstimatedInputTokens,
-                  budgetTokens: store.pendingPeerReviewStage1.plan.budgetLimitTokens,
                 })
               }}
             </div>
@@ -883,7 +882,6 @@ function handleBackdropClose(): void {
                 t("peerReview.planSummaryTokens", {
                   solutionTokens: previewPlan.cumulativeSolutionInputTokens,
                   totalTokens: previewPlan.totalEstimatedInputTokens,
-                  budgetTokens: previewPlan.budgetLimitTokens,
                 })
               }}
             </div>
@@ -910,12 +908,6 @@ function handleBackdropClose(): void {
                   })
                 }}
               </span>
-            </div>
-            <div
-              v-if="previewPlan.overBudget"
-              style="font-size: 12px; margin-top: 4px; color: var(--warning-text)"
-            >
-              {{ t("peerReview.overBudgetWarn") }}
             </div>
             <div
               v-if="!previewPlan.canRunCrossReview"
