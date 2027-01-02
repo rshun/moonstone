@@ -231,3 +231,28 @@ export const THEME_PALETTES: ThemePaletteMeta[] = [
     desc: "沉静东方竹青与柔和宣纸灰",
   },
 ];
+
+export const BOT_AVATAR_COLOR_SWATCHES: readonly string[] = [
+  "#4f8cff",
+  "#2c5f96",
+  "#10a37f",
+  "#0d9488",
+  "#52754b",
+  "#4f46e5",
+  "#7c4dff",
+  "#e14d77",
+  "#d97706",
+  "#c45d3a",
+  "#52627a",
+  "#1e293b",
+];
+
+export function normalizeBotHexColor(raw?: string | null): string | null {
+  const trimmed = (raw || "").trim().toLowerCase();
+  if (/^#[0-9a-f]{6}$/.test(trimmed)) return trimmed;
+  const short = trimmed.match(/^#([0-9a-f])([0-9a-f])([0-9a-f])$/);
+  if (short) {
+    return `#${short[1]}${short[1]}${short[2]}${short[2]}${short[3]}${short[3]}`;
+  }
+  return null;
+}

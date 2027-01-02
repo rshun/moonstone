@@ -1383,6 +1383,16 @@ watch(
 );
 
 watch(
+  () => store.chatScrollToBottomSeq,
+  async () => {
+    stickToBottom.value = true;
+    syncWindowToBottom();
+    await nextTick();
+    scrollToBottom(true);
+  },
+);
+
+watch(
   () => [
     filteredMessages.value.length,
     store.activeProgressList.length,

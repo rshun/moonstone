@@ -151,67 +151,294 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
+    use std::ffi::{c_char, c_void, CString};
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    type CFTypeRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type IOReturn = i32;
+    type IOPMAssertionLevel = u32;
+    type IOPMAssertionID = u32;
+    type IOPMUserActiveType = u32;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_IORETURN_SUCCESS: IOReturn = 0;
+    const K_IOPM_ASSERTION_LEVEL_ON: IOPMAssertionLevel = 255;
+    const K_IOPM_USER_ACTIVE_LOCAL: IOPMUserActiveType = 0;
+    const K_IOPM_NULL_ASSERTION_ID: IOPMAssertionID = 0;
+    // Periodically declare local user activity so modern macOS (Sonoma / Sequoia+) resets its
+    // independent Screen Saver & Lock-Screen idle countdown in addition to display/system assertions.
+    const USER_ACTIVITY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> CFStringRef;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOPMAssertionCreateWithName(
+            assertion_type: CFStringRef,
+            assertion_level: IOPMAssertionLevel,
+            assertion_name: CFStringRef,
+            assertion_id: *mut IOPMAssertionID,
+        ) -> IOReturn;
+
+        fn IOPMAssertionDeclareUserActivity(
+            assertion_name: CFStringRef,
+            user_type: IOPMUserActiveType,
+            assertion_id: *mut IOPMAssertionID,
+        ) -> IOReturn;
+
+        fn IOPMAssertionRelease(assertion_id: IOPMAssertionID) -> IOReturn;
+    }
+
+    struct CfString(CFStringRef);
+
+    impl CfString {
+        fn new(s: &str) -> Option<Self> {
+            let c_str = CString::new(s).ok()?;
+            let ptr = unsafe {
+                CFStringCreateWithCString(std::ptr::null(), c_str.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+            };
+            if ptr.is_null() {
+                None
+            } else {
+                Some(Self(ptr))
+            }
+        }
+
+        fn as_ptr(&self) -> CFStringRef {
+            self.0
+        }
+    }
+
+    impl Drop for CfString {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CFRelease(self.0);
+                }
+            }
+        }
+    }
+
+    fn create_iopm_assertion(assertion_type: &str, reason: &CfString) -> IOPMAssertionID {
+        let Some(type_cf) = CfString::new(assertion_type) else {
+            return K_IOPM_NULL_ASSERTION_ID;
+        };
+        let mut id: IOPMAssertionID = K_IOPM_NULL_ASSERTION_ID;
+        let rc = unsafe {
+            IOPMAssertionCreateWithName(
+                type_cf.as_ptr(),
+                K_IOPM_ASSERTION_LEVEL_ON,
+                reason.as_ptr(),
+                &mut id,
+            )
+        };
+        if rc == K_IORETURN_SUCCESS {
+            id
+        } else {
+            K_IOPM_NULL_ASSERTION_ID
+        }
+    }
+
+    fn release_iopm_assertion(id: &mut IOPMAssertionID) {
+        let cur = *id;
+        if cur != K_IOPM_NULL_ASSERTION_ID {
+            unsafe {
+                let _ = IOPMAssertionRelease(cur);
+            }
+            *id = K_IOPM_NULL_ASSERTION_ID;
+        }
+    }
+
+    fn spawn_caffeinate_child() -> Result<Child, String> {
+        let bin = if Path::new("/usr/bin/caffeinate").is_file() {
+            "/usr/bin/caffeinate"
+        } else {
+            "caffeinate"
+        };
+        let pid = std::process::id().to_string();
+        Command::new(bin)
+            .args(["-d", "-i", "-s", "-w", &pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                native_format!(
+                    "Could not start macOS caffeinate to prevent sleep: {e}",
+                    "无法调用 macOS caffeinate 阻止睡眠与息屏: {e}"
+                )
+            })
+    }
+
+    fn cleanup_child(child_opt: &mut Option<Child>) {
+        if let Some(mut child) = child_opt.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    struct WorkerHandle {
+        stop_tx: Option<SyncSender<()>>,
+        join_handle: Option<JoinHandle<()>>,
+    }
+
+    impl WorkerHandle {
+        fn stop(&mut self) {
+            if let Some(tx) = self.stop_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.join_handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
 
     pub struct PlatformKeepAwake {
-        child: Option<Child>,
+        worker: Option<WorkerHandle>,
     }
 
     impl PlatformKeepAwake {
         pub fn new() -> Self {
-            Self { child: None }
+            Self { worker: None }
         }
 
         pub fn is_enabled(&self) -> bool {
-            self.child.is_some()
-        }
-
-        fn cleanup(&mut self) {
-            if let Some(mut child) = self.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+            self.worker.is_some()
         }
 
         pub fn set_enabled(&mut self, enabled: bool) -> Result<(), String> {
             if !enabled {
-                self.cleanup();
+                if let Some(mut w) = self.worker.take() {
+                    w.stop();
+                }
                 return Ok(());
             }
-            if let Some(ref mut child) = self.child {
-                if matches!(child.try_wait(), Ok(None)) {
-                    return Ok(());
-                }
-                self.cleanup();
+            if self.worker.is_some() {
+                return Ok(());
             }
 
-            let bin = if Path::new("/usr/bin/caffeinate").is_file() {
-                "/usr/bin/caffeinate"
-            } else {
-                "caffeinate"
-            };
-            let pid = std::process::id().to_string();
-            let child = Command::new(bin)
-                .args(["-d", "-i", "-w", &pid])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
+            let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+            let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+
+            let join_handle = thread::Builder::new()
+                .name("moonstone-keep-awake".to_string())
+                .spawn(move || {
+                    let reason_cf = CfString::new("Moonstone Prevent Sleep and Screen Lock");
+                    let mut display_id = K_IOPM_NULL_ASSERTION_ID;
+                    let mut system_id = K_IOPM_NULL_ASSERTION_ID;
+                    let mut activity_id = K_IOPM_NULL_ASSERTION_ID;
+
+                    if let Some(ref reason) = reason_cf {
+                        display_id = create_iopm_assertion("PreventUserIdleDisplaySleep", reason);
+                        system_id = create_iopm_assertion("PreventUserIdleSystemSleep", reason);
+                        unsafe {
+                            let _ = IOPMAssertionDeclareUserActivity(
+                                reason.as_ptr(),
+                                K_IOPM_USER_ACTIVE_LOCAL,
+                                &mut activity_id,
+                            );
+                        }
+                    }
+
+                    let mut caffeinate_child: Option<Child> = None;
+                    let mut init_err: Option<String> = None;
+                    match spawn_caffeinate_child() {
+                        Ok(child) => caffeinate_child = Some(child),
+                        Err(err) => init_err = Some(err),
+                    }
+
+                    if display_id == K_IOPM_NULL_ASSERTION_ID && caffeinate_child.is_none() {
+                        release_iopm_assertion(&mut activity_id);
+                        release_iopm_assertion(&mut system_id);
+                        let _ = init_tx.send(Err(init_err.unwrap_or_else(|| {
+                            native_text!(
+                                "macOS rejected power assertions to prevent sleep and screen lock",
+                                "macOS 拒绝创建防休眠与防息屏锁屏电源断言"
+                            )
+                            .to_string()
+                        })));
+                        return;
+                    }
+
+                    let _ = init_tx.send(Ok(()));
+
+                    loop {
+                        match stop_rx.recv_timeout(USER_ACTIVITY_HEARTBEAT_INTERVAL) {
+                            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                            Err(RecvTimeoutError::Timeout) => {
+                                if let Some(ref reason) = reason_cf {
+                                    unsafe {
+                                        let _ = IOPMAssertionDeclareUserActivity(
+                                            reason.as_ptr(),
+                                            K_IOPM_USER_ACTIVE_LOCAL,
+                                            &mut activity_id,
+                                        );
+                                    }
+                                }
+                                if let Some(ref mut child) = caffeinate_child {
+                                    if !matches!(child.try_wait(), Ok(None)) {
+                                        let _ = child.wait();
+                                        caffeinate_child = spawn_caffeinate_child().ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    cleanup_child(&mut caffeinate_child);
+                    release_iopm_assertion(&mut activity_id);
+                    release_iopm_assertion(&mut display_id);
+                    release_iopm_assertion(&mut system_id);
+                })
                 .map_err(|e| {
                     native_format!(
-                        "Could not start macOS caffeinate to prevent sleep: {e}",
-                        "无法调用 macOS caffeinate 阻止睡眠与息屏: {e}"
+                        "Could not start macOS keep-awake thread: {e}",
+                        "无法启动 macOS 防休眠与防息屏守护线程: {e}"
                     )
                 })?;
-            self.child = Some(child);
-            Ok(())
+
+            match init_rx.recv() {
+                Ok(Ok(())) => {
+                    self.worker = Some(WorkerHandle {
+                        stop_tx: Some(stop_tx),
+                        join_handle: Some(join_handle),
+                    });
+                    Ok(())
+                }
+                Ok(Err(err)) => {
+                    let _ = join_handle.join();
+                    Err(err)
+                }
+                Err(_) => {
+                    let _ = join_handle.join();
+                    Err(native_text!(
+                        "macOS keep-awake thread terminated unexpectedly",
+                        "macOS 防休眠与防息屏守护线程异常退出"
+                    )
+                    .to_string())
+                }
+            }
         }
     }
 
     impl Drop for PlatformKeepAwake {
         fn drop(&mut self) {
-            self.cleanup();
+            if let Some(mut w) = self.worker.take() {
+                w.stop();
+            }
         }
     }
 }

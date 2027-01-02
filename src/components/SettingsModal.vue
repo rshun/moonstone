@@ -407,7 +407,6 @@ async function confirmReplaceModel(eng: EngineProviderConfig, targetBotId: strin
     replacingBotId.value = null;
     replacementModelDraft.value = "";
     blockedRemovalNotice.value = null;
-    store.showToast(t("engines.msgReplacedSuccess"));
   } catch (err) {
     engineStatusMsg[eng.id] = err instanceof Error ? err.message : String(err);
   }
@@ -1226,7 +1225,6 @@ async function saveModelPrice(): Promise<void> {
     cachedInputPer1M: Number(priceDraftCached.value) || 0,
     outputPer1M: Number(priceDraftOutput.value) || 0,
   });
-  store.showToast(t("settings.msg.priceSaved", { model: priceDraftModel.value }));
   priceDraftModel.value = "";
 }
 
@@ -1406,7 +1404,6 @@ async function addSkillsDir(rawDir?: string): Promise<void> {
     skillsDirs: [...existing, dir],
   });
   if (!rawDir) newSkillsDirInput.value = "";
-  store.showToast(t("settings.msg.skillsDirAdded", { dir }));
 }
 
 async function browseAndAddSkillsDir(): Promise<void> {
@@ -1455,11 +1452,6 @@ async function togglePresetMcpSource(item: DetectedExtensionPathItem): Promise<v
   const existing = findConfiguredSource(item);
   if (existing) {
     await store.toggleMcpSourceEnabled(existing.id);
-    store.showToast(
-      existing.enabled
-        ? t("settings.msg.mcpSourcePaused", { label: sourceLabel(existing.label) })
-        : t("settings.msg.mcpSourceEnabled", { label: sourceLabel(existing.label) }),
-    );
     return;
   }
   const cleanLabel = item.label.replace(/\s*MCP$/, "").trim() || item.label;
@@ -1471,7 +1463,6 @@ async function togglePresetMcpSource(item: DetectedExtensionPathItem): Promise<v
     format: mcpFormat,
     enabled: true,
   });
-  store.showToast(t("settings.msg.mcpSourceLinked", { label: cleanLabel }));
 }
 
 async function enableAllDetectedMcpSources(): Promise<void> {
@@ -1512,7 +1503,6 @@ async function enableAllDetectedMcpSources(): Promise<void> {
     ...store.extensionsConfig,
     mcpSources: next,
   });
-  store.showToast(t("settings.msg.mcpBatchEnabled", { count: addedCount }));
 }
 
 async function addCustomMcpSource(): Promise<void> {
@@ -1534,7 +1524,6 @@ async function addCustomMcpSource(): Promise<void> {
   });
   customMcpPathInput.value = "";
   customMcpLabelInput.value = "";
-  store.showToast(t("settings.msg.mcpSourceAdded", { label }));
 }
 
 async function browseMcpConfigFile(): Promise<void> {

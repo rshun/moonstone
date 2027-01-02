@@ -404,11 +404,41 @@ test("End-to-end Store & Bilingual SSR: REV-01/02, R-02, R-04, R-17, absent revi
       replies: [replyA, replyB, replyC],
     });
 
-    // Render Setup View in EN & ZH (zero Han in EN!)
+    // Render Setup View in EN & ZH (zero Han in EN!), plus verify precise blocked-model diagnostics & actions
+    const agyBlockedBot = {
+      id: "bot_agy_blocked",
+      name: "Antigravity · claude-sonnet-5-5-medium",
+      avatar: "🪐",
+      color: "#4f46e5",
+      host: "127.0.0.1",
+      port: 0,
+      token: "",
+      enabled: true,
+      remoteMissing: false,
+      api: {
+        provider: "antigravity",
+        model: "claude-sonnet-5-5-medium",
+        handle: "agy_sonnet55",
+        keyEnv: "",
+        directMode: "plan",
+      },
+    };
+    store.bots.push(agyBlockedBot);
+    store.groups[0].botIds.push(agyBlockedBot.id);
+    store.botRuntime[agyBlockedBot.id] = {
+      status: "error",
+      lastSeqId: 0,
+      lastError: "CLI probe timed out",
+    };
+
     for (const loc of ["en", "zh-CN"]) {
       setLocale(loc);
       const setupHtml = await renderToString(createSSRApp(PeerReviewModal).use(pinia));
       assert.ok(setupHtml.includes("peer-review-modal"));
+      assert.ok(setupHtml.includes('data-testid="peer-review-blocked-guide"'));
+      assert.ok(setupHtml.includes('data-testid="peer-review-recheck-btn"'));
+      assert.ok(setupHtml.includes('data-testid="peer-review-open-settings-btn"'));
+      assert.ok(setupHtml.includes("CLI probe timed out"));
       if (loc === "en") {
         assert.equal(
           /\p{Script=Han}/u.test(setupHtml),
@@ -417,6 +447,19 @@ test("End-to-end Store & Bilingual SSR: REV-01/02, R-02, R-04, R-17, absent revi
         );
       }
     }
+
+    // Also verify remoteMissing precise diagnostics (zero Han in EN!)
+    const idxBlocked = store.bots.findIndex((b) => b.id === agyBlockedBot.id);
+    store.bots[idxBlocked] = { ...agyBlockedBot, remoteMissing: true };
+    setLocale("en");
+    const setupMissingEn = await renderToString(createSSRApp(PeerReviewModal).use(pinia));
+    assert.ok(setupMissingEn.includes("Model missing upstream"));
+    assert.equal(/\p{Script=Han}/u.test(setupMissingEn), false);
+
+    // Clean up temporary blocked bot before Stage 1 dispatch plan assertions
+    store.groups[0].botIds = store.groups[0].botIds.filter((id) => id !== agyBlockedBot.id);
+    store.bots = store.bots.filter((b) => b.id !== agyBlockedBot.id);
+    delete store.botRuntime[agyBlockedBot.id];
 
     // R-17: Prepare Stage 1 -> MUST NOT auto-send despite externalSendAckBotIds!
     const prep1 = store.preparePeerReviewStage1({
@@ -498,10 +541,21 @@ test("End-to-end Store & Bilingual SSR: REV-01/02, R-02, R-04, R-17, absent revi
       rng: () => 0,
     });
 
-    const [run1, run2] = await Promise.all([
-      store.confirmPeerReviewStage1(),
-      store.confirmPeerReviewStage1(),
-    ]);
+    const scrollSeqBeforeStage1 = store.chatScrollToBottomSeq;
+    const p1 = store.confirmPeerReviewStage1();
+    // Immediately after clicking Confirm Stage 1 (while requests are in flight), the dialog MUST close
+    // (never bounce back to the Setup screen) and scroll the right-hand chat pane to live progress!
+    assert.equal(
+      store.peerReviewModalState,
+      null,
+      "Confirming Stage 1 must close PeerReviewModal immediately instead of returning to setup page",
+    );
+    assert.equal(store.pendingPeerReviewStage1, null);
+    assert.ok(
+      store.chatScrollToBottomSeq > scrollSeqBeforeStage1,
+      "Confirming Stage 1 must scroll the chat pane to bottom live progress",
+    );
+    const [run1, run2] = await Promise.all([p1, store.confirmPeerReviewStage1()]);
     assert.equal(run1.ok, true);
     assert.equal(run2.ok, false, "Concurrent second click must be rejected");
     assert.equal(recordedCalls.length, 3, "Stage 1 must dispatch exactly 3 reviewer calls (never 6)");

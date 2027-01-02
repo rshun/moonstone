@@ -2,6 +2,7 @@
 import { computed, reactive, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n, type I18nKey } from "@/i18n";
+import { isDirect, isLocalModelProvider } from "@/services/apiChat";
 import {
   budgetLimitForPreset,
   buildPeerReviewDispatchPlan,
@@ -9,6 +10,7 @@ import {
   extractPeerReviewCandidates,
   formatPlanTitle,
   freezeAnonymousSolutions,
+  type ChannelIsolationRejectionReason,
 } from "@/services/peerReview";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { BotConfig, PeerReviewCriteriaKind } from "@/types/workbench";
@@ -54,11 +56,53 @@ const candidates = computed(() => {
   return extractPeerReviewCandidates(st.replies, botsById.value);
 });
 
+function describeBlockedChannelReason(
+  bot: BotConfig,
+  reason: ChannelIsolationRejectionReason,
+  rtStatus?: string,
+  lastError?: string,
+): { tag: string; detail: string } {
+  if (reason === "ok") return { tag: "", detail: "" };
+  if (reason === "remote_missing") {
+    return {
+      tag: t("peerReview.blocked.remoteMissing"),
+      detail: t("peerReview.blocked.remoteMissingDetail"),
+    };
+  }
+  if (reason === "disabled") {
+    return {
+      tag: t("peerReview.blocked.disabled"),
+      detail: t("peerReview.blocked.disabledDetail"),
+    };
+  }
+  if (reason === "offline") {
+    if (rtStatus === "connecting") {
+      return {
+        tag: t("peerReview.blocked.connecting"),
+        detail: t("peerReview.blocked.connectingDetail"),
+      };
+    }
+    const direct = Boolean(bot.api && isDirect(bot.api.provider));
+    const cleanErr = (lastError || "").trim();
+    const errSuffix = cleanErr ? ` (${cleanErr.slice(0, 140)})` : "";
+    return {
+      tag: direct ? t("peerReview.blocked.offlineCli") : t("peerReview.blocked.offlineApi"),
+      detail: t("peerReview.blocked.offlineDetail", { err: errSuffix }),
+    };
+  }
+  return {
+    tag: t("peerReview.blocked.cannotIsolate"),
+    detail: t("peerReview.blocked.cannotIsolateDetail"),
+  };
+}
+
 const availableModelsForChat = computed<
   Array<{
     bot: BotConfig;
     isolatedOk: boolean;
-    reason: string;
+    reason: ChannelIsolationRejectionReason;
+    blockedTag: string;
+    blockedDetail: string;
   }>
 >(() => {
   const chatId =
@@ -82,16 +126,38 @@ const availableModelsForChat = computed<
     }
   }
   return pool.map((bot) => {
+    const rt = store.botRuntime[bot.id];
     const check = checkReviewerChannelIsolation(bot, {
       isOnline: (id) => store.botRuntime[id]?.status === "online",
     });
+    const { tag, detail } = describeBlockedChannelReason(
+      bot,
+      check.reason,
+      rt?.status,
+      rt?.lastError,
+    );
     return {
       bot,
       isolatedOk: check.ok,
       reason: check.reason,
+      blockedTag: tag,
+      blockedDetail: detail,
     };
   });
 });
+
+const blockedModelsForChat = computed(() =>
+  availableModelsForChat.value.filter((entry) => !entry.isolatedOk),
+);
+
+function openEngineSettingsForBlocked(): void {
+  const first = blockedModelsForChat.value[0]?.bot;
+  const provider = first?.api?.provider || "";
+  const tab =
+    provider && !isDirect(provider) && !isLocalModelProvider(provider) ? "api" : "models";
+  store.closePeerReviewModal();
+  store.requestOpenSettings(tab);
+}
 
 watch(
   () => store.peerReviewModalState,
@@ -723,6 +789,7 @@ function handleBackdropClose(): void {
                   selected: selectedReviewerIds.includes(entry.bot.id),
                   disabled: !entry.isolatedOk,
                 }"
+                :title="!entry.isolatedOk ? entry.blockedDetail : undefined"
               >
                 <input
                   type="checkbox"
@@ -731,10 +798,52 @@ function handleBackdropClose(): void {
                   @change="toggleReviewer(entry.bot.id)"
                 />
                 <span>{{ entry.bot.avatar }} {{ entry.bot.name }}</span>
-                <span v-if="!entry.isolatedOk" class="mf-pill-subtle mf-pill-warn">
-                  {{ t("peerReview.channelBlockedTag") }}
+                <span
+                  v-if="!entry.isolatedOk"
+                  class="mf-pill-subtle mf-pill-warn"
+                  :title="entry.blockedDetail"
+                >
+                  {{ entry.blockedTag }}
                 </span>
               </label>
+            </div>
+
+            <div
+              v-if="blockedModelsForChat.length > 0"
+              class="mf-ops-hint-box"
+              style="margin-top: 8px; font-size: 12px"
+              data-testid="peer-review-blocked-guide"
+            >
+              <div style="font-weight: 600; margin-bottom: 4px">
+                {{ t("peerReview.blockedGuideTitle") }}
+              </div>
+              <div
+                v-for="bEntry in blockedModelsForChat"
+                :key="`blk_guide_${bEntry.bot.id}`"
+                class="mf-muted"
+                style="margin-top: 2px"
+              >
+                • <strong>{{ bEntry.bot.name }}</strong>: {{ bEntry.blockedDetail }}
+              </div>
+              <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px">
+                <button
+                  v-if="blockedModelsForChat.some((x) => x.reason === 'offline')"
+                  type="button"
+                  class="mf-mini-btn"
+                  data-testid="peer-review-recheck-btn"
+                  @click="void store.syncAllConnections()"
+                >
+                  {{ t("peerReview.recheckConnectionsBtn") }}
+                </button>
+                <button
+                  type="button"
+                  class="mf-mini-btn"
+                  data-testid="peer-review-open-settings-btn"
+                  @click="openEngineSettingsForBlocked()"
+                >
+                  {{ t("peerReview.openEngineSettingsBtn") }}
+                </button>
+              </div>
             </div>
 
             <div style="margin-top: 10px">
@@ -750,7 +859,7 @@ function handleBackdropClose(): void {
                 >
                   {{ entry.bot.avatar }} {{ entry.bot.name }} ({{
                     entry.bot.api?.model || entry.bot.api?.provider
-                  }}){{ !entry.isolatedOk ? ` — ${t("peerReview.channelBlockedTag")}` : "" }}
+                  }}){{ !entry.isolatedOk ? ` — ${entry.blockedTag}` : "" }}
                 </option>
               </select>
             </div>

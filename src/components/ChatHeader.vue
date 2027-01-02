@@ -63,19 +63,12 @@ async function applyEffortChoice(bot: BotConfig, rawVal: string): Promise<void> 
   if (isTopicView.value && store.activeChatId) {
     if (nextEffort) {
       await store.setTopicBotReasoning(store.activeChatId, bot.id, nextEffort);
-      store.showToast(
-        t("header.effortToastTopic", { name: bot.name, label: effortLabel(nextEffort) }),
-      );
     } else {
       await store.setTopicBotReasoning(store.activeChatId, bot.id, null);
-      store.showToast(t("header.effortToastTopicReset", { name: bot.name }));
     }
     return;
   }
   await store.updateBotReasoningEffort(bot.id, nextEffort);
-  store.showToast(
-    t("header.effortToastGlobal", { name: bot.name, label: effortLabel(nextEffort) }),
-  );
 }
 
 const filterableBots = computed(() => {
