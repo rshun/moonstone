@@ -393,3 +393,223 @@ test("Multi-AI compare chips display clickable Build/Plan icons for Direct CLI m
     await vite.close();
   }
 });
+
+test("Quick Judge modal layout & streaming UX: top mode tabs, markdown-cleaned excerpts, immediate modal close, live progress streaming, read-only CLI safety, and mid-stream stop", async () => {
+  const { createServer } = await import("vite");
+  const { createSSRApp } = await import("vue");
+  const { renderToString } = await import("vue/server-renderer");
+  const { createPinia, setActivePinia } = await import("pinia");
+
+  const vite = await createServer({
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const { setLocale } = await vite.ssrLoadModule("/src/i18n/index.ts");
+    const bridge = await vite.ssrLoadModule("/src/utils/nativeBridge.ts");
+    const { useWorkbenchStore } = await vite.ssrLoadModule("/src/stores/workbench.ts");
+    const { default: JudgeModal } = await vite.ssrLoadModule("/src/components/JudgeModal.vue");
+
+    bridge.resetFallbackMessageStoreForTests();
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const store = useWorkbenchStore();
+
+    const judgeCli = await store.saveBot({
+      name: "Codex-Astra",
+      avatar: "⚡",
+      color: "#4f46e5",
+      enabled: true,
+      inSidebar: true,
+      host: "127.0.0.1",
+      port: 0,
+      token: "",
+      api: {
+        provider: "codex",
+        model: "gpt-5.2-codex",
+        handle: "codex_astra",
+        authMode: "none",
+        directMode: "build", // Must be forced to read-only `plan` during Quick Judge!
+      },
+    });
+    const offlineCli = await store.saveBot({
+      name: "Agy-Offline",
+      avatar: "🪐",
+      color: "#0d9488",
+      enabled: true,
+      inSidebar: false,
+      host: "127.0.0.1",
+      port: 0,
+      token: "",
+      api: {
+        provider: "antigravity",
+        model: "claude-sonnet-5-5-medium",
+        handle: "agy_off",
+        authMode: "none",
+        directMode: "plan",
+      },
+    });
+    store.botRuntime[judgeCli.id] = { status: "online", botHandle: "codex_astra", lastSeqId: 0 };
+    store.botRuntime[offlineCli.id] = {
+      status: "error",
+      botHandle: "agy_off",
+      lastSeqId: 0,
+      lastError: "CLI probe failed",
+    };
+    store.groups[0].botIds = [judgeCli.id, offlineCli.id];
+
+    const proj = await store.saveProject({
+      groupId: "default",
+      name: "JudgeUxProj",
+      icon: "⚖️",
+      workDir: "",
+      background: "",
+      writeDirs: [],
+    });
+    const req = store.requirements.find((r) => r.projectId === proj.id);
+    assert.ok(req);
+    await store.selectRequirement(req.id);
+    const chatId = req.chatId;
+
+    const turnReplies = [
+      {
+        id: "jr_1",
+        chatId,
+        botId: judgeCli.id,
+        senderType: "bot",
+        senderName: "Agy-Carbon",
+        text: "**Core premise:** $10k budget fits 1 focused SKU.",
+        createdAt: "2027-01-02T03:00:01Z",
+      },
+      {
+        id: "jr_2",
+        chatId,
+        botId: offlineCli.id,
+        senderType: "bot",
+        senderName: "Codex-Astra",
+        text: "### Recommendation\nValidate US marketplace samples before ordering.",
+        createdAt: "2027-01-02T03:00:02Z",
+      },
+    ];
+    store.messagesByChat[chatId] = [...turnReplies];
+
+    store.openJudgeModal({
+      chatId,
+      triggerUserText: "How should we allocate $10k?",
+      replies: turnReplies,
+    });
+    assert.equal(store.judgeModalState?.open, true);
+
+    // 1. Bilingual SSR check: top mode tabs, cleaned markdown excerpt, recheck button, single-row footer, 0 Han in EN
+    for (const loc of ["en", "zh-CN"]) {
+      setLocale(loc);
+      const modalHtml = await renderToString(createSSRApp(JudgeModal).use(pinia));
+      assert.ok(modalHtml.includes('data-testid="quick-judge-modal"'));
+      assert.ok(modalHtml.includes('data-testid="judge-switch-peer-review-btn"'));
+      assert.ok(modalHtml.includes('data-testid="quick-judge-recheck-btn"'));
+      assert.ok(modalHtml.includes('data-testid="quick-judge-scope-note"'));
+      assert.ok(modalHtml.includes('data-testid="quick-judge-confirm-btn"'));
+      assert.equal(
+        modalHtml.includes("**Core premise:**"),
+        false,
+        "Raw markdown bold asterisks must be stripped from single-line preview chips",
+      );
+      assert.ok(modalHtml.includes("Core premise:"));
+      if (loc === "en") {
+        assert.doesNotMatch(modalHtml, /\p{Script=Han}/u);
+      }
+    }
+
+    // 2. Confirming Quick Judge closes modal IMMEDIATELY (no nested 2nd confirm modal, no Loading trap),
+    //    scrolls right chat pane to bottom, forces read-only `plan` profile, and streams chunks live!
+    let resolveInFlight;
+    let capturedProfile = null;
+    let capturedOnChunk = null;
+    bridge.setApiChatMockForTests(async ({ profile, onChunk }) => {
+      capturedProfile = profile;
+      capturedOnChunk = onChunk;
+      return await new Promise((resolve) => {
+        resolveInFlight = resolve;
+      });
+    });
+
+    store.toastMessage = null;
+    const scrollSeqBefore = store.chatScrollToBottomSeq;
+    const judgePromise = store.runQuickJudge({
+      chatId,
+      judgeBotId: judgeCli.id,
+      triggerUserText: "How should we allocate $10k?",
+      replies: turnReplies,
+      confirmedExternal: true,
+    });
+
+    // Synchronously / immediately while in flight:
+    assert.equal(store.judgeModalState, null, "JudgeModal must close immediately upon confirmation");
+    assert.equal(
+      store.pendingExternalSend,
+      null,
+      "One-step JudgeModal confirmation must not stack a redundant ExternalSendConfirmModal",
+    );
+    assert.equal(store.runningJudge, true);
+    assert.ok(store.chatScrollToBottomSeq > scrollSeqBefore, "Must scroll chat pane to bottom");
+    assert.equal(
+      capturedProfile?.directMode,
+      "plan",
+      "Quick Judge must always run Direct CLIs in read-only plan mode",
+    );
+
+    // Emit live streaming reasoning & content deltas and verify activeProgressList updates in real time
+    assert.equal(typeof capturedOnChunk, "function");
+    capturedOnChunk({ reasoningDelta: "Comparing SKU risk..." });
+    const liveProg1 = store.activeProgressList.find((p) => p.botId === judgeCli.id);
+    assert.ok(liveProg1);
+    assert.equal(liveProg1.streamingReasoning, "Comparing SKU risk...");
+
+    capturedOnChunk({ delta: "## Matrix\n| Model | Verdict |" });
+    assert.equal(liveProg1.streamingText, "## Matrix\n| Model | Verdict |");
+
+    // Finish stream -> verdict message appended, progress cleared, zero noisy completion toast
+    resolveInFlight({
+      content: "## Matrix\n| Model | Verdict |\nAdopt Plan 1.",
+      reasoning: "Comparing SKU risk...",
+      usage: { inputTokens: 120, outputTokens: 45, totalTokens: 165 },
+      durationMs: 420,
+    });
+    const outcome = await judgePromise;
+    assert.equal(outcome.ok, true);
+    assert.equal(store.runningJudge, false);
+    assert.equal(store.activeProgressList.length, 0);
+    assert.equal(store.toastMessage, null, "Completed Quick Judge must not pop up a noisy toast");
+    const lastMsg = store.messagesByChat[chatId].at(-1);
+    assert.ok(lastMsg);
+    assert.ok(lastMsg.senderName.includes("⚖️"));
+    assert.ok(lastMsg.text.includes("Adopt Plan 1."));
+
+    // 3. Mid-stream cancellation via stopQuickJudge cleans up immediately without appending partial text
+    let releaseCancelled;
+    bridge.setApiChatMockForTests(
+      async () =>
+        await new Promise((resolve) => {
+          releaseCancelled = resolve;
+        }),
+    );
+    const msgCountBeforeCancel = store.messagesByChat[chatId].length;
+    const cancelRunPromise = store.runQuickJudge({
+      chatId,
+      judgeBotId: judgeCli.id,
+      replies: turnReplies,
+      confirmedExternal: true,
+    });
+    assert.equal(store.runningJudge, true);
+    store.stopQuickJudge(chatId, true);
+    assert.equal(store.runningJudge, false);
+    releaseCancelled({ content: "Late output after stop", durationMs: 10 });
+    const cancelledOutcome = await cancelRunPromise;
+    assert.equal(cancelledOutcome.ok, false);
+    assert.equal(store.messagesByChat[chatId].length, msgCountBeforeCancel);
+
+    bridge.setApiChatMockForTests(null);
+  } finally {
+    await vite.close();
+  }
+});

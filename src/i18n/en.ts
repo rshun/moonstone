@@ -604,11 +604,21 @@ export const en: Record<keyof typeof zhCN, string> = {
 
   // Judge Modal
   "judge.title": "⚖️ Quick Single-Turn Judge",
-  "judge.desc": "Forward the {count} AI answers from this turn to a chosen Judge AI for a structured comparison matrix and recommendation.",
-  "judge.selectJudge": "Select Judge AI:",
+  "judge.modeQuickTab": "⚖️ Quick Single-Turn Judge",
+  "judge.modePeerReviewTab": "🎭 Anonymous Cross-Review",
+  "judge.desc": "Package the {count} AI replies from this turn for a chosen Judge AI and stream a comparison matrix & recommendation live in the chat pane.",
+  "judge.selectJudge": "Select Judge AI",
+  "judge.recheckBtn": "↻ Recheck",
   "judge.noBot": "No eligible enabled model is available in this chat.",
-  "judge.safetyNote": "Safety guard: Forwarding peer AI outputs triggers the mandatory External Send Confirmation dialog before anything is transmitted.",
-  "judge.submit": "⚖️ Run Judge (Confirm External Send)",
+  "judge.safetyNote": "Confirming closes this dialog immediately and streams the Judge's reasoning and verdict live in the chat pane (can be stopped anytime).",
+  "judge.outboundConfirmNote": "📤 Outbound scope: Confirming forwards these {count} AI replies once to \"{judge}\" for comparison.",
+  "judge.unsharedSingleUseHint": " (Group context sharing remains OFF; single-turn forward only.)",
+  "judge.submit": "⚖️ Confirm & Start Verdict",
+  "judge.progressJudging": "Comparing {count} replies and preparing verdict…",
+  "judge.progressThinking": "Analyzing trade-offs across candidate replies…",
+  "judge.progressStreaming": "Streaming comparison matrix and recommendation…",
+  "judge.alreadyRunningToast": "A Quick Judge verdict is already streaming in this chat",
+  "judge.interruptedToast": "Quick Judge stopped",
 
   // Meeting Report Modal
   "report.title": "📋 Generate Meeting Report / Compact Context",

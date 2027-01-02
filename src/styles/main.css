@@ -6991,30 +6991,123 @@ select {
   border-top: 1px dashed var(--border);
 }
 
+.mf-judge-modal {
+  width: 536px;
+  max-width: 94vw;
+}
+
+.mf-judge-mode-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+}
+
+.mf-judge-mode-tab {
+  border: none;
+  background: transparent;
+  padding: 6px 10px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.mf-judge-mode-tab:hover {
+  color: var(--text-primary);
+}
+
+.mf-judge-mode-tab.active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-btn);
+  cursor: default;
+}
+
+.mf-judge-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
 .mf-judge-replies-preview {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin: 8px 0 12px;
-  max-height: 180px;
+  gap: 7px;
+  margin: 0;
+  padding: 3px 4px 3px 1px;
+  max-height: 204px;
   overflow-y: auto;
 }
 
 .mf-judge-reply-chip {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 9px;
-  border-radius: 8px;
+  gap: 9px;
+  padding: 8px 11px;
+  border-radius: 9px;
   border: 1px solid var(--border);
   background: var(--bg-surface-2);
-  font-size: 12px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  flex-shrink: 0;
 }
 
-.mf-judge-reply-chip span {
+.mf-judge-reply-avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.mf-judge-reply-name {
+  flex-shrink: 0;
+  white-space: nowrap;
+  max-width: 148px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-primary);
+}
+
+.mf-judge-reply-excerpt {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.mf-judge-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mf-judge-select:focus,
+.mf-judge-select:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.mf-judge-scope-box {
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.mf-judge-footer {
+  justify-content: flex-end;
+  flex-wrap: nowrap;
 }
 
 .mf-local-probe-list {
