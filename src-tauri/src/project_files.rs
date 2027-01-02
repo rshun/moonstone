@@ -680,9 +680,17 @@ pub(crate) fn summarize_readonly_git_head(work_dir: &Path) -> Option<String> {
     if !work_dir.is_dir() {
         return None;
     }
-    let inside = run_readonly_git(work_dir, &["rev-parse", "--is-inside-work-tree"]).ok()?;
-    if !inside.trim().eq_ignore_ascii_case("true") {
-        return None;
+    let is_inside = run_readonly_git(work_dir, &["rev-parse", "--is-inside-work-tree"])
+        .ok()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"));
+    if !is_inside {
+        return Some(
+            native_text!(
+                "Host-provided Git check: this workspace folder is not a valid Git repository. No Git branch check is required; never run git commands or read .git/ (including .git/HEAD).\n",
+                "宿主已预检 Git 状态：当前工作目录不是有效的 Git 仓库，无需检查 Git 分支；严禁调用终端 git 命令或读取 .git/ 目录（如 .git/HEAD）。\n"
+            )
+            .to_owned(),
+        );
     }
     let branch = run_readonly_git(work_dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         .ok()
@@ -694,7 +702,8 @@ pub(crate) fn summarize_readonly_git_head(work_dir: &Path) -> Option<String> {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .map(|sha| format!("HEAD@{sha}"))
-        })?;
+        })
+        .unwrap_or_else(|| "HEAD (unborn)".to_owned());
     let status_summary = match run_readonly_git(work_dir, &["status", "--porcelain=v1", "-uall"]) {
         Ok(raw) => {
             let (items, _) = parse_git_status_lines(&raw);

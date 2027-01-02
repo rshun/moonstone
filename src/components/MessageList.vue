@@ -1030,10 +1030,14 @@ async function jumpToLatestWindow(): Promise<void> {
 }
 
 async function handleJumpToBottom(): Promise<void> {
+  stopAutoCenterOnUserScroll();
   if (hasNewerHidden.value) {
     await jumpToLatestWindow();
     return;
   }
+  stickToBottom.value = true;
+  syncWindowToBottom();
+  await nextTick();
   scrollToBottom(true);
 }
 
@@ -1385,10 +1389,12 @@ watch(
 watch(
   () => store.chatScrollToBottomSeq,
   async () => {
+    stopAutoCenterOnUserScroll();
     stickToBottom.value = true;
     syncWindowToBottom();
     await nextTick();
     scrollToBottom(true);
+    scheduleScrollToBottom();
   },
 );
 

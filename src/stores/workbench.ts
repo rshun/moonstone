@@ -850,7 +850,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterIncludeUser = ref<boolean>(false);
   const aiFilterOnlyReports = ref<boolean>(false);
 
-  const appVersion = ref<string>("1.4.9");
+  const appVersion = ref<string>("1.4.10");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1984,7 +1984,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void refreshSyncPassphraseStatus();
     }
     rescheduleSyncPollTimer();
-    void getAppVersionNative("1.4.9").then((ver) => {
+    void getAppVersionNative("1.4.10").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     if (typeof window !== "undefined") {
@@ -5352,6 +5352,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         ) {
           await reloadLatestChatWindow(target.chatId);
         }
+        if (activeChatId.value === target.chatId && typeof requestScrollChatToBottom === "function") {
+          requestScrollChatToBottom();
+        }
       } catch (err) {
         if (sendLockGuard) {
           await sendLockGuard.release();
@@ -6237,6 +6240,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       text: msgText("contextDivider"),
       createdAt: new Date().toISOString(),
     });
+    if (
+      typeof chatWindowStates !== "undefined" &&
+      chatWindowStates[cid]?.hasMoreAfter &&
+      typeof reloadLatestChatWindow === "function"
+    ) {
+      await reloadLatestChatWindow(cid);
+    }
+    if (activeChatId.value === cid && typeof requestScrollChatToBottom === "function") {
+      requestScrollChatToBottom();
+    }
   }
 
   async function toggleMessagePin(chatId: string, msgId: string): Promise<void> {

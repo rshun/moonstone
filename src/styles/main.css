@@ -3049,31 +3049,38 @@ select {
 .mf-send-btn {
   height: 41px;
   padding: 0 18px;
-  border: none;
+  border: 1px solid transparent;
   border-radius: 10px;
-  background: var(--accent-grad);
-  box-shadow: var(--shadow-btn-primary);
+  background: var(--accent);
+  box-shadow: none;
   color: #fff;
-  font-weight: 650;
+  font-weight: 600;
   cursor: pointer;
-  transition: transform 0.12s ease, filter 0.12s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
 }
 
 .mf-send-btn:hover:not(:disabled) {
-  transform: translateY(-1px);
-  filter: brightness(1.04);
+  background: var(--accent-hover);
 }
 
 .mf-send-btn:active:not(:disabled) {
-  transform: translateY(1px);
+  background: color-mix(in srgb, var(--accent-hover) 88%, #000);
 }
 
 .mf-send-btn.stop {
-  background: linear-gradient(180deg, #f05a5f 0%, #d93c41 100%);
-  box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.28) inset,
-    0 2px 0 #a82529,
-    0 5px 12px -2px rgba(229, 72, 77, 0.35);
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 38%, transparent);
+  color: var(--danger-text);
+  box-shadow: none;
+}
+
+.mf-send-btn.stop:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 20%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+}
+
+.mf-send-btn.stop:active:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 26%, transparent);
 }
 
 .mf-send-btn:disabled {
